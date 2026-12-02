@@ -37,7 +37,8 @@ class ClockAnchor(Contract):
 
 class EbpfEvent(Contract):
     metric: Literal["wakeup_to_run_latency", "runnable_wait", "on_cpu", "blocked",
-                    "direct_reclaim", "major_fault", "minor_fault"]
+                    "direct_reclaim", "compaction", "major_fault", "minor_fault",
+                    "user_page_fault", "kernel_page_fault"]
     timestamp_ns: Count
     tid: Positive
     pid: Positive | None = None
@@ -49,7 +50,7 @@ class EbpfEvent(Contract):
 
     @model_validator(mode="after")
     def duration(self):
-        if self.metric not in ("major_fault", "minor_fault") and self.value is None:
+        if self.metric not in ("major_fault", "minor_fault", "user_page_fault", "kernel_page_fault") and self.value is None:
             raise ValueError("Duration metrics require value in ns")
         return self
 

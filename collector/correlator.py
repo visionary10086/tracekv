@@ -326,6 +326,8 @@ def generate_aligned_snapshots(
     compact_events: list[tuple[float, float, bool]] = [] # (epoch_sec, stall_ms, is_target)
     minor_fault_events: list[tuple[float, float, bool]] = [] # (epoch_sec, 0.0, is_target)
     major_fault_events: list[tuple[float, float, bool]] = [] # (epoch_sec, 0.0, is_target)
+    user_fault_events: list[tuple[float, float, bool]] = []
+    kernel_fault_events: list[tuple[float, float, bool]] = []
     futex_events: list[tuple[float, float, bool]] = []   # (epoch_sec, stall_ms, is_target)
     sched_source = "unavailable"
     has_target_events = summary.get("scope") in ("target_process", "target_threads", "comm_match")
@@ -362,6 +364,10 @@ def generate_aligned_snapshots(
                                 minor_fault_events.append((epoch_sec, 0.0, is_tgt))
                             elif metric == "major_fault":
                                 major_fault_events.append((epoch_sec, 0.0, is_tgt))
+                            elif metric == "user_page_fault":
+                                user_fault_events.append((epoch_sec, 0.0, is_tgt))
+                            elif metric == "kernel_page_fault":
+                                kernel_fault_events.append((epoch_sec, 0.0, is_tgt))
                             elif metric in ("blocked", "futex_wait"):
                                 futex_events.append((epoch_sec, (val_ns or 0) / 1e6, is_tgt))
                             else:
@@ -431,6 +437,10 @@ def generate_aligned_snapshots(
         all_ts.extend([t for t, *_ in minor_fault_events])
     if major_fault_events:
         all_ts.extend([t for t, *_ in major_fault_events])
+    if user_fault_events:
+        all_ts.extend([t for t, *_ in user_fault_events])
+    if kernel_fault_events:
+        all_ts.extend([t for t, *_ in kernel_fault_events])
     if futex_events:
         all_ts.extend([t for t, *_ in futex_events])
     if gpu_samples:
@@ -564,10 +574,15 @@ def generate_aligned_snapshots(
         # Page fault events in this window
         w_fault_minor = [t for t, _, is_tgt in minor_fault_events if w_start <= t < w_end and (not has_target_events or is_tgt)]
         w_fault_major = [t for t, _, is_tgt in major_fault_events if w_start <= t < w_end and (not has_target_events or is_tgt)]
+        w_fault_user = [t for t, _, is_tgt in user_fault_events if w_start <= t < w_end and (not has_target_events or is_tgt)]
+        w_fault_kernel = [t for t, _, is_tgt in kernel_fault_events if w_start <= t < w_end and (not has_target_events or is_tgt)]
         minor_fault_count = len(w_fault_minor)
         major_fault_count = len(w_fault_major)
-        if minor_fault_count > 0 or major_fault_count > 0:
-            system_section["page_faults"] = {"minor": minor_fault_count, "major": major_fault_count}
+        user_fault_count = len(w_fault_user)
+        kernel_fault_count = len(w_fault_kernel)
+        if minor_fault_count or major_fault_count or user_fault_count or kernel_fault_count:
+            system_section["page_faults"] = {"minor": minor_fault_count, "major": major_fault_count,
+                                             "user": user_fault_count, "kernel": kernel_fault_count}
 
         # Thread synchronization / Futex blocking stalls (ms)
         w_futex = [ms for t, ms, is_tgt in futex_events if w_start <= t < w_end and (not has_target_events or is_tgt)]
@@ -580,6 +595,8 @@ def generate_aligned_snapshots(
         memory_stalls_section: dict[str, Any] = {
             "minor_page_faults": minor_fault_count,
             "major_page_faults": major_fault_count,
+            "user_page_faults": user_fault_count,
+            "kernel_page_faults": kernel_fault_count,
             "direct_reclaim_stall_ms": reclaim_stall_ms or 0.0,
             "compaction_stall_ms": compact_stall_ms or 0.0,
         }

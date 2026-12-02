@@ -136,6 +136,8 @@ class CollectorStats:
     page_fault_count: int = 0
     minor_fault_count: int = 0
     major_fault_count: int = 0
+    user_fault_count: int = 0
+    kernel_fault_count: int = 0
     reclaim_event_count: int = 0
     compaction_event_count: int = 0
     futex_event_count: int = 0
@@ -709,6 +711,8 @@ def stats_to_dict(result: CollectorResult) -> dict:
         "page_fault_count": s.page_fault_count,
         "minor_fault_count": s.minor_fault_count,
         "major_fault_count": s.major_fault_count,
+        "user_fault_count": s.user_fault_count,
+        "kernel_fault_count": s.kernel_fault_count,
         "reclaim_event_count": s.reclaim_event_count,
         "compaction_event_count": s.compaction_event_count,
         "futex_event_count": s.futex_event_count,
@@ -814,12 +818,14 @@ def process_stream(
                     result.stats.kernel_oncpu_matched = value
                 elif name == "map_overflow":             # E0
                     result.stats.map_overflow_count = value
-                elif name in ("user_faults", "minor_faults"):
+                elif name == "minor_faults":
                     result.stats.minor_fault_count = value
-                    result.stats.page_fault_count = result.stats.minor_fault_count + result.stats.major_fault_count
-                elif name in ("kernel_faults", "major_faults"):
+                elif name == "major_faults":
                     result.stats.major_fault_count = value
-                    result.stats.page_fault_count = result.stats.minor_fault_count + result.stats.major_fault_count
+                elif name == "user_faults":
+                    result.stats.user_fault_count = value
+                elif name == "kernel_faults":
+                    result.stats.kernel_fault_count = value
                 elif name == "reclaim_matched":
                     result.stats.kernel_reclaim_matched = value
                     result.stats.reclaim_event_count = max(result.stats.reclaim_event_count, value)
@@ -831,6 +837,9 @@ def process_stream(
                     result.stats.futex_event_count = max(result.stats.futex_event_count, value)
                 elif name in ("dropped", "dropped_events"):
                     result.stats.dropped_events_count = value
+                if name in ("minor_faults", "major_faults", "user_faults", "kernel_faults"):
+                    result.stats.page_fault_count = (result.stats.minor_fault_count + result.stats.major_fault_count
+                                                     + result.stats.user_fault_count + result.stats.kernel_fault_count)
             continue
 
         # E0: kernel clock anchor line
@@ -919,11 +928,18 @@ def process_stream(
                     f_tid = int(parts[2])
                     f_comm = parts[6].strip()
                     f_type = parts[7].strip()
+                    if f_type not in ("major_fault", "minor_fault", "user_page_fault", "kernel_page_fault"):
+                        result.stats.parser_error_count += 1
+                        continue
                     result.stats.page_fault_count += 1
                     if f_type == "major_fault":
                         result.stats.major_fault_count += 1
-                    else:
+                    elif f_type == "minor_fault":
                         result.stats.minor_fault_count += 1
+                    elif f_type == "user_page_fault":
+                        result.stats.user_fault_count += 1
+                    else:
+                        result.stats.kernel_fault_count += 1
                     if output is not None:
                         f_wall_ns = (
                             to_wall_ns(f_ts_ns, result.kernel_clock_anchor)
@@ -1000,7 +1016,7 @@ def process_stream(
                         )
                         c_is_tgt = tracker.matches(c_tid, "")
                         c_record = {
-                            "metric": "direct_reclaim",
+                            "metric": "compaction",
                             "run_id": run_id,
                             "timestamp_ns": c_end_ns,
                             "timestamp_wall_ns": c_wall_ns,

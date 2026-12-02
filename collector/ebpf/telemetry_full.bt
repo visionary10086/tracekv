@@ -4,7 +4,7 @@
  *
  * Captures comprehensive OS performance telemetry across 5 core subsystems:
  *   1. CPU Scheduling: Wakeup-to-Run (SCHED) + Preempt-to-Run (RUNWAIT) + On-CPU (ONCPU)
- *   2. Virtual Memory: User & Kernel Page Fault Exceptions (FAULT: minor_fault / major_fault)
+ *   2. Virtual Memory: User & Kernel Page Fault Exceptions (not minor/major classification)
  *   3. Memory Pressure: Direct Reclaim Stalls (RECLAIM) & Memory Compaction (COMPACT)
  *   4. Synchronization: Thread Futex Mutex/Barrier Wait Stalls (FUTEX)
  *
@@ -14,7 +14,7 @@
  *   SCHED|<switch_ns>|<wakeup_ns>|<tid>|<cpu>|<latency_ns>|<comm>
  *   RUNWAIT|<switch_ns>|<preempt_ns>|<tid>|<cpu>|<wait_ns>|<comm>
  *   ONCPU|<end_ns>|<tid>|<cpu>|<duration_ns>|<comm>
- *   FAULT|<ts_ns>|<tid>|<address>|<ip>|<error_code>|<comm>|<minor_fault|major_fault>
+ *   FAULT|<ts_ns>|<tid>|<address>|<ip>|<error_code>|<comm>|<user_page_fault|kernel_page_fault>
  *   RECLAIM|<end_ns>|<tid>|<duration_ns>|<nr_reclaimed>
  *   COMPACT|<end_ns>|<tid>|<duration_ns>|<status>
  *   FUTEX|<end_ns>|<tid>|<duration_ns>|<ret>|<comm>
@@ -52,7 +52,7 @@ BEGIN
 
 tracepoint:sched:sched_wakeup
 {
-    if (args.comm == "bpftrace" || args.comm == "python3" || args.comm == "python") {
+    if (args.comm == "bpftrace") {
         return;
     }
     if (@enqueue_ts[args.pid] == 0) {
@@ -64,7 +64,7 @@ tracepoint:sched:sched_wakeup
 
 tracepoint:sched:sched_wakeup_new
 {
-    if (args.comm == "bpftrace" || args.comm == "python3" || args.comm == "python") {
+    if (args.comm == "bpftrace") {
         return;
     }
     if (@enqueue_ts[args.pid] == 0) {
@@ -78,10 +78,10 @@ tracepoint:sched:sched_wakeup_new
 
 tracepoint:sched:sched_switch
 {
-    if (args.next_comm == "bpftrace" || args.next_comm == "python3" || args.next_comm == "python") {
+    if (args.next_comm == "bpftrace") {
         return;
     }
-    if (args.prev_comm == "bpftrace" || args.prev_comm == "python3" || args.prev_comm == "python") {
+    if (args.prev_comm == "bpftrace") {
         return;
     }
 
@@ -141,12 +141,12 @@ tracepoint:sched:sched_switch
 
 tracepoint:exceptions:page_fault_user
 {
-    if (comm == "bpftrace" || comm == "python3" || comm == "python") {
+    if (comm == "bpftrace") {
         return;
     }
     if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
         $now = nsecs(monotonic);
-        printf("FAULT|%llu|%d|0x%lx|0x%lx|%lu|%s|minor_fault\n",
+        printf("FAULT|%llu|%d|0x%lx|0x%lx|%lu|%s|user_page_fault\n",
                $now, tid, args.address, args.ip, args.error_code, comm);
         @user_faults++;
     }
@@ -154,12 +154,12 @@ tracepoint:exceptions:page_fault_user
 
 tracepoint:exceptions:page_fault_kernel
 {
-    if (comm == "bpftrace" || comm == "python3" || comm == "python") {
+    if (comm == "bpftrace") {
         return;
     }
     if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
         $now = nsecs(monotonic);
-        printf("FAULT|%llu|%d|0x%lx|0x%lx|%lu|%s|major_fault\n",
+        printf("FAULT|%llu|%d|0x%lx|0x%lx|%lu|%s|kernel_page_fault\n",
                $now, tid, args.address, args.ip, args.error_code, comm);
         @kernel_faults++;
     }
@@ -169,7 +169,7 @@ tracepoint:exceptions:page_fault_kernel
 
 tracepoint:vmscan:mm_vmscan_direct_reclaim_begin
 {
-    if (comm == "bpftrace" || comm == "python3" || comm == "python") {
+    if (comm == "bpftrace") {
         return;
     }
     if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
@@ -179,7 +179,7 @@ tracepoint:vmscan:mm_vmscan_direct_reclaim_begin
 
 tracepoint:vmscan:mm_vmscan_direct_reclaim_end
 {
-    if (comm == "bpftrace" || comm == "python3" || comm == "python") {
+    if (comm == "bpftrace") {
         return;
     }
     if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
@@ -197,7 +197,7 @@ tracepoint:vmscan:mm_vmscan_direct_reclaim_end
 
 tracepoint:compaction:mm_compaction_begin
 {
-    if (comm == "bpftrace" || comm == "python3" || comm == "python") {
+    if (comm == "bpftrace") {
         return;
     }
     if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
@@ -207,7 +207,7 @@ tracepoint:compaction:mm_compaction_begin
 
 tracepoint:compaction:mm_compaction_end
 {
-    if (comm == "bpftrace" || comm == "python3" || comm == "python") {
+    if (comm == "bpftrace") {
         return;
     }
     if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
@@ -227,7 +227,7 @@ tracepoint:compaction:mm_compaction_end
 
 tracepoint:syscalls:sys_enter_futex
 {
-    if (comm == "bpftrace" || comm == "python3" || comm == "python") {
+    if (comm == "bpftrace") {
         return;
     }
     if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
@@ -237,7 +237,7 @@ tracepoint:syscalls:sys_enter_futex
 
 tracepoint:syscalls:sys_exit_futex
 {
-    if (comm == "bpftrace" || comm == "python3" || comm == "python") {
+    if (comm == "bpftrace") {
         return;
     }
     if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {

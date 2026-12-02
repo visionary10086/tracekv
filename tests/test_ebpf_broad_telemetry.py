@@ -37,6 +37,15 @@ from contracts.schema import validate_snapshot
 class TestBroadTelemetryStreamParsing(unittest.TestCase):
     """Test parsing of multi-subsystem kernel event streams."""
 
+    def test_fault_tracepoints_do_not_claim_minor_or_major_classification(self):
+        script_dir = Path(__file__).resolve().parents[1] / "collector" / "ebpf"
+        for name in ("telemetry_full.bt", "vm_pagefault.bt"):
+            script = (script_dir / name).read_text(encoding="utf-8")
+            self.assertIn("|user_page_fault\\n", script)
+            self.assertIn("|kernel_page_fault\\n", script)
+            self.assertNotIn("|minor_fault\\n", script)
+            self.assertNotIn("|major_fault\\n", script)
+
     def test_multi_subsystem_stream_parsing(self):
         sample_stream = io.StringIO(
             "CLOCK|wall_ns=1700000000000000000|mono_ns=1000000000\n"
@@ -44,16 +53,16 @@ class TestBroadTelemetryStreamParsing(unittest.TestCase):
             "SCHED|1000100000|1000050000|101|0|50000|vllm_worker\n"
             "RUNWAIT|1000200000|1000150000|101|0|50000|vllm_worker\n"
             "ONCPU|1000300000|101|0|100000|vllm_worker\n"
-            "FAULT|1000350000|101|0x7fff1000|0x401000|4|vllm_worker|minor_fault\n"
-            "FAULT|1000380000|101|0x7fff2000|0x401050|0|vllm_worker|major_fault\n"
+            "FAULT|1000350000|101|0x7fff1000|0x401000|4|vllm_worker|user_page_fault\n"
+            "FAULT|1000380000|101|0x7fff2000|0x401050|0|vllm_worker|kernel_page_fault\n"
             "RECLAIM|1000450000|101|2000000|128\n"
             "COMPACT|1000550000|101|3000000|1\n"
             "FUTEX|1000650000|101|1500000|0|vllm_worker\n"
             "STAT|matched|1\n"
             "STAT|runwait_matched|1\n"
             "STAT|oncpu_matched|1\n"
-            "STAT|minor_faults|1\n"
-            "STAT|major_faults|1\n"
+            "STAT|user_faults|1\n"
+            "STAT|kernel_faults|1\n"
             "STAT|reclaim_matched|1\n"
             "STAT|compact_matched|1\n"
             "STAT|futex_matched|1\n"
@@ -72,8 +81,10 @@ class TestBroadTelemetryStreamParsing(unittest.TestCase):
         self.assertEqual(s.event_count, 1)
         self.assertEqual(s.runwait_event_count, 1)
         self.assertEqual(s.oncpu_event_count, 1)
-        self.assertEqual(s.minor_fault_count, 1)
-        self.assertEqual(s.major_fault_count, 1)
+        self.assertEqual(s.user_fault_count, 1)
+        self.assertEqual(s.kernel_fault_count, 1)
+        self.assertEqual(s.minor_fault_count, 0)
+        self.assertEqual(s.major_fault_count, 0)
         self.assertEqual(s.page_fault_count, 2)
         self.assertEqual(s.reclaim_event_count, 1)
         self.assertEqual(s.compaction_event_count, 1)
@@ -88,9 +99,10 @@ class TestBroadTelemetryStreamParsing(unittest.TestCase):
         self.assertIn("wakeup_to_run_latency", metrics)
         self.assertIn("runnable_wait", metrics)
         self.assertIn("on_cpu", metrics)
-        self.assertIn("minor_fault", metrics)
-        self.assertIn("major_fault", metrics)
+        self.assertIn("user_page_fault", metrics)
+        self.assertIn("kernel_page_fault", metrics)
         self.assertIn("direct_reclaim", metrics)
+        self.assertIn("compaction", metrics)
         self.assertIn("blocked", metrics)
 
         # Telemetry contract verification: raw kernel events leave pid: None
@@ -106,6 +118,8 @@ class TestBroadTelemetryStreamParsing(unittest.TestCase):
         res.stats.page_fault_count = 12
         res.stats.minor_fault_count = 10
         res.stats.major_fault_count = 2
+        res.stats.user_fault_count = 3
+        res.stats.kernel_fault_count = 1
         res.stats.reclaim_event_count = 3
         res.stats.compaction_event_count = 1
         res.stats.futex_event_count = 5
@@ -114,6 +128,8 @@ class TestBroadTelemetryStreamParsing(unittest.TestCase):
         self.assertEqual(d["page_fault_count"], 12)
         self.assertEqual(d["minor_fault_count"], 10)
         self.assertEqual(d["major_fault_count"], 2)
+        self.assertEqual(d["user_fault_count"], 3)
+        self.assertEqual(d["kernel_fault_count"], 1)
         self.assertEqual(d["reclaim_event_count"], 3)
         self.assertEqual(d["compaction_event_count"], 1)
         self.assertEqual(d["futex_event_count"], 5)
@@ -152,7 +168,9 @@ class TestBroadTelemetryCorrelatorAndSnapshots(unittest.TestCase):
                 {"metric": "runnable_wait", "timestamp_ns": 1100000000, "value": 25000, "is_target": True, "comm": "vllm", "tid": 10},
                 {"metric": "on_cpu", "timestamp_ns": 1200000000, "value": 800000, "is_target": True, "comm": "vllm", "tid": 10},
                 {"metric": "minor_fault", "timestamp_ns": 1300000000, "value": 0, "is_target": True, "comm": "vllm", "tid": 10},
+                {"metric": "user_page_fault", "timestamp_ns": 1350000000, "value": 0, "is_target": True, "comm": "vllm", "tid": 10},
                 {"metric": "direct_reclaim", "timestamp_ns": 1400000000, "value": 5000000, "is_target": True, "comm": "vllm", "tid": 10},
+                {"metric": "compaction", "timestamp_ns": 1450000000, "value": 3000000, "is_target": True, "comm": "vllm", "tid": 10},
                 {"metric": "blocked", "timestamp_ns": 1500000000, "value": 3000000, "is_target": True, "comm": "vllm", "tid": 10},
             ]
             sched_path.write_text("\n".join(json.dumps(e) for e in events) + "\n")
@@ -183,6 +201,8 @@ class TestBroadTelemetryCorrelatorAndSnapshots(unittest.TestCase):
             )
 
             self.assertGreaterEqual(len(snaps), 2)
+            self.assertEqual(sum(s["memory_stalls"]["user_page_faults"] for s in snaps), 1)
+            self.assertEqual(sum(s["memory_stalls"]["compaction_stall_ms"] for s in snaps), 3.0)
             for snap in snaps:
                 # Strictly validate schema
                 validated = validate_snapshot(snap)
