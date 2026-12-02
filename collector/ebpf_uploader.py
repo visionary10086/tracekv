@@ -40,6 +40,9 @@ VALID_METRICS = frozenset({
     "on_cpu",
     "blocked",
     "direct_reclaim",
+    "compaction",
+    "user_page_fault",
+    "kernel_page_fault",
     "major_fault",
     "minor_fault",
 })

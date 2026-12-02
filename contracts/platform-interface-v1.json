@@ -114,8 +114,11 @@
                 "on_cpu",
                 "blocked",
                 "direct_reclaim",
+                "compaction",
                 "major_fault",
-                "minor_fault"
+                "minor_fault",
+                "user_page_fault",
+                "kernel_page_fault"
               ],
               "title": "Metric",
               "type": "string"
