@@ -1,0 +1,42 @@
+{
+  "version": "1.0",
+  "enabled": ["capacity_pressure", "prefix_reuse", "offload_cost", "cache_churn", "host_memory"],
+  "thresholds": {
+    "gpu_pressure_ratio": 0.85,
+    "pressure_consecutive_samples": 2,
+    "prefix_hit_ratio_low": 0.2,
+    "min_query_tokens": 128,
+    "reload_ms_p95_high": 20,
+    "min_transfer_jobs": 3,
+    "cpu_occupancy_high": 0.9,
+    "host_available_mb_low": 1024,
+    "host_available_mb_for_offload": 4096
+  },
+  "custom_rules": [
+    {
+      "id": "waiting_queue",
+      "name": "请求排队线索",
+      "conditions": [
+        {"metric": "waiting_requests_peak", "op": "ge", "threshold": 1, "min_observations": 3}
+      ],
+      "next_action": "observe"
+    }
+  ],
+  "combinations": [
+    {
+      "id": "pressure_and_queue",
+      "name": "KV 压力与排队联合检查",
+      "mode": "all",
+      "rules": ["capacity_pressure", "waiting_queue"],
+      "next_action": "compare_cpu_lru"
+    },
+    {
+      "id": "offload_investigation",
+      "name": "回读成本或缓存抖动调查",
+      "mode": "any",
+      "rules": ["offload_cost", "cache_churn"],
+      "next_action": "observe"
+    }
+  ],
+  "candidate_cpu_kv_blocks": 72
+}

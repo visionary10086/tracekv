@@ -78,6 +78,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8010
 | 方法与路径 | 输入 | 返回 |
 | --- | --- | --- |
 | GET /api/v1/strategies | 无 | 可执行策略 gpu_only、cpu_lru，及 apply_modes |
+| GET /api/v1/monitoring/strategies | 无 | KV 监测规则、论文来源、默认配置与自定义条件 schema |
 | POST /api/v1/strategies/evaluate | interface_version、snapshot、current_config、candidate_cpu_kv_blocks | strategy_id、config_patch、reason_codes、evidence、limitations、apply_mode=next_run |
 | POST /api/v1/runs | 实验配置 | 新 run_id 与实际配置清单 |
 | POST /api/v1/runs/{run_id}/telemetry/cache | CacheBatch | 批次回执 |
@@ -98,7 +99,7 @@ elapsed_ns 的边界由生产者记录，本接口不把它解释成纯 GPU DMA 
 | GET /api/v1/integrations | 无 | 接收端就绪、本机工具与权限、can_attempt，以及 automatic_start=when_requested_and_capable |
 | POST /api/v1/runs/{run_id}/telemetry/ebpf | EbpfBatch | batch_id、received_at_utc、event_count、duplicate |
 | GET /api/v1/runs/{run_id}/telemetry/{source}/batches/{batch_id} | source=ebpf/cache | 原始声明、接收时间与校验摘要 |
-| POST /api/v1/runs/{run_id}/analyze | 无 | 离线重算结果，仅允许任务已结束 |
+| POST /api/v1/runs/{run_id}/analyze | 可选 MonitoringProfile JSON | 离线重算结果与 KV 监测报告，仅允许任务已结束 |
 
 EbpfBatch 必填 run_id、batch_id、collector_id、clock、window_start_ns/window_end_ns、scope、events。事件 metric 为 wakeup_to_run_latency、runnable_wait、on_cpu、blocked、direct_reclaim、major_fault 或 minor_fault。duration 指标 value 单位为 ns；缺页计数事件可不提供耗时。
 
@@ -128,6 +129,8 @@ dropped_events=null 表示未知；0 必须有核对证据。这个数描述采�
 - 样例包含 synthetic=true；不要把样例改名后当成实测证据。
 
 在线交接入口：/api/v1/interfaces/guide 提供本文；/api/v1/interfaces/examples/ebpf、cache、strategy-request、strategy-response 提供对应 JSON 样例，均无需外部 CDN。
+
+KV 监测配置随实验的 monitoring_profile 字段保存。重算时提交的监测配置单独保存，后续重算沿用。报告增加 kv_monitoring.json 和可加载的 next_detection.json，规则分开启用、组合、自定义及论文对应关系见 [监测说明](kv-monitoring.md)。机器可读契约中的 monitoring_profile schema 与 GET /api/v1/monitoring/strategies 发布同一模型。
 
 ## 实验闭环更新
 

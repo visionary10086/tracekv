@@ -22,6 +22,7 @@ from app.collectors import capability, SchedulerSession
 from tools.slo import evaluate as evaluate_slo
 from collector.correlator import diagnose_system_bottlenecks
 from contracts.schema import utc_now
+from contracts.monitoring import MonitoringProfile
 from tools.benchmark import get_resource, load_cases, request_one, summarize
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -61,11 +62,13 @@ def validate_config(config):
         "timeout": 120, "startup_timeout": 600,
         "trace_profile": "sampling", "seed": 0,
         "slo_ttft_ms": None, "slo_e2e_ms": None, "slo_tpot_ms": None,
+        "monitoring_profile": {},
     }
     unknown = set(config) - set(cfg)
     if unknown:
         raise ValueError("Unknown configuration fields: " + ", ".join(sorted(unknown)))
     cfg.update(config)
+    cfg["monitoring_profile"] = MonitoringProfile.model_validate(cfg["monitoring_profile"]).model_dump()
     ranges = {"requests": (1, 10000), "warmup": (0, 100), "concurrency": (1, 4),
               "max_tokens": (1, 512), "gpu_kv_blocks": (1, 100000),
               "cpu_kv_blocks": (0, 100000), "max_model_len": (128, 32768),
@@ -146,7 +149,7 @@ def stop_server(server):
     server.wait(timeout=5)
 
 
-def analyze(out):
+def analyze(out, monitoring_profile=None):
     from app.integrations import summarize as summarize_telemetry
     manifest = json.loads((out / "manifest.json").read_text())
     telemetry = summarize_telemetry(out)
@@ -199,6 +202,21 @@ def analyze(out):
     from engine.histograms import summarize_samples
     stage_summary = summarize_samples(samples)
     write_json(out / "stage_summary.json", stage_summary)
+    from policy.monitoring import evaluate as evaluate_monitoring, report_lines
+    profile_path = out / "monitoring_profile.json"
+    if monitoring_profile is not None:
+        profile = MonitoringProfile.model_validate(monitoring_profile).model_dump()
+        write_json(profile_path, profile)
+    elif profile_path.exists():
+        profile = json.loads(profile_path.read_text(encoding="utf-8"))
+    else:
+        profile = manifest["config"].get("monitoring_profile", {})
+    monitoring = evaluate_monitoring(
+        manifest, samples, load_jsonl(out / "kv_transfers.jsonl"),
+        load_jsonl(out / "kv_cpu_occupancy.jsonl"), records, profile,
+    )
+    write_json(out / "kv_monitoring.json", monitoring)
+    write_json(out / "next_detection.json", monitoring["next_detection"]["config"])
     from app.recommendations import assess
     assessment = assess(out, manifest, summary)
     analysis = {"run_id": manifest["run_id"], "status": manifest["status"],
@@ -206,7 +224,8 @@ def analyze(out):
                 "limitations": limits, "error": manifest.get("error"),
                 "telemetry": telemetry, "telemetry_revision": telemetry["revision"], "slo": slo,
                 "trace_profile": manifest["config"].get("trace_profile", "sampling"),
-                "stage_histograms": stage_summary, "recommendation_assessment": assessment}
+                "stage_histograms": stage_summary, "recommendation_assessment": assessment,
+                "kv_monitoring": monitoring}
     diagnosis = diagnose_system_bottlenecks(samples)
     diagnosis["run_id"] = manifest["run_id"]
     analysis["diagnosis"] = diagnosis
@@ -218,6 +237,7 @@ def analyze(out):
         "source_status": manifest.get("sources", {}),
         "diagnosis": diagnosis, "limitations": limits, "telemetry": telemetry,
         "stage_histograms": stage_summary, "recommendation_assessment": assessment,
+        "kv_monitoring": monitoring,
     })
     lines = ["# TraceKV 实验报告", "", f"- run_id: {manifest['run_id']}",
              f"- 状态: {manifest['status']}", f"- 策略: {manifest['config']['policy']}",
@@ -256,11 +276,15 @@ def analyze(out):
               "- 建议复核: " + (assessment["status"] if assessment else "本次未关联策略建议"),
               "- 平台不会根据单次短负载宣称建议有效。"]
 
+    lines += report_lines(monitoring)
     (out / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return analysis
 
 
 def execute(out, cfg):
+    proxy_exceptions = os.environ.get("no_proxy", os.environ.get("NO_PROXY", ""))
+    if proxy_exceptions != "*":
+        os.environ["no_proxy"] = ",".join(filter(None, (proxy_exceptions, "127.0.0.1")))
     manifest = json.loads((out / "manifest.json").read_text())
     stop = threading.Event()
     server = None
@@ -535,12 +559,16 @@ def main():
     entry.add_argument("--config", type=Path, help="JSON experiment configuration; creates a new run_id")
     parser.add_argument("--results-dir", type=Path, default=ROOT / "results")
     parser.add_argument("--analyze-only", action="store_true")
+    parser.add_argument("--monitoring-profile", type=Path, help="JSON monitoring profile for offline reanalysis")
     args = parser.parse_args()
     if args.analyze_only:
         if args.config:
             parser.error("--analyze-only requires --run-dir")
-        analyze(args.run_dir)
+        profile = json.loads(args.monitoring_profile.read_text(encoding="utf-8")) if args.monitoring_profile else None
+        analyze(args.run_dir, profile)
         return 0
+    if args.monitoring_profile:
+        parser.error("--monitoring-profile requires --analyze-only")
     if args.config:
         try:
             config = json.loads(args.config.read_text(encoding="utf-8"))

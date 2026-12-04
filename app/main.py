@@ -12,6 +12,7 @@ from app.jobs import ARTIFACTS, Jobs
 from app.comparisons import Comparisons
 from app import integrations
 from contracts.platform import EbpfBatch, CacheBatch, StrategyRequest, StrategyAdvice
+from contracts.monitoring import MonitoringProfile
 from policy.interface import STRATEGIES, evaluate
 from app.monitor import Monitor
 from policy.demo import recommend_policy
@@ -99,6 +100,12 @@ def strategies():
     return {"interface_version": "1.0", "apply_modes": ["next_run"], "strategies": STRATEGIES}
 
 
+@app.get("/api/v1/monitoring/strategies", tags=["KV monitoring"])
+def monitoring_strategies():
+    from policy.monitoring import catalog
+    return catalog()
+
+
 @app.post("/api/v1/strategies/evaluate", tags=["Cache strategy"], response_model=StrategyAdvice)
 def strategy_recommendation(request: StrategyRequest):
     try:
@@ -147,14 +154,15 @@ def telemetry_batch(run_id: str, source: str, batch_id: str):
 
 
 @app.post("/api/v1/runs/{run_id}/analyze", tags=["Integration contracts"])
-def reanalyze(run_id: str):
+def reanalyze(run_id: str, profile: MonitoringProfile | None = None):
     from tools.run_experiment import analyze
     try:
         out = jobs.resolve(run_id)
-        manifest = json.loads((out / "manifest.json").read_text())
-        if manifest.get("status") == "running":
-            raise HTTPException(409, "Stop or finish the experiment before offline analysis")
-        return analyze(out)
+        with jobs.lock:
+            manifest = json.loads((out / "manifest.json").read_text())
+            if manifest.get("status") == "running":
+                raise HTTPException(409, "Stop or finish the experiment before offline analysis")
+            return analyze(out, profile.model_dump() if profile is not None else None)
     except (OSError, ValueError) as exc:
         raise HTTPException(404, "Experiment data not found") from exc
 
