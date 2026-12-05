@@ -4,6 +4,7 @@ const page = document.body.dataset.page;
 let contextId=null, contextVersion=0, timelineCursor=null, timelineData=null, timelineFilters={}, comparisonId=null, comparisonsList=[], appliedAdvice=null;
 try{const q=new URLSearchParams(location.search);contextId=q.has("run_id")?q.get("run_id"):sessionStorage.getItem("tracekv-run-context");if(contextId==="host")contextId=null;}catch(_){}
 let samples=[], selected=null, current=null, allRuns=[], launchPending=false, advice=null;
+let detectionConfig={}, detectionPlan=null;
 const stateNames={running:"运行中",completed:"已完成",failed:"失败",interrupted:"已停止",orphaned:"需检查"};
 const phaseNames={queued:"准备实验",starting_server:"正在加载模型…",warmup:"预热中…",measuring:"正在采集与测量",finished:"实验已结束",stopping:"正在停止并保存数据…"};
 async function api(path,options){
@@ -176,7 +177,8 @@ async function inspect(id,scroll=false){
  }catch(e){showError(e.message);}
 }
 function formConfig(){
- return {model_path:$("model").value,workload_path:$("workload").value,policy:$("policy").value,
+ return {...detectionConfig,monitoring_profile:JSON.parse($("monitoring-profile").value),
+ model_path:$("model").value,workload_path:$("workload").value,policy:$("policy").value,
  requests:Number($("requests").value),concurrency:Number($("concurrency").value),warmup:Number($("warmup").value),
  max_tokens:Number($("max-tokens").value),gpu_kv_blocks:Number($("gpu-blocks").value),cpu_kv_blocks:Number($("cpu-blocks").value),
  trace_profile:$("trace-profile").value,seed:Number($("seed").value),
@@ -190,7 +192,18 @@ function updatePolicy(reset=true){
  advice=null;appliedAdvice=null;$("apply-advice").disabled=true;
 }
 async function initExperiments(){
- const [env,catalog,integration]=await Promise.all([api("/api/v1/environment"),api("/api/v1/strategies"),api("/api/v1/integrations")]);
+ const [env,catalog,integration,monitoring]=await Promise.all([api("/api/v1/environment"),api("/api/v1/strategies"),api("/api/v1/integrations"),api("/api/v1/monitoring/strategies")]);
+ $("monitoring-profile").value=JSON.stringify(monitoring.default_profile,null,2);
+ $("monitoring-preset").onchange=()=>{
+  try{
+   const profile=JSON.parse($("monitoring-profile").value), preset=$("monitoring-preset").value;
+   if(preset!=="custom"){
+    profile.enabled=preset==="all"?monitoring.rules.map(rule=>rule.id):[preset];
+    profile.combinations=(profile.combinations||[]).filter(combo=>combo.rules.every(id=>profile.enabled.includes(id)||(profile.custom_rules||[]).some(rule=>rule.id===id)));
+    $("monitoring-profile").value=JSON.stringify(profile,null,2);
+   }
+  }catch(e){showError("监测配置 JSON 无效："+e.message);}
+ };
  const caps=integration.ebpf;
  const canAttempt=caps.can_attempt===true;
  $("trace-profile").querySelector('option[value="ebpf"]').disabled=!canAttempt;
@@ -206,6 +219,10 @@ async function initExperiments(){
  try{
   const draft=JSON.parse(sessionStorage.getItem("tracekv-experiment-draft")||"null");
   if(draft){
+   detectionConfig={...draft};
+   delete detectionConfig.recommendation_id;
+   if(draft.monitoring_profile)$("monitoring-profile").value=JSON.stringify(draft.monitoring_profile,null,2);
+   $("monitoring-preset").value="custom";
    for(const [key,id] of Object.entries(fields)){
     if(draft[key]===undefined)continue;
     if($(id).tagName==="SELECT"){
@@ -220,9 +237,48 @@ async function initExperiments(){
  }catch(_){}
  const saveDraft=()=>{try{sessionStorage.setItem("tracekv-experiment-draft",JSON.stringify({...formConfig(),recommendation_id:appliedAdvice}));}catch(_){}};
  $("policy").onchange=()=>{updatePolicy();saveDraft();};
- const draftChanged=()=>{advice=null;appliedAdvice=null;$("apply-advice").disabled=true;saveDraft();};
+ const draftChanged=()=>{advice=null;appliedAdvice=null;detectionPlan=null;$("monitoring-apply").disabled=true;$("apply-advice").disabled=true;saveDraft();};
  $("run-form").addEventListener("change",draftChanged);
  $("run-form").addEventListener("input",draftChanged);
+ $("monitoring-evaluate").onclick=async()=>{
+  showError("");$("monitoring-evaluate").disabled=true;$("monitoring-apply").disabled=true;detectionPlan=null;
+  try{
+   if(!contextId)throw new Error("请先选择已结束的实验。");
+   const sourceId=contextId, version=contextVersion, profileText=$("monitoring-profile").value;
+   const result=await api("/api/v1/runs/"+encodeURIComponent(sourceId)+"/analyze",{
+    method:"POST",headers:{"Content-Type":"application/json"},body:profileText});
+   if(version!==contextVersion||profileText!==$("monitoring-profile").value)return;
+   detectionPlan=result.kv_monitoring.next_detection.config;
+   const labels={triggered:"触发",clear:"未触发",insufficient_data:"证据不足"};
+   $("monitoring-result").textContent=result.kv_monitoring.findings.map(rule=>rule.name+" · "+labels[rule.status]).join("；")+"。已更新实验报告。";
+   $("monitoring-apply").disabled=false;
+  }catch(e){showError(e.message);}finally{$("monitoring-evaluate").disabled=false;}
+ };
+ $("monitoring-apply").onclick=()=>{
+  try{
+   if(!detectionPlan)return;
+   const updates=[];
+   for(const [key,id] of Object.entries(fields)){
+    if(detectionPlan[key]===undefined)continue;
+    const element=$(id), requested=detectionPlan[key];
+    if(element.tagName==="SELECT"){
+     const option=[...element.options].find(item=>!item.disabled&&(item.value===requested||(key==="workload_path"&&requested.endsWith("/"+item.value))));
+     if(!option)throw new Error("下一轮配置的 "+key+" 在当前环境中不可用。");
+     updates.push([element,option.value]);
+    }else updates.push([element,requested??""]);
+   }
+   for(const [element,newValue] of updates)element.value=newValue;
+   detectionConfig={...detectionPlan};
+   delete detectionConfig.recommendation_id;
+   appliedAdvice=null;advice=null;
+   $("monitoring-profile").value=JSON.stringify(detectionPlan.monitoring_profile,null,2);
+   $("monitoring-preset").value="custom";
+   $("cpu-blocks").disabled=detectionPlan.policy!=="cpu_lru";
+   $("cpu-blocks").min=detectionPlan.policy==="cpu_lru"?"1":"0";
+   $("apply-advice").disabled=true;saveDraft();
+   $("monitoring-result").textContent+=" 下一轮配置已填入，可检查后启动。";
+  }catch(e){showError(e.message);}
+ };
 
  $("recommend-button").onclick=async()=>{
   $("recommend-button").disabled=true;
@@ -281,7 +337,7 @@ function updateContextLinks(){
  const query=new URLSearchParams(location.search);query.set("run_id",contextId||"host");window.history.replaceState(null,"",location.pathname+"?"+query);
 }
 function setContext(id,refresh=true){
- contextId=id;contextVersion++;timelineCursor=null;timelineData=null;timelineFilters={};advice=null;if($("apply-advice"))$("apply-advice").disabled=true;if(page==="monitor"){$("timeline-start").value="";$("timeline-end").value="";}
+ contextId=id;contextVersion++;timelineCursor=null;timelineData=null;timelineFilters={};advice=null;detectionPlan=null;if($("monitoring-apply"))$("monitoring-apply").disabled=true;if($("apply-advice"))$("apply-advice").disabled=true;if(page==="monitor"){$("timeline-start").value="";$("timeline-end").value="";}
  try{sessionStorage.setItem("tracekv-run-context",id||"host");}catch(_){}
  updateContextLinks();renderContexts();
  if(page==="runs"){selected=id;if(!id)$("detail").hidden=true;}

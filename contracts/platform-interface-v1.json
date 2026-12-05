@@ -7,7 +7,8 @@
     "cache": "POST /api/v1/runs/{run_id}/telemetry/cache",
     "summary": "GET /api/v1/runs/{run_id}/telemetry",
     "batch": "GET /api/v1/runs/{run_id}/telemetry/{source}/batches/{batch_id}",
-    "reanalyze": "POST /api/v1/runs/{run_id}/analyze"
+    "reanalyze": "POST /api/v1/runs/{run_id}/analyze",
+    "monitoring_strategies": "GET /api/v1/monitoring/strategies"
   },
   "guide_url": "/api/v1/interfaces/guide",
   "example_urls": {
@@ -783,6 +784,286 @@
         "limitations"
       ],
       "title": "StrategyAdvice",
+      "type": "object"
+    },
+    "monitoring_profile": {
+      "$defs": {
+        "Combination": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "pattern": "^[a-z][a-z0-9_]{0,63}$",
+              "title": "Id",
+              "type": "string"
+            },
+            "name": {
+              "maxLength": 120,
+              "minLength": 1,
+              "title": "Name",
+              "type": "string"
+            },
+            "mode": {
+              "default": "all",
+              "enum": [
+                "all",
+                "any"
+              ],
+              "title": "Mode",
+              "type": "string"
+            },
+            "rules": {
+              "items": {
+                "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                "type": "string"
+              },
+              "maxItems": 12,
+              "minItems": 2,
+              "title": "Rules",
+              "type": "array"
+            },
+            "next_action": {
+              "default": "observe",
+              "enum": [
+                "observe",
+                "compare_cpu_lru",
+                "compare_gpu_only"
+              ],
+              "title": "Next Action",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "rules"
+          ],
+          "title": "Combination",
+          "type": "object"
+        },
+        "Condition": {
+          "additionalProperties": false,
+          "properties": {
+            "metric": {
+              "enum": [
+                "kv_usage_peak",
+                "kv_high_usage_streak",
+                "waiting_requests_peak",
+                "preemptions",
+                "prefix_queries",
+                "prefix_hits",
+                "prefix_hit_ratio",
+                "total_hit_ratio",
+                "external_hits",
+                "reload_jobs",
+                "reload_ms_p95",
+                "store_jobs",
+                "store_ms_p95",
+                "cpu_occupancy_peak",
+                "cpu_evicted_blocks",
+                "host_available_mb_min",
+                "ttft_ms_p95"
+              ],
+              "title": "Metric",
+              "type": "string"
+            },
+            "op": {
+              "enum": [
+                "ge",
+                "gt",
+                "le",
+                "lt"
+              ],
+              "title": "Op",
+              "type": "string"
+            },
+            "threshold": {
+              "minimum": 0,
+              "title": "Threshold",
+              "type": "number"
+            },
+            "min_observations": {
+              "default": 1,
+              "maximum": 10000,
+              "minimum": 1,
+              "title": "Min Observations",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "metric",
+            "op",
+            "threshold"
+          ],
+          "title": "Condition",
+          "type": "object"
+        },
+        "CustomRule": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "pattern": "^[a-z][a-z0-9_]{0,63}$",
+              "title": "Id",
+              "type": "string"
+            },
+            "name": {
+              "maxLength": 120,
+              "minLength": 1,
+              "title": "Name",
+              "type": "string"
+            },
+            "mode": {
+              "default": "all",
+              "enum": [
+                "all",
+                "any"
+              ],
+              "title": "Mode",
+              "type": "string"
+            },
+            "conditions": {
+              "items": {
+                "$ref": "#/$defs/Condition"
+              },
+              "maxItems": 12,
+              "minItems": 1,
+              "title": "Conditions",
+              "type": "array"
+            },
+            "next_action": {
+              "default": "observe",
+              "enum": [
+                "observe",
+                "compare_cpu_lru",
+                "compare_gpu_only"
+              ],
+              "title": "Next Action",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "conditions"
+          ],
+          "title": "CustomRule",
+          "type": "object"
+        },
+        "Thresholds": {
+          "additionalProperties": false,
+          "properties": {
+            "gpu_pressure_ratio": {
+              "default": 0.85,
+              "maximum": 1,
+              "minimum": 0,
+              "title": "Gpu Pressure Ratio",
+              "type": "number"
+            },
+            "pressure_consecutive_samples": {
+              "default": 2,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Pressure Consecutive Samples",
+              "type": "integer"
+            },
+            "prefix_hit_ratio_low": {
+              "default": 0.2,
+              "maximum": 1,
+              "minimum": 0,
+              "title": "Prefix Hit Ratio Low",
+              "type": "number"
+            },
+            "min_query_tokens": {
+              "default": 128,
+              "minimum": 1,
+              "title": "Min Query Tokens",
+              "type": "integer"
+            },
+            "reload_ms_p95_high": {
+              "default": 20,
+              "minimum": 0,
+              "title": "Reload Ms P95 High",
+              "type": "number"
+            },
+            "min_transfer_jobs": {
+              "default": 3,
+              "minimum": 1,
+              "title": "Min Transfer Jobs",
+              "type": "integer"
+            },
+            "cpu_occupancy_high": {
+              "default": 0.9,
+              "maximum": 1,
+              "minimum": 0,
+              "title": "Cpu Occupancy High",
+              "type": "number"
+            },
+            "host_available_mb_low": {
+              "default": 1024,
+              "minimum": 0,
+              "title": "Host Available Mb Low",
+              "type": "number"
+            },
+            "host_available_mb_for_offload": {
+              "default": 4096,
+              "minimum": 0,
+              "title": "Host Available Mb For Offload",
+              "type": "number"
+            }
+          },
+          "title": "Thresholds",
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "const": "1.0",
+          "default": "1.0",
+          "title": "Version",
+          "type": "string"
+        },
+        "enabled": {
+          "items": {
+            "enum": [
+              "capacity_pressure",
+              "prefix_reuse",
+              "offload_cost",
+              "cache_churn",
+              "host_memory"
+            ],
+            "type": "string"
+          },
+          "title": "Enabled",
+          "type": "array"
+        },
+        "thresholds": {
+          "$ref": "#/$defs/Thresholds"
+        },
+        "custom_rules": {
+          "items": {
+            "$ref": "#/$defs/CustomRule"
+          },
+          "maxItems": 20,
+          "title": "Custom Rules",
+          "type": "array"
+        },
+        "combinations": {
+          "items": {
+            "$ref": "#/$defs/Combination"
+          },
+          "maxItems": 20,
+          "title": "Combinations",
+          "type": "array"
+        },
+        "candidate_cpu_kv_blocks": {
+          "default": 72,
+          "maximum": 100000,
+          "minimum": 1,
+          "title": "Candidate Cpu Kv Blocks",
+          "type": "integer"
+        }
+      },
+      "title": "MonitoringProfile",
       "type": "object"
     }
   },

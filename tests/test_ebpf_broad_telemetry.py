@@ -18,6 +18,7 @@ import io
 import json
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from collector.cpu_scheduler import (
     DEFAULT_PERF_RB_PAGES,
@@ -69,13 +70,15 @@ class TestBroadTelemetryStreamParsing(unittest.TestCase):
             "STAT|map_overflow|0\n"
         )
         output = io.StringIO()
-        res = process_stream(
-            sample_stream,
-            run_id="broad-test-run",
-            output=output,
-            target_pids=[101],
-            target_comm="vllm_worker",
-        )
+        # The synthetic thread has no known owner, even if /proc/101 exists on this host.
+        with patch("collector.cpu_scheduler.ThreadTracker.refresh"):
+            res = process_stream(
+                sample_stream,
+                run_id="broad-test-run",
+                output=output,
+                target_pids=[101],
+                target_comm="vllm_worker",
+            )
 
         s = res.stats
         self.assertEqual(s.event_count, 1)

@@ -20,6 +20,12 @@
 <label class="wide">客户端 TPOT 估计 SLO / ms（可空）<input id="slo-tpot" type="number" min="0.01" step="any" placeholder="内容块粒度估计，非逐 token ITL"></label>
 </div><p id="collector-capability"></p>
 <div class="policy-advice">
+<label>KV 监测方案<select id="monitoring-preset"><option value="all">全部独立规则</option><option value="capacity_pressure">持续容量压力</option><option value="prefix_reuse">前缀复用</option><option value="offload_cost">CPU 回读成本</option><option value="cache_churn">缓存淘汰与低复用</option><option value="host_memory">整机内存余量</option><option value="custom">自定义 JSON 与组合</option></select></label>
+<details><summary>监测阈值、AND / OR 组合与自定义条件</summary><label for="monitoring-profile">监测配置 JSON</label><textarea id="monitoring-profile" rows="12" spellcheck="false">{}</textarea><p>自定义条件可选择指标、比较符和最少观测数。组合引用启用的规则 ID。<a href="/api/v1/monitoring/strategies" target="_blank">查看指标、默认配置和论文依据</a></p></details>
+<div class="form-actions"><button class="secondary" type="button" id="monitoring-evaluate">根据所选实验生成检测计划</button><button class="secondary" type="button" id="monitoring-apply" disabled>填入下一轮检测配置</button></div>
+<p id="monitoring-result" role="status">实验报告会保留规则结果和下一轮检测配置。</p>
+</div>
+<div class="policy-advice">
 <div class="form-actions"><button class="secondary" type="button" id="recommend-button" disabled>根据当前观测获取建议</button><button class="secondary" type="button" id="apply-advice" disabled>填入下一轮配置</button></div>
 <p id="advice-text" role="status">建议只用于下一轮，需要对照实验验证。</p>
 </div><p class="form-note">每次启动独立模型服务，先预热后测量；不重置每条请求的缓存。端口占用时实验失败并保留日志。</p>
