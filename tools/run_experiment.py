@@ -106,7 +106,7 @@ def validate_config(config):
 
 
 
-def create_run(config, result_root, origin="cli", comparison_id=None, recommendation=None):
+def create_run(config, result_root, origin="cli", comparison_id=None, recommendation=None, optimization_id=None):
     """Create one validated, isolated experiment, shared by CLI and web API."""
     cfg = validate_config(config)
     root = Path(result_root).resolve()
@@ -117,6 +117,7 @@ def create_run(config, result_root, origin="cli", comparison_id=None, recommenda
     (out / "logs").mkdir()
     manifest = {
         "schema_version": 1, "run_id": name, "comparison_id": comparison_id,
+        "optimization_id": optimization_id or comparison_id,
         "origin": origin, "recommendation": recommendation,
         "status": "running", "phase": "queued", "created_at_utc": utc_now(),
         "config": cfg, "recorded_requests": 0,
@@ -202,7 +203,7 @@ def analyze(out, monitoring_profile=None):
     from engine.histograms import summarize_samples
     stage_summary = summarize_samples(samples)
     write_json(out / "stage_summary.json", stage_summary)
-    from policy.monitoring import evaluate as evaluate_monitoring, report_lines
+    from policy.monitoring import evaluate as evaluate_monitoring
     profile_path = out / "monitoring_profile.json"
     if monitoring_profile is not None:
         profile = MonitoringProfile.model_validate(monitoring_profile).model_dump()
@@ -226,9 +227,16 @@ def analyze(out, monitoring_profile=None):
                 "trace_profile": manifest["config"].get("trace_profile", "sampling"),
                 "stage_histograms": stage_summary, "recommendation_assessment": assessment,
                 "kv_monitoring": monitoring}
-    diagnosis = diagnose_system_bottlenecks(samples)
+    from app.cross_layer import correlate
+    from collector.correlator import analyze_kv_pcie_transfers
+    transfers_path = out / "kv_transfers.jsonl"
+    pcie = analyze_kv_pcie_transfers(transfers_path, out / "gpu_samples.jsonl", run_id=out.name) if transfers_path.is_file() else None
+    diagnosis = diagnose_system_bottlenecks(samples, kv_pcie=pcie)
+    diagnosis["cross_layer"] = correlate(out, manifest, monitoring)
     diagnosis["run_id"] = manifest["run_id"]
     analysis["diagnosis"] = diagnosis
+    from app.provenance import diagnosis_record
+    write_json(out / "diagnosis_record.json", diagnosis_record(manifest, monitoring, diagnosis, samples))
     write_json(out / "bottleneck_diagnosis.json", diagnosis)
     write_json(out / "analysis.json", analysis)
     write_json(out / "summary.json", {
@@ -239,45 +247,8 @@ def analyze(out, monitoring_profile=None):
         "stage_histograms": stage_summary, "recommendation_assessment": assessment,
         "kv_monitoring": monitoring,
     })
-    lines = ["# TraceKV 实验报告", "", f"- run_id: {manifest['run_id']}",
-             f"- 状态: {manifest['status']}", f"- 策略: {manifest['config']['policy']}",
-             "- 缓存准备: 新服务启动后执行固定工作负载预热；未逐请求重置缓存。",
-             f"- 成功/已记录请求: {summary['successful_requests']}/{summary['requests']}",
-             f"- 计划请求数: {manifest['config']['requests']}",
-             f"- TTFT P95 (ms): {summary['client_ttft_ms_p95']}",
-             f"- E2E P95 (ms): {summary['client_e2e_ms_p95']}",
-             f"- 输出吞吐 (token/s): {summary['successful_output_tokens_per_second']}",
-             f"- 采集范围: {manifest['config'].get('trace_profile', 'sampling')}",
-             f"- SLO 达标请求: {slo['passed']}；未知: {slo['unknown']}；未配置: {not slo['configured']}",
-             f"- SLO 达标吞吐 (请求/s): {slo['goodput_requests_per_second']}",
-             "- 客户端 TPOT 为内容块粒度估计；内容块间隔不解释为逐 token ITL。",
-             f"- 错误: {manifest.get('error') or '无'}",
-             "- 短负载结果仅用于链路验收；小样本分位数不能作为性能收益结论。", "", "## 数据与限制", ""]
-    lines += ["- " + item for item in limits]
-    lines += ["", "## 调查提示", "",
-              "- 提示类型: " + diagnosis["primary_bottleneck"],
-              "- " + diagnosis["summary"],
-              "- 以上为阈值调查提示，未建立因果关系；缺失指标不能说明系统正常。",
-              "- 规则阈值未经过瓶颈分类准确率校准。",
-              "- 有效采样数: " + json.dumps(diagnosis["source_coverage"], ensure_ascii=False),
-              "", "## 可追溯文件", "",
-              "- 配置与进程记录: manifest.json",
-              "- 请求与统计: requests.jsonl、request_summary.json",
-              "- 原始采样与窗口结果: snapshots.jsonl、aligned_snapshots.jsonl",
-              "- 调查依据: bottleneck_diagnosis.json",
-              "- 统一结果清单: summary.json",
-              "- 外部缓存与 eBPF 接入统计: telemetry_summary.json", "", "## 外部接入数据", "",
-              "- 缓存事件数: " + str(telemetry["sources"]["cache"]["event_count"]),
-              "- eBPF 事件数: " + str(telemetry["sources"]["ebpf"]["event_count"]),
-              "- 缺失与采集失败、目标范围和丢失统计见 telemetry_summary.json。",
-              "- 外部批次不混入实时快照调查规则，也不构成逐请求因果证明。",
-              "", "## 阶段指标与建议复核", "",
-              "- 排队/prefill/decode 等带标签直方图见 stage_summary.json。",
-              "- 建议复核: " + (assessment["status"] if assessment else "本次未关联策略建议"),
-              "- 平台不会根据单次短负载宣称建议有效。"]
-
-    lines += report_lines(monitoring)
-    (out / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    from tools.report import run_report
+    run_report(out, manifest, analysis)
     return analysis
 
 

@@ -740,7 +740,7 @@ def compute_lagged_correlation(x, y, max_lag=3):
 
 def analyze_kv_pcie_transfers(kv_transfers_path, gpu_samples_path,
                               sched_summary_path=None,
-                              pcie_theoretical_bandwidth_mb_per_s=None):
+                              pcie_theoretical_bandwidth_mb_per_s=None, run_id=None):
     """Summarize co-observed transfers and sparse, device-wide PCIe samples.
 
     An explicit measured/configured link capacity is required for a capacity
@@ -760,7 +760,8 @@ def analyze_kv_pcie_transfers(kv_transfers_path, gpu_samples_path,
     for line in path.read_text().splitlines():
         try:
             rec = json.loads(line)
-            if rec.get("status") == "completed":
+            if (rec.get("status") == "completed" and not rec.get("synthetic")
+                    and (run_id is None or rec.get("run_id", run_id) == run_id)):
                 transfers.append(rec)
         except (ValueError, AttributeError):
             continue
@@ -770,6 +771,8 @@ def analyze_kv_pcie_transfers(kv_transfers_path, gpu_samples_path,
         for line in gpu_path.read_text().splitlines():
             try:
                 sample = parse_legacy_gpu_sample(line)
+                if sample.get("synthetic") or (run_id and sample.get("run_id") not in (None, "", run_id)):
+                    continue
                 for key, values in (("pcie_tx_kb_per_s", tx_values), ("pcie_rx_kb_per_s", rx_values)):
                     value = sample.get(key)
                     if _finite(value) and value >= 0:
@@ -902,6 +905,8 @@ def diagnose_system_bottlenecks(snapshots, lagged_corr=None, kv_pcie=None):
         "metrics_summary": {
             "sched_scope": sorted({s.get("sched", {}).get("scope", "unknown") for s in snapshots}),
             "max_sched_p99_us": max_sched, "max_psi_cpu_avg10": max_cpu,
+            "max_runwait_p99_us": max_rw, "peak_direct_reclaim_ms": max_rec,
+            "peak_compaction_ms": max_comp, "peak_futex_stall_ms": max_futex,
             "max_psi_mem_avg10": max_mem, "max_psi_io_avg10": max_io,
             "avg_gpu_utilization_pct": gpu_mean, "peak_pcie_bus_saturation_pct": pcie},
         "lagged_correlation": lagged_corr, "kv_pcie_transfer_analysis": kv_pcie,

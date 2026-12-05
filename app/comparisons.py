@@ -4,19 +4,24 @@ import json
 import math
 from pathlib import Path
 import random
+import re
 import statistics
 import threading
 from uuid import uuid4
 from contracts.schema import utc_now
 from app.runtime import identity, alive
 from app.collectors import capability
+from app.provenance import build_decision, read_json
 from tools.run_experiment import validate_config, write_json, load_jsonl, analyze
 
 
 def validate_request(data):
-    allowed = {"base_config","policies","trace_profiles","repetitions","cpu_kv_blocks","order_seed","effect_threshold_pct"}
+    allowed = {"base_config","policies","trace_profiles","repetitions","cpu_kv_blocks","order_seed","effect_threshold_pct","optimization_id"}
     if not isinstance(data,dict) or set(data)-allowed:
         raise ValueError("Unknown comparison fields")
+    task = data.get("optimization_id")
+    if task is not None and (not isinstance(task, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", task)):
+        raise ValueError("Invalid optimization_id")
     base = validate_config(data.get("base_config",{}))
     policies = data.get("policies",["gpu_only","cpu_lru"])
     traces = data.get("trace_profiles",["off","sampling"])
@@ -37,7 +42,7 @@ def validate_request(data):
         raise ValueError("effect_threshold_pct must be finite in [0,100]")
     if "ebpf" in traces and not capability()["can_attempt"]:
         raise ValueError("Requested eBPF profile unavailable: "+str(capability()["reason"]))
-    return dict(base_config=base,policies=policies,trace_profiles=traces,repetitions=repetitions,
+    return dict(optimization_id=task,base_config=base,policies=policies,trace_profiles=traces,repetitions=repetitions,
                 cpu_kv_blocks=cpu,order_seed=seed,effect_threshold_pct=threshold)
 
 
@@ -151,22 +156,8 @@ def summarize_comparison(folder, result_root):
             if cell["policy"]=="cpu_lru":
                 cell["comparison_result"]="incomparable_or_unverified_identity"
     write_json(folder/"summary.json",summary)
-    lines=["# TraceKV 多轮对照报告","",f"- comparison_id: {manifest['comparison_id']}",f"- 状态: {manifest['status']}","",
-           "| 策略/采集范围 | 完成/失败或中断 | 成功请求 | 观察结论 |","| --- | --- | --- | --- |"]
-    for key,cell in cells.items():
-        lines.append(f"| {key} | {cell['completed']}/{cell['failed_or_interrupted']} | {cell['successful_requests']} | {cell['comparison_result']} |")
-    lines+=["","## 各组合描述统计","",
-            "| 组合 | TTFT P95 均值 ms | E2E P95 均值 ms | 客户端 TPOT 估计 P95 均值 ms | SLO 达标吞吐均值 请求/s |",
-            "| --- | --- | --- | --- | --- |"]
-    for key,cell in cells.items():
-        stats=cell["descriptive_statistics"]
-        lines.append(f"| {key} | {stats['client_ttft_ms_p95']['mean']} | {stats['client_e2e_ms_p95']['mean']} | {stats['client_tpot_estimate_ms_p95']['mean']} | {cell['slo_goodput_mean']} |")
-    lines+=["","## 采集开销对照（描述性结果）",""]+["- "+json.dumps(row,ensure_ascii=False) for row in overhead]
-    lines+=["","## 可比性核验",""]+["- "+key+": "+json.dumps(value,ensure_ascii=False) for key,value in source_sets.items()]
-    lines+=["","## 执行配置","",json.dumps(manifest["config"],ensure_ascii=False,indent=2)]
-    lines+=["","## 原始实验",""]+["- 第 "+str(m["repeat"])+" 轮 "+m["policy"]+"/"+m["trace_profile"]+" "+str(m.get("run_id") or "未启动")+"："+m["status"]+("；"+m["error"] if m.get("error") else "") for m in manifest["members"]]
-    lines+=["","## 评价规则与限制",""]+["- "+s for s in summary["limitations"]]
-    (folder/"report.md").write_text("\n".join(lines)+"\n")
+    from tools.report import comparison_report
+    comparison_report(folder, manifest, summary)
     return summary
 
 
@@ -198,7 +189,8 @@ class Comparisons:
             self.root.mkdir(parents=True,exist_ok=True)
             folder=self.root/name
             folder.mkdir()
-            manifest={"comparison_id":name,"status":"running","created_at_utc":utc_now(),"owner_identity":identity(),
+            manifest={"comparison_id":name,"optimization_id":config["optimization_id"] or name,
+                      "status":"running","created_at_utc":utc_now(),"owner_identity":identity(),
                       "config":config,"members":schedule(config)}
             write_json(folder/"manifest.json",manifest)
             self.jobs.reservation=name
@@ -216,7 +208,8 @@ class Comparisons:
                 cfg=dict(manifest["config"]["base_config"],policy=member["policy"],trace_profile=member["trace_profile"],
                          cpu_kv_blocks=manifest["config"]["cpu_kv_blocks"] if member["policy"]=="cpu_lru" else 0)
                 try:
-                    run=self.jobs.start(cfg,comparison_id=manifest["comparison_id"],reservation=manifest["comparison_id"])
+                    run=self.jobs.start(cfg,comparison_id=manifest["comparison_id"],reservation=manifest["comparison_id"],
+                                        optimization_id=manifest.get("optimization_id", manifest["comparison_id"]))
                     member.update(run_id=run["run_id"],status="running")
                     write_json(folder/"manifest.json",manifest)
                     proc=self.jobs.process
@@ -267,15 +260,45 @@ class Comparisons:
         if manifest["status"]=="running" and not (name==self.active_id and self.thread and self.thread.is_alive()):
             manifest["status"]="external_running" if alive(manifest.get("owner_identity")) else "interrupted"
             manifest["error"]="Controller ownership changed; member runs retain their individual process state."
-        result={"manifest":manifest}
+        result={"manifest":manifest, "decisions": {
+            profile: f"/api/v1/comparisons/{name}/decisions/{profile}"
+            for profile in ("off", "sampling", "ebpf")
+            if (folder / f"decision-{profile}.json").is_file()
+        }}
         if (folder/"summary.json").exists():
             result["summary"]=json.loads((folder/"summary.json").read_text())
         return result
 
-    def list(self):
+    def decision(self, name, profile, request=None):
+        if profile not in ("off", "sampling", "ebpf"):
+            raise ValueError("Unknown trace profile")
+        folder = self.resolve(name)
+        path = folder / f"decision-{profile}.json"
+        with self.lock:
+            if path.exists():
+                saved = read_json(path)
+                if request and (saved["outcome"], saved["reason"]) != (request.outcome, request.reason):
+                    raise ValueError("A different decision has already been recorded for this profile")
+                return saved
+            if request is None:
+                raise FileNotFoundError(path)
+            with self.jobs.lock:
+                record = build_decision(self.jobs, folder, profile, request)
+                write_json(path, record)
+            return record
+
+    def list(self, optimization_id=None):
         if not self.root.exists():
             return []
-        return [self.get(p.name)["manifest"] for p in sorted(self.root.iterdir(),reverse=True) if p.is_dir() and not p.is_symlink()][:100]
+        found = []
+        for path in sorted(self.root.iterdir(), reverse=True):
+            if path.is_dir() and not path.is_symlink():
+                manifest = self.get(path.name)["manifest"]
+                if optimization_id is None or manifest.get("optimization_id", path.name) == optimization_id:
+                    found.append(manifest)
+                    if len(found) == 100:
+                        break
+        return found
 
     def close(self):
         self.stop_event.set()

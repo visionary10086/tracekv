@@ -1,0 +1,204 @@
+"""Render saved run, comparison and optimization evidence without starting an experiment."""
+import argparse
+from html import escape
+import json
+from pathlib import Path
+import tempfile
+from urllib.parse import quote
+
+from policy.monitoring import report_lines
+
+
+def cross_layer_lines(cross):
+    if not cross:
+        return []
+    lines = ["", "## 跨层诊断", "", "- 状态 " + cross["status"],
+             "- 缺失证据 " + (", ".join(cross["missing"]) or "无"),
+             "- 同一时间窗内的观测需要受控对照验证。"]
+    for finding in cross["findings"]:
+        evidence = finding["evidence"]
+        kernel = max(evidence["kernel"], key=lambda row: row["value_ms"])
+        metrics = ", ".join(sorted({row["metric"] for row in evidence["cache"]}))
+        lines.append(f"- {finding['window_start_utc']} 至 {finding['window_end_utc']} "
+                     f"线程 {kernel['tid']} 的 {kernel['metric']} 峰值 {kernel['value_ms']:.2f} ms，"
+                     f"同窗 KV 指标 {metrics}，首 token 等待区间涉及 {len(evidence['requests'])} 个请求。")
+    return lines
+
+
+def run_bars(summary):
+    return [(name, summary.get(key)) for name, key in (
+        ("首 token P50", "client_ttft_ms_p50"), ("首 token P95", "client_ttft_ms_p95"),
+        ("端到端 P50", "client_e2e_ms_p50"), ("端到端 P95", "client_e2e_ms_p95"))]
+
+
+def publish(folder, lines, bars, chart_title="请求延迟（ms）", links=()):
+    lines = [str(line) for line in lines]
+    save(folder / "report.md", "\n".join(lines) + "\n")
+    title = escape(lines[0].lstrip("# "))
+    content = []
+    table = False
+    for line in lines:
+        if line.startswith("|"):
+            cells = [cell.strip() for cell in line.strip("|").split("|")]
+            if all(set(cell) <= {" ", "-", ":"} for cell in cells):
+                continue
+            tag = "td" if table else "th"
+            if not table:
+                content.append("<table>")
+                table = True
+            content.append("<tr>" + "".join(f"<{tag}>{escape(cell)}</{tag}>" for cell in cells) + "</tr>")
+            continue
+        if table:
+            content.append("</table>")
+            table = False
+        if line.startswith("## "):
+            content.append("<h2>" + escape(line[3:]) + "</h2>")
+        elif line.startswith("# "):
+            content.append("<h1>" + escape(line[2:]) + "</h1>")
+        elif line.strip():
+            content.append("<p>" + escape(line.removeprefix("- ")) + "</p>")
+    if table:
+        content.append("</table>")
+    values = [(str(label), value) for label, value in bars if isinstance(value, (int, float)) and value >= 0]
+    if values:
+        maximum = max(1, max(v for _, v in values))
+        content.insert(1, "<figure><figcaption>" + escape(chart_title) + "</figcaption>" + "".join(
+            f"<div>{escape(label)} <meter min='0' max='{maximum}' value='{v}'></meter> {v:.2f}</div>"
+            for label, v in values) + "</figure>")
+    files = [(name, name) for name in ("manifest.json", "analysis.json", "summary.json", "history.json",
+             "diagnosis_record.json", "requests.jsonl") if (folder / name).is_file()]
+    content.append("<nav>" + " · ".join(f'<a href="{escape(url, quote=True)}">{escape(label)}</a>'
+                   for label, url in [*files, *links]) + "</nav>")
+    css = ("body{font:16px/1.5 system-ui,sans-serif;max-width:66rem;margin:auto;padding:2rem;color:#172e34}"
+           "h1,h2,figcaption{color:#145955}p,td{overflow-wrap:anywhere}table{border-collapse:collapse}"
+           "th,td{border:1px solid #b4cbc7;padding:.4rem}figure{margin:1rem 0;padding:1rem;background:#eff6f4}"
+           "meter{width:35%;accent-color:#136a60}nav{margin-top:2rem}a{color:#005f8a}")
+    save(folder / "report.html", f"<!doctype html><html lang='zh-CN'><meta charset='utf-8'><meta name='viewport' "
+         f"content='width=device-width,initial-scale=1'><title>{title}</title><style>{css}</style><main>"
+         + "\n".join(content) + "</main></html>")
+
+
+def optimization_report(folder, state):
+    best = state["best_config"]
+    lines = ["# TraceKV 自适应优化报告", "", f"- 任务 {state['optimization_id']}",
+             f"- 状态 {state['status']}，停止原因 {state.get('stop_reason', '运行中')}",
+             f"- 保留配置 {best['policy']}，GPU 块 {best['gpu_kv_blocks']}，CPU 块 {best['cpu_kv_blocks']}",
+             f"- 接受门槛为每组成对实验首 token P95 改善超过 {state['minimum_ttft_gain_pct']}%。"]
+    bars = []
+    for step in state["rounds"]:
+        lines += ["", f"## 第 {step['round']} 轮", "", f"- 建议来源 {step['source_run_id']}",
+                  f"- 尝试原因 {step['candidate_reason']}", "- 配置变更 " + json.dumps(step["config_diff"], ensure_ascii=False),
+                  f"- 结论 {step['outcome']}，依据 {step.get('reason', '等待实验完成')}",
+                  "| 重复 | 角色 | run_id | TTFT P95 ms | SLO 达标吞吐 req/s | 可用主机内存最低 MB |",
+                  "| --- | --- | --- | --- | --- | --- |"]
+        for pair in step["pairs"]:
+            for role in ("baseline", "candidate"):
+                if role not in pair:
+                    continue
+                run = pair[role]
+                metrics = run["request_summary"]
+                p95 = metrics.get("client_ttft_ms_p95")
+                bars.append((f"轮 {step['round']} / 重复 {pair['repeat']} / {role}", p95))
+                goodput = metrics.get("slo", {}).get("goodput_requests_per_second")
+                lines.append(f"| {pair['repeat']} | {role} | {run['run_id']} | {p95} | {goodput} | {run['host_available_mb_min']} |")
+    links = [(r["run_id"], "../../" + quote(r["run_id"], safe="") + "/report.html") for r in state["runs"]]
+    publish(folder, lines, bars, "各轮首 token P95（ms）", links)
+
+
+def render(folder):
+    def read(name):
+        return json.loads((folder / name).read_text(encoding="utf-8"))
+    if (folder / "history.json").is_file():
+        optimization_report(folder, read("history.json"))
+    else:
+        manifest = read("manifest.json")
+        if "members" in manifest:
+            comparison_report(folder, manifest, read("summary.json"))
+        else:
+            run_report(folder, manifest, read("analysis.json"))
+    return folder / "report.html"
+
+
+def save(path, content):
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as handle:
+        temp = Path(handle.name)
+        handle.write(content)
+    try:
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def run_report(out, manifest, analysis):
+    summary, slo = analysis["summary"], analysis["slo"]
+    monitoring, diagnosis = analysis.get("kv_monitoring"), analysis["diagnosis"]
+    limits, telemetry = analysis["limitations"], analysis["telemetry"]
+    assessment = analysis.get("recommendation_assessment")
+    lines = ["# TraceKV 实验报告", "", f"- run_id: {manifest['run_id']}",
+             f"- 状态: {manifest['status']}", f"- 策略: {manifest['config']['policy']}",
+             "- 缓存准备: 新服务启动后执行固定工作负载预热；未逐请求重置缓存。",
+             f"- 成功/已记录请求: {summary['successful_requests']}/{summary['requests']}",
+             f"- 计划请求数: {manifest['config']['requests']}",
+             f"- TTFT P95 (ms): {summary['client_ttft_ms_p95']}",
+             f"- E2E P95 (ms): {summary['client_e2e_ms_p95']}",
+             f"- 输出吞吐 (token/s): {summary['successful_output_tokens_per_second']}",
+             f"- 采集范围: {manifest['config'].get('trace_profile', 'sampling')}",
+             f"- SLO 达标请求: {slo['passed']}；未知: {slo['unknown']}；未配置: {not slo['configured']}",
+             f"- SLO 达标吞吐 (请求/s): {slo['goodput_requests_per_second']}",
+             "- 客户端 TPOT 为内容块粒度估计；内容块间隔不解释为逐 token ITL。",
+             f"- 错误: {manifest.get('error') or '无'}",
+             "- 短负载结果仅用于链路验收；小样本分位数不能作为性能收益结论。", "", "## 数据与限制", ""]
+    lines += ["- " + item for item in limits]
+    lines += ["", "## 调查提示", "",
+              "- 提示类型: " + diagnosis["primary_bottleneck"],
+              "- " + diagnosis["summary"],
+              "- 以上为阈值调查提示，未建立因果关系；缺失指标不能说明系统正常。",
+              "- 规则阈值未经过瓶颈分类准确率校准。",
+              "- 有效采样数: " + json.dumps(diagnosis["source_coverage"], ensure_ascii=False),
+              "", "## 可追溯文件", "",
+              "- 配置与进程记录: manifest.json",
+              "- 请求与统计: requests.jsonl、request_summary.json",
+              "- 原始采样与窗口结果: snapshots.jsonl、aligned_snapshots.jsonl",
+              "- 调查依据: bottleneck_diagnosis.json",
+              "- 统一结果清单: summary.json",
+              "- 外部缓存与 eBPF 接入统计: telemetry_summary.json", "", "## 外部接入数据", "",
+              "- 缓存事件数: " + str(telemetry["sources"]["cache"]["event_count"]),
+              "- eBPF 事件数: " + str(telemetry["sources"]["ebpf"]["event_count"]),
+              "- 缺失与采集失败、目标范围和丢失统计见 telemetry_summary.json。",
+              "- 外部批次不混入实时快照调查规则，也不构成逐请求因果证明。",
+              "", "## 阶段指标与建议复核", "",
+              "- 排队/prefill/decode 等带标签直方图见 stage_summary.json。",
+              "- 建议复核: " + (assessment["status"] if assessment else "本次未关联策略建议"),
+              "- 平台不会根据单次短负载宣称建议有效。"]
+
+    if monitoring:
+        lines += report_lines(monitoring)
+    lines += cross_layer_lines(diagnosis.get("cross_layer", {}))
+    publish(out, lines, run_bars(summary))
+
+
+def comparison_report(folder, manifest, summary):
+    cells, overhead = summary["cells"], summary["instrumentation_comparisons"]
+    source_sets = summary["identity_checks"]
+    lines=["# TraceKV 多轮对照报告","",f"- comparison_id: {manifest['comparison_id']}",f"- 状态: {manifest['status']}","",
+           "| 策略/采集范围 | 完成/失败或中断 | 成功请求 | 观察结论 |","| --- | --- | --- | --- |"]
+    for key,cell in cells.items():
+        lines.append(f"| {key} | {cell['completed']}/{cell['failed_or_interrupted']} | {cell['successful_requests']} | {cell['comparison_result']} |")
+    lines+=["","## 各组合描述统计","",
+            "| 组合 | TTFT P95 均值 ms | E2E P95 均值 ms | 客户端 TPOT 估计 P95 均值 ms | SLO 达标吞吐均值 请求/s |",
+            "| --- | --- | --- | --- | --- |"]
+    for key,cell in cells.items():
+        stats=cell["descriptive_statistics"]
+        lines.append(f"| {key} | {stats['client_ttft_ms_p95']['mean']} | {stats['client_e2e_ms_p95']['mean']} | {stats['client_tpot_estimate_ms_p95']['mean']} | {cell['slo_goodput_mean']} |")
+    lines+=["","## 采集开销对照（描述性结果）",""]+["- "+json.dumps(row,ensure_ascii=False) for row in overhead]
+    lines+=["","## 可比性核验",""]+["- "+key+": "+json.dumps(value,ensure_ascii=False) for key,value in source_sets.items()]
+    lines+=["","## 执行配置","",json.dumps(manifest["config"],ensure_ascii=False,indent=2)]
+    lines+=["","## 原始实验",""]+["- 第 "+str(m["repeat"])+" 轮 "+m["policy"]+"/"+m["trace_profile"]+" "+str(m.get("run_id") or "未启动")+"："+m["status"]+("；"+m["error"] if m.get("error") else "") for m in manifest["members"]]
+    lines+=["","## 评价规则与限制",""]+["- "+s for s in summary["limitations"]]
+    publish(folder, lines, [(key, cell["descriptive_statistics"]["client_e2e_ms_p95"]["mean"]) for key, cell in cells.items()], "各组合按轮 E2E P95 均值（ms）")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folder", type=Path, help="Run, comparison or optimization directory")
+    print(render(parser.parse_args().folder))

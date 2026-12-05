@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.jobs import ARTIFACTS, Jobs
 from app.comparisons import Comparisons
+from app.provenance import DecisionInput, TraceProfile
 from app import integrations
 from contracts.platform import EbpfBatch, CacheBatch, StrategyRequest, StrategyAdvice
 from contracts.monitoring import MonitoringProfile
@@ -201,8 +202,8 @@ def evaluate_policy(snapshot: dict):
 
 
 @app.get("/api/v1/comparisons")
-def list_comparisons():
-    return {"comparisons":comparisons.list()}
+def list_comparisons(optimization_id: str | None = None):
+    return {"comparisons":comparisons.list(optimization_id)}
 
 
 @app.post("/api/v1/comparisons",status_code=202)
@@ -223,6 +224,24 @@ def get_comparison(comparison_id: str):
         raise HTTPException(404,"Comparison not found") from exc
 
 
+@app.get("/api/v1/comparisons/{comparison_id}/decisions/{profile}")
+def get_decision(comparison_id: str, profile: TraceProfile):
+    try:
+        return comparisons.decision(comparison_id, profile)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(404, "Decision not found") from exc
+
+
+@app.put("/api/v1/comparisons/{comparison_id}/decisions/{profile}")
+def record_decision(comparison_id: str, profile: TraceProfile, decision: DecisionInput):
+    try:
+        return comparisons.decision(comparison_id, profile, decision)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Comparison or member run not found") from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
 @app.post("/api/v1/comparisons/{comparison_id}/stop",status_code=202)
 def stop_comparison(comparison_id: str):
     try:
@@ -233,13 +252,13 @@ def stop_comparison(comparison_id: str):
 
 @app.get("/api/v1/comparisons/{comparison_id}/files/{filename}")
 def comparison_file(comparison_id: str,filename: str):
-    if filename not in ("manifest.json","summary.json","report.md"):
+    if filename not in ("manifest.json","summary.json","report.md","report.html"):
         raise HTTPException(404,"Unknown artifact")
     try:
         path=comparisons.resolve(comparison_id)/filename
         if not path.is_file():
             raise FileNotFoundError(filename)
-        return FileResponse(path,filename=filename,media_type="text/plain; charset=utf-8")
+        return FileResponse(path,filename=filename,media_type="text/html" if filename == "report.html" else "text/plain; charset=utf-8")
     except (ValueError,OSError) as exc:
         raise HTTPException(404,"Artifact not found") from exc
 
@@ -331,7 +350,8 @@ def get_artifact(run_id: str, filename: str):
         path = folder / filename
         if not path.resolve().is_relative_to(folder) or not path.is_file():
             raise FileNotFoundError(filename)
-        return FileResponse(path, filename=Path(filename).name, media_type="text/plain; charset=utf-8")
+        return FileResponse(path, filename=Path(filename).name,
+                            media_type="text/html" if filename == "report.html" else "text/plain; charset=utf-8")
     except (ValueError, OSError) as exc:
         raise HTTPException(404, "Artifact not found") from exc
 
