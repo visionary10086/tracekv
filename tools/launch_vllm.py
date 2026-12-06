@@ -1,6 +1,7 @@
 """Version-checked Linux vLLM launcher. Does not install or upgrade anything."""
 import argparse
 import importlib.metadata
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -10,13 +11,26 @@ import sys
 from datetime import datetime, timezone
 
 
-def cpu_lru_config(cpu_blocks, output):
+def loopback_host():
+    value = os.environ.get("TRACEKV_LOOPBACK_HOST", "127.0.0.1")
+    try:
+        address = ipaddress.IPv4Address(value)
+    except ipaddress.AddressValueError as exc:
+        raise ValueError("TRACEKV_LOOPBACK_HOST must be an IPv4 loopback address") from exc
+    if not address.is_loopback:
+        raise ValueError("TRACEKV_LOOPBACK_HOST must be an IPv4 loopback address")
+    return str(address)
+
+
+def cpu_lru_config(cpu_blocks, output, eviction_policy="lru", seed=0):
     return {
         "kv_connector": "OffloadingConnector",
         "kv_role": "kv_both",
         "kv_connector_extra_config": {
             "num_cpu_blocks": cpu_blocks,
             "eviction_policy": "lru",
+            "tracekv_eviction_policy": eviction_policy,
+            "tracekv_seed": seed,
             "spec_name": "TraceKVCPUOffloadingSpec",
             "spec_module_path": "tracekv_offload",
             "trace_dir": str(output.resolve()),
@@ -36,9 +50,12 @@ def main():
     parser.add_argument("--max-num-seqs", type=int, default=4)
     parser.add_argument("--num-gpu-blocks-override", type=int, help="Fix the GPU KV block budget for an experiment")
     parser.add_argument("--cpu-kv-blocks", type=int, help="Enable traced CPU KV offloading with this LRU block budget")
+    parser.add_argument("--cpu-eviction-policy", choices=("fifo", "lru", "lfu", "clock", "sieve", "random"), default="lru")
+    parser.add_argument("--cache-policy-seed", type=int, default=0)
     parser.add_argument("--enforce-eager", action="store_true", help="Avoid CUDA graph capture for initial low-memory checks")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
+    host = loopback_host()
     if platform.system() != "Linux":
         parser.error("Run the inference server in a verified Linux environment; Windows inventory alone is insufficient")
     if not 0 < args.gpu_memory_utilization < 1 or args.max_model_len <= 0 or args.max_num_seqs <= 0 or not 1 <= args.port <= 65535:
@@ -48,6 +65,10 @@ def main():
         parser.error("KV block budgets must be positive")
     if args.cpu_kv_blocks is not None and args.expected_version != "0.11.2":
         parser.error("Traced CPU LRU requires vLLM 0.11.2")
+    if args.cpu_kv_blocks is None and args.cpu_eviction_policy != "lru":
+        parser.error("--cpu-eviction-policy requires --cpu-kv-blocks")
+    if not 0 <= args.cache_policy_seed <= 2147483647:
+        parser.error("--cache-policy-seed must be a nonnegative 32-bit integer")
     if not Path(args.model).is_dir() and not args.revision:
         parser.error("Remote model requires --revision; alternatively provide a local model directory")
     version = importlib.metadata.version("vllm")
@@ -55,7 +76,7 @@ def main():
         parser.error(f"Installed vLLM {version} differs from requested {args.expected_version}")
     command = [sys.executable, "-m", "vllm.entrypoints.openai.api_server",
                "--model", args.model, "--served-model-name", args.served_name,
-               "--host", "127.0.0.1", "--port", str(args.port),
+               "--host", host, "--port", str(args.port),
                "--max-model-len", str(args.max_model_len),
                "--gpu-memory-utilization", str(args.gpu_memory_utilization),
                "--max-num-seqs", str(args.max_num_seqs)]
@@ -68,9 +89,9 @@ def main():
     env = None
     if args.cpu_kv_blocks is not None:
         command += ["--enable-prefix-caching", "--kv-transfer-config",
-                    json.dumps(cpu_lru_config(args.cpu_kv_blocks, args.out))]
+                    json.dumps(cpu_lru_config(args.cpu_kv_blocks, args.out, args.cpu_eviction_policy, args.cache_policy_seed))]
         env = os.environ.copy()
-        python_paths = [str(Path(__file__).resolve().parent)]
+        python_paths = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
         if env.get("PYTHONPATH"):
             python_paths.append(env["PYTHONPATH"])
         env["PYTHONPATH"] = os.pathsep.join(python_paths)
@@ -84,7 +105,7 @@ def main():
     (args.out / "requirements_actual.txt").write_text(freeze.stdout, encoding="utf-8")
     if freeze.returncode:
         (args.out / "requirements_error.txt").write_text(freeze.stderr, encoding="utf-8")
-    print("Starting foreground server on 127.0.0.1; logs:", args.out / "server.log", flush=True)
+    print(f"Starting foreground server on {host}; logs:", args.out / "server.log", flush=True)
     with (args.out / "server.log").open("w", encoding="utf-8") as log:
         result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, env=env)
     return result.returncode

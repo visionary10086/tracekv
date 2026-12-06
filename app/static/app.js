@@ -228,7 +228,7 @@ function formConfig(){
  slo_tpot_ms:$("slo-tpot").value?Number($("slo-tpot").value):null};
 }
 function updatePolicy(reset=true){
- const enabled=$("policy").value==="cpu_lru";$("cpu-blocks").disabled=!enabled;$("cpu-blocks").min=enabled?"1":"0";
+ const enabled=$("policy").value!=="gpu_only";$("cpu-blocks").disabled=!enabled;$("cpu-blocks").min=enabled?"1":"0";
  if(reset)$("cpu-blocks").value=enabled?72:0;
  advice=null;appliedAdvice=null;$("apply-advice").disabled=true;if($("advice-preview"))$("advice-preview").hidden=true;
 }
@@ -240,7 +240,7 @@ async function initExperiments(){
    const profile=JSON.parse($("monitoring-profile").value), preset=$("monitoring-preset").value;
    if(preset!=="custom"){
     profile.enabled=preset==="all"?monitoring.rules.map(rule=>rule.id):[preset];
-    profile.combinations=(profile.combinations||[]).filter(combo=>combo.rules.every(id=>profile.enabled.includes(id)||(profile.custom_rules||[]).some(rule=>rule.id===id)));
+    profile.combinations=(profile.combinations||[]).filter(combo=>combo.rules.every(id=>profile.enabled.includes(id)||[...(profile.custom_rules||[]),...(profile.detectors||[])].some(rule=>rule.id===id)));
     $("monitoring-profile").value=JSON.stringify(profile,null,2);
    }
   }catch(e){showError("监测配置 JSON 无效："+e.message);}
@@ -254,7 +254,18 @@ async function initExperiments(){
   const option=document.createElement("option");option.value=v;option.textContent=v;$(id).append(option);
  }
  $("policy").replaceChildren();
- for(const strategy of catalog.strategies){const option=document.createElement("option");option.value=strategy.id;option.textContent=strategy.name;option.disabled=!strategy.available;$("policy").append(option);}
+ const policyChoices=document.createElement("fieldset");policyChoices.id="batch-policies";
+ const policyLegend=document.createElement("legend");policyLegend.textContent="对比 CPU 缓存算法";policyChoices.append(policyLegend);
+ $("batch-cpu").parentElement.before(policyChoices);
+ $("batch-cpu").parentElement.firstChild.textContent="CPU 缓存块预算";
+ document.querySelector(".batch-panel .tag").textContent="GPU-only × 缓存替换算法";
+ for(const strategy of catalog.strategies){
+  const option=document.createElement("option");option.value=strategy.id;option.textContent=strategy.name;option.disabled=!strategy.available;$("policy").append(option);
+  if(strategy.id!=="gpu_only"){
+   const check=document.createElement("input");check.type="checkbox";check.value=strategy.id;check.name="batch-policy";check.checked=strategy.id==="cpu_lru";
+   const label=document.createElement("label");label.className="check";label.append(check,document.createTextNode(strategy.name));$("batch-policies").append(label);
+  }
+ }
  if(!env.models.length)showError("未找到本地模型，请检查模型目录。");
  const fields={model_path:"model",workload_path:"workload",policy:"policy",requests:"requests",concurrency:"concurrency",warmup:"warmup",max_tokens:"max-tokens",gpu_kv_blocks:"gpu-blocks",cpu_kv_blocks:"cpu-blocks",trace_profile:"trace-profile",seed:"seed",slo_ttft_ms:"slo-ttft",slo_e2e_ms:"slo-e2e",slo_tpot_ms:"slo-tpot"};
  try{
@@ -270,8 +281,8 @@ async function initExperiments(){
      if([...$(id).options].some(o=>o.value===draft[key]&&!o.disabled))$(id).value=draft[key];
     }else if(Number.isFinite(draft[key])||draft[key]===null)$(id).value=draft[key]??"";
    }
-   $("cpu-blocks").disabled=$("policy").value!=="cpu_lru";
-   $("cpu-blocks").min=$("policy").value==="cpu_lru"?"1":"0";
+   $("cpu-blocks").disabled=$("policy").value==="gpu_only";
+   $("cpu-blocks").min=$("policy").value==="gpu_only"?"0":"1";
    appliedAdvice=draft.recommendation_id||null;
    $("launch-message").textContent=appliedAdvice?"已恢复实验草稿及建议关联":"已恢复本标签页的实验配置";
   }
@@ -314,8 +325,8 @@ async function initExperiments(){
    appliedAdvice=null;advice=null;
    $("monitoring-profile").value=JSON.stringify(detectionPlan.monitoring_profile,null,2);
    $("monitoring-preset").value="custom";
-   $("cpu-blocks").disabled=detectionPlan.policy!=="cpu_lru";
-   $("cpu-blocks").min=detectionPlan.policy==="cpu_lru"?"1":"0";
+   $("cpu-blocks").disabled=detectionPlan.policy==="gpu_only";
+   $("cpu-blocks").min=detectionPlan.policy==="gpu_only"?"0":"1";
    $("apply-advice").disabled=true;saveDraft();
    $("monitoring-result").textContent+=" 下一轮配置已填入，可检查后启动。";
   }catch(e){showError(e.message);}
@@ -334,7 +345,7 @@ async function initExperiments(){
  $("apply-advice").onclick=()=>{
   if(!advice)return;appliedAdvice=advice.recommendation_id;const patch=advice.config_patch;
   $("policy").value=patch.policy;$("gpu-blocks").value=patch.gpu_kv_blocks;$("cpu-blocks").value=patch.cpu_kv_blocks;
-  $("cpu-blocks").disabled=patch.policy!=="cpu_lru";saveDraft();$("apply-advice").disabled=true;$("advice-text").textContent+=" 已填入，点击启动实验才会运行。";
+  $("cpu-blocks").disabled=patch.policy==="gpu_only";saveDraft();$("apply-advice").disabled=true;$("advice-text").textContent+=" 已填入，点击启动实验才会运行。";
  };
  $("run-form").onsubmit=async e=>{
   e.preventDefault();saveDraft();showError("");launchPending=true;$("start-button").disabled=true;$("launch-message").textContent="正在创建实验…";
@@ -472,7 +483,7 @@ function initComparisonControls(){
   $("batch-start").disabled=true;
   try{
    const result=await api("/api/v1/comparisons",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({
-    base_config:formConfig(),policies:["gpu_only","cpu_lru"],trace_profiles:profiles,repetitions:Number($("batch-repeat").value),
+    base_config:formConfig(),policies:["gpu_only",...[...document.querySelectorAll('input[name="batch-policy"]:checked')].map(input=>input.value)],trace_profiles:profiles,repetitions:Number($("batch-repeat").value),
     cpu_kv_blocks:Number($("batch-cpu").value),order_seed:Number($("batch-seed").value)})});
    comparisonId=result.comparison_id;$("batch-message").textContent="已创建 "+comparisonId;await refreshComparisons();
   }catch(e){showError(e.message);}finally{$("batch-start").disabled=false;}

@@ -1,7 +1,7 @@
 """Declarative KV monitoring profiles shared by the runner, API and UI."""
 from typing import Annotated, Literal
 
-from pydantic import Field, StrictInt, StrictStr, model_validator
+from pydantic import Field, StrictInt, StrictStr, model_serializer, model_validator
 
 from contracts.platform import Contract
 
@@ -66,6 +66,31 @@ class Combination(Contract):
     next_action: Action = "observe"
 
 
+class DetectorRule(Contract):
+    id: RuleId
+    name: Annotated[StrictStr, Field(min_length=1, max_length=120)]
+    algorithm: Literal["sma", "ewma", "mad", "cusum", "m_of_n"]
+    series: Literal["kv_usage", "prefix_hit_ratio", "waiting_requests", "host_available_mb", "ttft_ms", "reload_ms"]
+    threshold: Annotated[float, Field(strict=True, gt=0)]
+    direction: Literal["high", "low"] = "high"
+    window: Annotated[StrictInt, Field(ge=2, le=10000)] = 8
+    warmup: Annotated[StrictInt, Field(ge=2, le=10000)] = 8
+    alpha: Annotated[float, Field(strict=True, gt=0, le=1)] = .3
+    drift: Finite = .01
+    min_scale: Annotated[float, Field(strict=True, gt=0)] = .000001
+    breaches: Annotated[StrictInt, Field(ge=1)] = 3
+    max_gap_ms: Annotated[StrictInt, Field(ge=1, le=3600000)] | None = None
+    next_action: Action = "observe"
+
+    @model_validator(mode="after")
+    def bounds(self):
+        if self.warmup > self.window:
+            raise ValueError("Detector warmup must not exceed window")
+        if self.algorithm == "m_of_n" and self.breaches > self.window:
+            raise ValueError("M must not exceed N")
+        return self
+
+
 class MonitoringProfile(Contract):
     version: Literal["1.0"] = "1.0"
     enabled: list[Literal["capacity_pressure", "prefix_reuse", "offload_cost", "cache_churn", "host_memory"]] = Field(
@@ -73,16 +98,25 @@ class MonitoringProfile(Contract):
     )
     thresholds: Thresholds = Field(default_factory=Thresholds)
     custom_rules: Annotated[list[CustomRule], Field(max_length=20)] = Field(default_factory=list)
+    detectors: Annotated[list[DetectorRule], Field(max_length=20)] = Field(default_factory=list)
     combinations: Annotated[list[Combination], Field(max_length=20)] = Field(default_factory=list)
     candidate_cpu_kv_blocks: Annotated[StrictInt, Field(ge=1, le=100000)] = 72
 
     @model_validator(mode="after")
     def references(self):
-        ids = list(BUILTINS) + [rule.id for rule in self.custom_rules + self.combinations]
+        ids = list(BUILTINS) + [rule.id for rule in self.custom_rules + self.detectors + self.combinations]
         if len(ids) != len(set(ids)) or len(self.enabled) != len(set(self.enabled)):
             raise ValueError("Rule IDs and enabled rules must be unique")
-        available = set(self.enabled) | {rule.id for rule in self.custom_rules}
+        available = set(self.enabled) | {rule.id for rule in self.custom_rules + self.detectors}
         for combo in self.combinations:
             if len(combo.rules) != len(set(combo.rules)) or set(combo.rules) - available:
                 raise ValueError("Combinations require unique enabled base/custom rules; nesting is unsupported")
         return self
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        data = handler(self)
+        # Preserve fingerprints and replay results for profiles saved before detectors existed.
+        if not self.detectors:
+            data.pop("detectors", None)
+        return data

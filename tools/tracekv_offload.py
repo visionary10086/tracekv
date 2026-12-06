@@ -1,4 +1,4 @@
-"""Observe the vLLM 0.11.2 CPU LRU manager and GPU/CPU transfer handler."""
+"""Traced vLLM 0.11.2 CPU caching with protected block replacement."""
 
 import json
 from pathlib import Path
@@ -7,6 +7,50 @@ from time import monotonic_ns
 from vllm.v1.kv_offload.cpu import CPUOffloadingSpec
 from vllm.v1.kv_offload.mediums import GPULoadStoreSpec
 from vllm.v1.kv_offload.worker.worker import OffloadingHandler
+from vllm.v1.kv_offload.lru_manager import LRUOffloadingManager
+from policy.replacement import ALGORITHMS, ReplacementPolicy
+
+
+class PolicyOffloadingManager(LRUOffloadingManager):
+    def __init__(self, backend, algorithm, enable_events=False, seed=0):
+        super().__init__(backend, enable_events)
+        self.replacement = ReplacementPolicy(algorithm, seed)
+
+    def touch(self, block_hashes):
+        # The connector calls touch during both lookup and store preparation.
+        # Count actual CPU loads below so store callbacks cannot inflate LFU.
+        pass
+
+    def complete_load(self, block_hashes):
+        keys = list(block_hashes)
+        super().complete_load(keys)
+        self.replacement.access(reversed(keys))
+
+    def prepare_store(self, block_hashes):
+        keys = list(block_hashes)
+        new_keys = [key for key in keys if key not in self.blocks]
+        needed = max(0, len(new_keys) - self.backend.get_num_free_blocks())
+        eligible = {key for key, block in self.blocks.items() if block.ref_cnt == 0 and block.is_ready}
+        victims = self.replacement.victims(eligible, needed)
+        if victims is None:
+            return None
+        for key in reversed(victims):
+            self.blocks.move_to_end(key, last=False)
+        result = super().prepare_store(keys)
+        if result is not None:
+            for key in result.block_hashes_evicted:
+                self.replacement.remove(key)
+            for key in result.block_hashes_to_store:
+                self.replacement.insert(key)
+        return result
+
+    def complete_store(self, block_hashes, success=True):
+        keys = list(block_hashes)
+        super().complete_store(keys, success)
+        if not success:
+            for key in keys:
+                if key not in self.blocks:
+                    self.replacement.remove(key)
 
 
 def append_event(path, **event):
@@ -48,24 +92,26 @@ class TracedTransfer(OffloadingHandler):
 
 
 class TracedLRU:
-    def __init__(self, manager, capacity, path):
+    def __init__(self, manager, capacity, path, algorithm="lru"):
         self.manager = manager
         self.capacity = capacity
         self.path = path
+        self.algorithm = algorithm
         self.record("initialize")
 
     def __getattr__(self, name):
         return getattr(self.manager, name)
 
-    def record(self, operation, evicted=0):
+    def record(self, operation, evicted=0, evicted_keys=()):
         append_event(self.path, monotonic_ns=monotonic_ns(), operation=operation,
                      capacity_blocks=self.capacity, occupied_blocks=len(self.manager.blocks),
-                     evicted_blocks=evicted)
+                     evicted_blocks=evicted, eviction_policy=self.algorithm,
+                     evicted_cache_keys=[key.hex() if isinstance(key, bytes) else str(key) for key in evicted_keys])
 
     def prepare_store(self, block_hashes):
         result = self.manager.prepare_store(block_hashes)
         if result is not None and result.block_hashes_to_store:
-            self.record("reserve_store", len(result.block_hashes_evicted))
+            self.record("reserve_store", len(result.block_hashes_evicted), result.block_hashes_evicted)
         return result
 
     def complete_store(self, block_hashes, success=True):
@@ -77,16 +123,22 @@ class TracedLRU:
 class TraceKVCPUOffloadingSpec(CPUOffloadingSpec):
     def __init__(self, vllm_config):
         super().__init__(vllm_config)
-        if self.eviction_policy != "lru":
-            raise ValueError("TraceKV CPU offloading requires LRU")
+        self.algorithm = self.extra_config.get("tracekv_eviction_policy", self.eviction_policy)
+        if self.eviction_policy != "lru" or self.algorithm not in ALGORITHMS:
+            raise ValueError("Unsupported TraceKV eviction policy")
         self.trace_dir = Path(self.extra_config["trace_dir"])
         self.traced_manager = None
         self.traced_handler = None
 
     def get_manager(self):
         if self.traced_manager is None:
+            manager = super().get_manager()
+            if self.algorithm != "lru":
+                manager = PolicyOffloadingManager(manager.backend, self.algorithm, manager.events is not None,
+                                                  self.extra_config.get("tracekv_seed", 0))
+                self._manager = manager
             self.traced_manager = TracedLRU(
-                super().get_manager(), self.num_cpu_blocks, self.trace_dir / "kv_cpu_occupancy.jsonl"
+                manager, self.num_cpu_blocks, self.trace_dir / "kv_cpu_occupancy.jsonl", self.algorithm
             )
         return self.traced_manager
 

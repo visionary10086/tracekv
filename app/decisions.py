@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from contracts.platform import DecisionRecord
+from contracts.cache import CPU_POLICIES
 from contracts.schema import utc_now
 from policy.interface import STRATEGIES
 
@@ -395,7 +396,7 @@ def build_comparison_decision_record(
     candidate_eff = dict(
         base_cfg,
         policy=candidate_policy,
-        cpu_kv_blocks=cfg.get("cpu_kv_blocks", 72) if candidate_policy == "cpu_lru" else 0,
+        cpu_kv_blocks=cfg.get("cpu_kv_blocks", 72) if candidate_policy in CPU_POLICIES else 0,
     )
 
     candidate_cells = [
