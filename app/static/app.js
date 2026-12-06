@@ -395,7 +395,7 @@ function setContext(id,refresh=true){
 }
 function renderContexts(){
  const el=$("run-context"),value=contextId||"";
- const options=[Object.assign(document.createElement("option"),{value:"",textContent:"整机视图 · 不归属某次实验"})];
+ const options=[Object.assign(document.createElement("option"),{value:"",textContent:page==="report"?"自动选择最新实验（可切换）":"整机视图 · 不归属某次实验"})];
  for(const run of allRuns)options.push(Object.assign(document.createElement("option"),{value:run.run_id,textContent:run.run_id+" · "+(stateNames[run.status]||run.status)+" · "+run.config.policy+" / "+(run.config.trace_profile||"sampling")}));
  if(contextId&&!allRuns.some(r=>r.run_id===contextId))options.push(Object.assign(document.createElement("option"),{value:contextId,textContent:contextId+" · 正在核对"}));
  if([...el.options].map(o=>o.value+"|"+o.textContent).join("\n")!==options.map(o=>o.value+"|"+o.textContent).join("\n"))el.replaceChildren(...options);el.value=value;
@@ -548,7 +548,7 @@ function drawReportChart(metrics){
  const w=box.width,h=box.height;ctx.clearRect(0,0,w,h);ctx.font="12px Segoe UI";
  const rows=(metrics||[]).filter(m=>m.current!==null||m.baseline!==null).slice(0,5);
  if(!rows.length){ctx.fillStyle="#8b9eb0";ctx.fillText("暂无可绘制的指标对比数据",18,h/2);return;}
- const rowH=(h-28)/rows.length,padL=145,padR=78,barW=Math.max(40,w-padL-padR);
+ const rowH=(h-28)/rows.length,padL=145,padR=112,barW=Math.max(40,w-padL-padR);
  rows.forEach((m,idx)=>{
   const y=14+idx*rowH,maxV=Math.max(1e-6,m.baseline??0,m.current??0);
   ctx.fillStyle="#c9d7e4";ctx.fillText(m.label,8,y+14);
