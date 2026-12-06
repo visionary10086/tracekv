@@ -196,6 +196,31 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(result["cells"]["cpu_lru/sampling"]["comparison_result"],"insufficient_data")
         self.assertTrue((folder/"report.md").exists())
 
+    def test_decision_api_pins_all_paired_runs_and_retries_idempotently(self):
+        folder = self.comparison_fixture()
+        manifest = json.loads((folder / "manifest.json").read_text())
+        for member in manifest["members"]:
+            path = self.root / member["run_id"] / "manifest.json"
+            run = json.loads(path.read_text())
+            run.update(run_id=member["run_id"], comparison_id=folder.name)
+            write_json(path, run)
+        summarize_comparison(folder, self.root)
+        controller = Comparisons(Jobs(self.root))
+        with patch("app.main.comparisons", controller):
+            client = TestClient(app)
+            url = "/api/v1/comparisons/cmp-test/decisions/sampling"
+            body = {"outcome": "rollback", "reason": "Insufficient successful requests"}
+            saved = client.put(url, json=body)
+            self.assertEqual(saved.status_code, 200, saved.text)
+            record = saved.json()
+            self.assertEqual(record["selected_role"], "baseline")
+            self.assertEqual(len(record["rounds"]), 3)
+            self.assertEqual(record["rounds"][0]["config_diff"]["policy"]["candidate"], "cpu_lru")
+            self.assertIn("diagnosis_record.json", record["rounds"][0]["baseline"]["missing_files"])
+            self.assertEqual(client.get(url).json(), record)
+            self.assertEqual(client.put(url, json=body).json(), record)
+            self.assertEqual(client.put(url, json=dict(body, outcome="accept")).status_code, 409)
+
     def test_comparison_gate_and_dirty_code_guard(self):
         folder=self.comparison_fixture(requests=100,dirty=True)
         result=summarize_comparison(folder,self.root)

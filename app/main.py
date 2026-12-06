@@ -9,7 +9,11 @@ from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.jobs import ARTIFACTS, Jobs
+from tools.results import history_path, results_root
+from app.optimization import Controller, Options, control, list_tasks, status as optimization_status
+from tools.run_experiment import validate_config
 from app.comparisons import Comparisons
+from app.provenance import DecisionInput, TraceProfile
 from app import integrations
 from contracts.platform import EbpfBatch, CacheBatch, StrategyRequest, StrategyAdvice
 from contracts.monitoring import MonitoringProfile
@@ -19,8 +23,9 @@ from policy.demo import recommend_policy
 
 STATIC = Path(__file__).parent / "static"
 monitor = Monitor(os.environ.get("TRACEKV_VLLM_METRICS_URL", "http://127.0.0.1:8000/metrics"))
-jobs = Jobs(os.environ.get("TRACEKV_RESULTS_DIR", str(Path(__file__).resolve().parents[1] / "results")))
+jobs = Jobs(results_root())
 comparisons = Comparisons(jobs)
+active_optimizer = None
 # Keep background host sampling out of every managed comparison profile.
 from app.runtime import port_busy
 monitor.paused_when = lambda: jobs.reservation is not None or port_busy(8000)
@@ -32,6 +37,12 @@ async def lifespan(app):
     try:
         yield
     finally:
+        if active_optimizer and active_optimizer.thread.is_alive():
+            try:
+                control(jobs.root, active_optimizer.path.parent.name, "pause")
+            except RuntimeError:
+                pass
+            active_optimizer.thread.join(timeout=10)
         comparisons.close()
         jobs.close()
         monitor.close()
@@ -214,9 +225,62 @@ def evaluate_policy(snapshot: dict):
         raise HTTPException(422, str(exc)) from exc
 
 
+@app.get("/api/v1/optimizations")
+def list_optimizations():
+    return {"optimizations": list_tasks(jobs.root)}
+
+
+@app.get("/api/v1/optimizations/{task}")
+def get_optimization(task: str):
+    try:
+        return optimization_status(history_path(jobs.root, task))
+    except (OSError, ValueError) as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+def schedule_optimization(config, options=None, task=None):
+    global active_optimizer
+    jobs.validate_paths(config)
+    with jobs.lock:
+        if jobs.reservation or any(run["status"] == "running" for run in jobs.list()):
+            raise RuntimeError("An experiment or comparison is already running")
+        controller = Controller(jobs.root)
+        if task:
+            path = controller.resume(task, background=True)
+        else:
+            path = controller.start(config, options, background=True)
+        active_optimizer = controller
+        return {"optimization_id": path.parent.name, "status": optimization_status(path)["status"]}
+
+
+@app.post("/api/v1/optimizations", status_code=202)
+def start_optimization(config: dict, options: Options | None = None):
+    try:
+        return schedule_optimization(validate_config(config), options or Options())
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (ValueError, OSError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/v1/optimizations/{task}/{action}", status_code=202)
+def control_optimization(task: str, action: str):
+    try:
+        if action == "resume":
+            state = get_optimization(task)
+            return schedule_optimization(validate_config(state["best_config"]), task=state["optimization_id"])
+        return control(jobs.root, task, action)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (ValueError, OSError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 @app.get("/api/v1/comparisons")
-def list_comparisons():
-    return {"comparisons":comparisons.list()}
+def list_comparisons(optimization_id: str | None = None):
+    return {"comparisons":comparisons.list(optimization_id)}
 
 
 @app.post("/api/v1/comparisons",status_code=202)
@@ -235,6 +299,24 @@ def get_comparison(comparison_id: str):
         return comparisons.get(comparison_id)
     except (ValueError,OSError) as exc:
         raise HTTPException(404,"Comparison not found") from exc
+
+
+@app.get("/api/v1/comparisons/{comparison_id}/decisions/{profile}")
+def get_decision(comparison_id: str, profile: TraceProfile):
+    try:
+        return comparisons.decision(comparison_id, profile)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(404, "Decision not found") from exc
+
+
+@app.put("/api/v1/comparisons/{comparison_id}/decisions/{profile}")
+def record_decision(comparison_id: str, profile: TraceProfile, decision: DecisionInput):
+    try:
+        return comparisons.decision(comparison_id, profile, decision)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Comparison or member run not found") from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @app.post("/api/v1/comparisons/{comparison_id}/stop",status_code=202)
@@ -260,13 +342,13 @@ def comparison_decision(comparison_id: str):
 
 @app.get("/api/v1/comparisons/{comparison_id}/files/{filename}")
 def comparison_file(comparison_id: str,filename: str):
-    if filename not in ("manifest.json","summary.json","report.md","decision_record.json"):
+    if filename not in ("manifest.json","summary.json","report.md","report.html","decision_record.json"):
         raise HTTPException(404,"Unknown artifact")
     try:
         path=comparisons.resolve(comparison_id)/filename
         if not path.is_file():
             raise FileNotFoundError(filename)
-        return FileResponse(path,filename=filename,media_type="text/plain; charset=utf-8")
+        return FileResponse(path,filename=filename,media_type="text/html" if filename == "report.html" else "text/plain; charset=utf-8")
     except (ValueError,OSError) as exc:
         raise HTTPException(404,"Artifact not found") from exc
 
@@ -375,7 +457,8 @@ def get_artifact(run_id: str, filename: str):
         path = folder / filename
         if not path.resolve().is_relative_to(folder) or not path.is_file():
             raise FileNotFoundError(filename)
-        return FileResponse(path, filename=Path(filename).name, media_type="text/plain; charset=utf-8")
+        return FileResponse(path, filename=Path(filename).name,
+                            media_type="text/html" if filename == "report.html" else "text/plain; charset=utf-8")
     except (ValueError, OSError) as exc:
         raise HTTPException(404, "Artifact not found") from exc
 

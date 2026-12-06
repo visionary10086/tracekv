@@ -1,0 +1,362 @@
+"""Single-host optimization scheduler. The history is the atomic recovery checkpoint."""
+from contextlib import contextmanager
+from copy import deepcopy
+import fcntl
+import hashlib
+import json
+import logging
+import random
+import subprocess
+import sys
+import threading
+import time
+from uuid import uuid4
+
+from pydantic import Field, StrictInt, model_validator
+
+from app.jobs import Jobs
+from app.provenance import read_json, snapshot_run
+from app.runtime import alive, identity, signal_verified
+from app.timeline import records
+from contracts.platform import Contract
+from contracts.schema import utc_now
+from policy.optimization import monitors, strategies
+from tools.report import optimization_report
+from tools.results import histories, history_path
+from tools.run_experiment import ROOT, create_run, validate_config, write_json
+
+
+class Options(Contract):
+    max_rounds: StrictInt = Field(3, ge=1, le=10)
+    repetitions: StrictInt = Field(3, ge=3, le=10)
+    max_runs: StrictInt = Field(201, ge=1, le=1000)
+    max_seconds: StrictInt | None = Field(None, ge=1)
+    budgets: list[StrictInt] = Field(default_factory=lambda: [72, 96], min_length=1)
+    threshold: float = Field(5, ge=0, le=100)
+    strategy: str = "adaptive_lru"
+    monitors: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_choices(self):
+        if self.strategy not in strategies or set(self.monitors) - monitors.keys():
+            raise ValueError("Unknown strategy or monitoring algorithm")
+        if any(not 1 <= b <= 100000 for b in self.budgets):
+            raise ValueError("CPU block budgets must be in 1..100000")
+        return self
+
+
+def output_digest(path):
+    outputs = {}
+    for row in records(path):
+        if not row.get("success") or not isinstance(row.get("output_text"), str):
+            return None
+        key = (row.get("request_id"), row.get("case_id"))
+        if None in key or key in outputs:
+            return None
+        outputs[key] = row["output_text"]
+    if not outputs:
+        return None
+    return hashlib.sha256(json.dumps(sorted(outputs.items()), ensure_ascii=False).encode()).hexdigest(), len(outputs)
+
+
+@contextmanager
+def locked(folder):
+    with (folder / ".state.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def status(path):
+    data = read_json(path)
+    if (not isinstance(data, dict) or data.get("optimization_id") != path.parent.name
+            or not isinstance(data.get("runs"), list) or not isinstance(data.get("rounds"), list)
+            or not isinstance(data.get("status"), str)):
+        raise ValueError(f"Invalid optimization history: {path}")
+    if data["status"] == "running" and not alive(data.get("controller_identity")):
+        data["status"] = "interrupted"
+    return data
+
+
+def list_tasks(root):
+    items = []
+    for path in histories(root):
+        try:
+            state = status(path)
+            items.append({"optimization_id": path.parent.name, "status": state["status"],
+                          "rounds": len(state["rounds"]), "stop_reason": state.get("stop_reason")})
+        except (ValueError, OSError, KeyError):
+            items.append({"optimization_id": path.parent.name, "status": "unreadable"})
+    return items
+
+
+def control(root, task, action):
+    if action not in ("pause", "cancel"):
+        raise ValueError("Expected pause or cancel")
+    path = history_path(root, task)
+    with locked(path.parent):
+        state = status(path)
+        if state["status"] == "running":
+            (path.parent / (action + ".flag")).touch()
+            return {"optimization_id": state["optimization_id"], "status": action + "_requested"}
+        if action == "cancel" and state["status"] in ("paused", "interrupted", "failed"):
+            state.update(status="cancelled", stop_reason="user_cancelled", finished_at_utc=utc_now())
+            write_json(path, state)
+            optimization_report(path.parent, state)
+        elif state["status"] != {"pause": "paused", "cancel": "cancelled"}[action]:
+            raise RuntimeError("Task cannot be controlled in its current state")
+        return state
+
+
+class StopTask(Exception):
+    def __init__(self, status, reason):
+        self.status, self.reason = status, reason
+
+
+class Controller:
+    def __init__(self, root, runner=None):
+        self.jobs = Jobs(root)
+        self.runner = runner
+        self.home = self.jobs.root / ".optimizations"
+        self.thread = None
+
+    def start(self, config, options, *, background=False):
+        config = validate_config(config)
+        task = "opt-" + uuid4().hex
+        self.path = self.home / task / "history.json"
+        self.state = {"schema_version": 2, "optimization_id": task, "status": "created",
+                      "created_at_utc": utc_now(), "options": options.model_dump(),
+                      "best_config": config, "rounds": [], "runs": [], "elapsed_seconds": 0,
+                      "max_rounds": options.max_rounds, "repetitions": options.repetitions,
+                      "cpu_budgets": options.budgets, "minimum_ttft_gain_pct": options.threshold}
+        return self._begin(background)
+
+    def resume(self, task, *, background=False):
+        self.path = history_path(self.jobs.root, task)
+        self.state = None
+        return self._begin(background)
+
+    def _begin(self, background):
+        if self.home.is_symlink():
+            raise ValueError("Invalid optimization directory")
+        self.home.mkdir(parents=True, exist_ok=True)
+        lease = (self.home / ".scheduler.lock").open("a")
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            lease.close()
+            raise RuntimeError("Another optimizer owns this queue") from exc
+        try:
+            if self.state is not None:
+                self.path.parent.mkdir()
+            with locked(self.path.parent):
+                if self.state is None:
+                    self.state = status(self.path)
+                    self._verify_resume()
+                self.options = Options.model_validate(self.state["options"])
+                self.policy = strategies[self.options.strategy]
+                self.started = time.monotonic()
+                self.previous = self.state["elapsed_seconds"]
+                self.state.update(status="running", controller_identity=identity())
+                for key in ("stop_reason", "error", "finished_at_utc"):
+                    self.state.pop(key, None)
+                (self.path.parent / "pause.flag").unlink(missing_ok=True)
+                self.save()
+            if background:
+                self.thread = threading.Thread(target=self._run, args=(lease, True), daemon=True)
+                self.thread.start()
+                return self.path
+        except BaseException:
+            lease.close()
+            raise
+        self._run(lease, False)
+        return self.path
+
+    def _verify_resume(self):
+        state = self.state
+        if state.get("schema_version") != 2 or state.get("optimization_id") != self.path.parent.name:
+            raise ValueError("This history is viewable but has no compatible recovery checkpoint")
+        if state["status"] not in ("paused", "interrupted", "failed"):
+            raise RuntimeError("Only paused, failed or interrupted tasks can resume")
+        validate_config(state["best_config"])
+        for run in state["runs"]:
+            folder = self.jobs.resolve(run["run_id"])
+            meta = read_json(folder / "manifest.json")
+            if meta.get("optimization_id") != state["optimization_id"] or meta.get("run_id") != folder.name:
+                raise ValueError("Member identity mismatch")
+            if alive(meta.get("runner_identity")) or alive(meta.get("server_identity")):
+                raise RuntimeError("A previous member process is still active")
+            for name, digest in run.get("checksums", {}).items():
+                file = folder / name
+                if file.is_symlink() or file.resolve().parent != folder:
+                    raise ValueError("Unsafe artifact path")
+                with file.open("rb") as source:
+                    if hashlib.file_digest(source, "sha256").hexdigest() != digest:
+                        raise ValueError(f"Saved evidence changed: {folder.name}/{name}")
+
+    def save(self):
+        self.state["elapsed_seconds"] = self.previous + time.monotonic() - self.started
+        write_json(self.path, self.state)
+
+    def check(self, *, between_runs=True):
+        if (self.path.parent / "cancel.flag").exists():
+            raise StopTask("cancelled", "user_cancelled")
+        if self.options.max_seconds and self.previous + time.monotonic() - self.started >= self.options.max_seconds:
+            raise StopTask("completed", "time_budget_reached")
+        if between_runs and (self.path.parent / "pause.flag").exists():
+            raise StopTask("paused", "user_paused")
+
+    def _launch(self, out):
+        if self.runner:
+            self.runner(out)
+            return
+        with (out / "logs/runner.log").open("a") as log:
+            proc = subprocess.Popen([sys.executable, "-m", "tools.run_experiment", "--run-dir", str(out)],
+                                    cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                while proc.poll() is None:
+                    self.check(between_runs=False)
+                    time.sleep(.25)
+            except BaseException:
+                (out / "cancel.flag").touch()
+                token = identity(proc.pid)
+                if token and read_json(out / "manifest.json").get("runner_ready"):
+                    try:
+                        signal_verified(token)
+                    except ProcessLookupError:
+                        pass
+                proc.wait(timeout=45)
+                raise
+            if proc.returncode:
+                raise RuntimeError(f"Experiment {out.name} failed, see {out / 'logs/runner.log'}")
+
+    def measure(self, cfg, role, index, repeat):
+        self.check()
+        runs = self.state["runs"]
+        task = self.state["optimization_id"]
+        slot = {"role": role, "round": index, "repeat": repeat}
+        # A worker may have finished just before the scheduler lost power.
+        pending = runs[-1] if runs and all(runs[-1][k] == v for k, v in slot.items()) else None
+        if pending:
+            out = self.jobs.resolve(pending["run_id"])
+            if (read_json(out / "manifest.json")["status"] != "completed"
+                    or not all((out / name).is_file() for name in ("analysis.json", "requests.jsonl", "request_summary.json"))):
+                pending = None
+        if not pending:
+            if len(runs) >= self.options.max_runs:
+                raise StopTask("completed", "experiment_budget_reached")
+            out, _ = create_run(cfg, self.jobs.root, origin="optimizer", optimization_id=task)
+            runs.append(dict(slot, run_id=out.name, policy=cfg["policy"], trace_profile=cfg["trace_profile"],
+                             started_at_utc=utc_now(), status="running"))
+            self.save()
+            try:
+                self._launch(out)
+            except (StopTask, KeyboardInterrupt):
+                runs[-1]["status"] = "interrupted"
+                raise
+            except Exception:
+                runs[-1]["status"] = "failed"
+                raise
+            finally:
+                runs[-1]["finished_at_utc"] = utc_now()
+        snapshot = snapshot_run(self.jobs, None, runs[-1], optimization_id=task)
+        if snapshot["config"] != cfg:
+            raise ValueError("Recorded configuration differs from the scheduled configuration")
+        digest = output_digest(out / "requests.jsonl")
+        snapshot["output_digest"], snapshot["output_count"] = digest or (None, 0)
+        analysis = read_json(out / "analysis.json")
+        monitoring = analysis["kv_monitoring"]
+        snapshot["host_available_mb_min"] = monitoring["metrics"]["host_available_mb_min"]["value"]
+        snapshot["host_memory_floor_mb"] = monitoring["profile"]["thresholds"]["host_available_mb_low"]
+        snapshot["monitor_results"] = {name: monitors[name](deepcopy(analysis)) for name in self.options.monitors}
+        runs[-1]["checksums"] = {name: entry["sha256"] for name, entry in snapshot["artifacts"].items()
+                                 if name in ("manifest.json", "requests.jsonl", "request_summary.json")}
+        runs[-1]["checksums"]["analysis.json"] = hashlib.sha256((out / "analysis.json").read_bytes()).hexdigest()
+        runs[-1]["status"] = "completed"
+        return snapshot
+
+    def propose(self, source):
+        analysis = read_json(self.jobs.resolve(source["run_id"]) / "analysis.json")
+        analysis["monitor_results"] = deepcopy(source["monitor_results"])
+        best = self.state["best_config"]
+        candidate, reason = self.policy.propose(deepcopy(best), analysis, list(self.options.budgets))
+        if candidate is None:
+            raise StopTask("completed", reason)
+        candidate = validate_config(dict(best, **candidate))
+        changes = {k: {"baseline": best[k], "candidate": v} for k, v in candidate.items() if best[k] != v}
+        if changes.keys() - {"policy", "gpu_kv_blocks", "cpu_kv_blocks"}:
+            raise ValueError("Candidate changed non-cache settings")
+        if ("cpu_kv_blocks" in changes and candidate["cpu_kv_blocks"]
+                and candidate["cpu_kv_blocks"] not in self.options.budgets):
+            raise ValueError("Candidate exceeds allowed CPU budgets")
+        if not changes or any(candidate in (r["candidate_config"], r["baseline_config"]) for r in self.state["rounds"]):
+            raise StopTask("completed", "candidate_already_tested")
+        index = len(self.state["rounds"]) + 1
+        rng = random.Random(f"{best['seed']}:{index}")
+        pairs = [{"repeat": n + 1, "order": rng.sample(["baseline", "candidate"], 2)}
+                 for n in range(self.options.repetitions)]
+        step = {"round": index, "source_run_id": source["run_id"], "candidate_reason": reason,
+                "baseline_config": best, "candidate_config": candidate, "config_diff": changes,
+                "pairs": pairs, "outcome": "running"}
+        self.state["rounds"].append(step)
+        self.save()
+        return step
+
+    def loop(self):
+        state = self.state
+        if "initial" not in state:
+            state["initial"] = self.measure(state["best_config"], "initial", 0, 0)
+            self.save()
+        if not state["initial"]["request_summary"].get("successful_requests"):
+            raise ValueError("Baseline has no successful requests")
+        rounds = state["rounds"]
+        while True:
+            self.check()
+            if rounds and rounds[-1].get("outcome") != "accept":
+                step = rounds[-1]
+                step.update(outcome="running")
+                step.pop("reason", None)
+            else:
+                if len(rounds) >= self.options.max_rounds:
+                    raise StopTask("completed", "round_budget_reached")
+                source = rounds[-1]["pairs"][-1]["candidate"] if rounds else state["initial"]
+                step = self.propose(source)
+            for pair in step["pairs"]:
+                for role in pair["order"]:
+                    if role not in pair:
+                        pair[role] = self.measure(step[role + "_config"], role, step["round"], pair["repeat"])
+                        self.save()
+            self.check()
+            decision, reason, gains = self.policy.evaluate(deepcopy(step["pairs"]), self.options.threshold)
+            if decision not in ("accept", "rollback", "inconclusive", "stop"):
+                raise ValueError("Unknown strategy decision")
+            step.update(outcome=decision, reason=reason, paired_ttft_p95_gain_pct=gains)
+            if decision != "accept":
+                raise StopTask("completed", reason)
+            state["best_config"] = step["candidate_config"]
+            self.save()
+
+    def _run(self, lease, background):
+        try:
+            try:
+                self.loop()
+            except StopTask as stop:
+                self.state.update(status=stop.status, stop_reason=stop.reason)
+            except (Exception, KeyboardInterrupt) as exc:
+                self.state.update(status="interrupted" if isinstance(exc, KeyboardInterrupt) else "failed",
+                                  stop_reason=type(exc).__name__, error=str(exc))
+                if not background:
+                    raise
+                logging.exception("Optimization failed")
+            finally:
+                with locked(self.path.parent):
+                    state = self.state
+                    if (self.path.parent / "cancel.flag").exists():
+                        state.update(status="cancelled", stop_reason="user_cancelled")
+                    if state["rounds"] and state["rounds"][-1]["outcome"] == "running":
+                        state["rounds"][-1].update(outcome="paused" if state["status"] == "paused" else "rollback",
+                                                  reason=state["stop_reason"])
+                    state["finished_at_utc"] = utc_now()
+                    self.save()
+                    optimization_report(self.path.parent, state)
+        finally:
+            lease.close()
