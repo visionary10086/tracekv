@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TraceKV — 趋势曲线与报告</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body data-page="report">
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">TK</div>
+        <div>
+          <div class="brand-title">TraceKV</div>
+          <div class="brand-sub">KV 自优化实验平台</div>
+        </div>
+      </div>
+
+      <nav class="nav-section" aria-label="主导航">
+        <div class="nav-label">核心视图</div>
+        <a class="nav-link" href="/monitor">
+          <span>实时监测</span>
+          <span class="nav-chip">主页</span>
+        </a>
+        <a class="nav-link" href="/report" aria-current="page">
+          <span>趋势与报告</span>
+          <span class="nav-chip">曲线</span>
+        </a>
+        <a class="nav-link" href="/runs">
+          <span>运行记录</span>
+          <span class="nav-chip">归档</span>
+        </a>
+      </nav>
+
+      <div class="sidebar-status">
+        <span id="sidebar-live-dot" class="live-dot ok"></span>
+        <span id="sidebar-live-text">报告视图就绪</span>
+      </div>
+
+      <nav class="nav-bottom" aria-label="配置与文档">
+        <div class="nav-label">配置与接口</div>
+        <a class="nav-link" href="/experiments">
+          <span>实验工作台</span>
+          <span class="nav-chip">预设</span>
+        </a>
+        <a class="nav-link" href="/docs" target="_blank" rel="noopener">
+          <span>接口文档</span>
+          <span class="nav-chip">API</span>
+        </a>
+      </nav>
+    </aside>
+
+    <main class="main-area">
+      <!-- 顶部上下文与导出工具栏 -->
+      <header class="glass-card topbar">
+        <div class="topbar-title-group">
+          <div class="topbar-eyebrow">
+            <span class="live-dot ok"></span>
+            <span>量化收益分析与报告视图</span>
+          </div>
+          <h1>近次优化趋势与闭环报告</h1>
+          <p class="topbar-sub">每个节点代表一次历史实验；悬停自动吸附展示摘要，点击查看详细参数调整与报告结论。</p>
+        </div>
+
+        <div class="topbar-actions">
+          <div id="report-kind-switcher" class="segmented" role="group" aria-label="报告视角切换">
+            <button class="seg-btn active" type="button" data-report-kind="run">单次报告</button>
+            <button class="seg-btn" type="button" data-report-kind="comparison">对照批次</button>
+          </div>
+          <select id="run-context" class="glass-select" style="width: 220px;" aria-label="选择单次运行">
+            <option value="">最新一次运行</option>
+          </select>
+          <select id="report-comparison" class="glass-select" style="width: 220px;" aria-label="选择对照批次" hidden>
+            <option value="">选择对照批次…</option>
+          </select>
+          <select id="trend-limit" class="glass-select" style="width: 112px;" aria-label="趋势窗口">
+            <option value="10" selected>近 10 次</option>
+            <option value="20">近 20 次</option>
+            <option value="30">近 30 次</option>
+          </select>
+          <a id="rpt-dl-md" class="btn btn-sm" href="#">导出 MD</a>
+          <a id="rpt-dl-json" class="btn btn-sm" href="#">导出 JSON</a>
+        </div>
+      </header>
+
+      <!-- 近 N 次提升/退化曲线（自动吸附 + 点击详情） -->
+      <section class="glass-card">
+        <div class="section-head">
+          <div>
+            <h2>近期提升与退化曲线</h2>
+            <span id="trend-formula" class="section-sub">综合得分由 E2E P95、TTFT P95 与吞吐量量化合成（默认 10 次）</span>
+          </div>
+          <div id="trend-badges" class="topbar-actions"></div>
+        </div>
+
+        <div class="chart-wrap">
+          <canvas id="trend-chart" class="chart-canvas trend-canvas" width="980" height="270"></canvas>
+          <div id="trend-tooltip" class="chart-tooltip" aria-hidden="true"></div>
+        </div>
+
+        <!-- 点击曲线点后弹出/展开单次详细信息 -->
+        <div id="trend-detail-drawer" class="detail-drawer" hidden></div>
+      </section>
+
+      <!-- 基础 KPI 与最终结论 -->
+      <section class="grid-4">
+        <div class="kpi-tile">
+          <span class="kpi-label">当前目标 / 策略</span>
+          <span id="rpt-strategy" class="kpi-value" style="font-size: 17px;">--</span>
+          <span id="rpt-context-sub" class="kpi-sub">等待加载运行摘要</span>
+        </div>
+        <div class="kpi-tile">
+          <span class="kpi-label">E2E P95 延迟</span>
+          <span id="rpt-e2e" class="kpi-value">--</span>
+          <span id="rpt-ttft-sub" class="kpi-sub">TTFT P95: --</span>
+        </div>
+        <div class="kpi-tile">
+          <span class="kpi-label">吞吐量</span>
+          <span id="rpt-tps" class="kpi-value">--</span>
+          <span id="rpt-req-sub" class="kpi-sub">成功请求: --</span>
+        </div>
+        <div class="kpi-tile">
+          <span class="kpi-label">闭环最终结论</span>
+          <span id="rpt-decision-badge" class="kpi-value" style="font-size: 17px;">--</span>
+          <span id="rpt-decision-summary" class="kpi-sub">--</span>
+        </div>
+      </section>
+
+      <!-- 问题高亮与单次量化对比图 -->
+      <section class="grid-2">
+        <article id="report-issues-section" class="glass-card">
+          <div class="section-head">
+            <div>
+              <h2>异常诊断与关键问题</h2>
+              <span class="section-sub">仅聚合潜在瓶颈、SLO 越限或回退告警</span>
+            </div>
+            <span id="rpt-issue-count" class="pill">0 项</span>
+          </div>
+          <div id="rpt-issues" class="issue-list"></div>
+        </article>
+
+        <article class="glass-card">
+          <div class="section-head">
+            <div>
+              <h2>当前批次核心指标对比</h2>
+              <span class="section-sub">基线与候选 / 较上次变更幅度</span>
+            </div>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="report-chart" class="chart-canvas" width="560" height="200" style="height: 200px;"></canvas>
+          </div>
+          <div id="rpt-diff-box" class="glass-inset" style="margin-top: 12px; font-size: 12.5px;"></div>
+        </article>
+      </section>
+
+      <!-- 闭环状态图同步视图 -->
+      <section class="glass-card">
+        <div class="section-head">
+          <div>
+            <h2>本轮闭环阶段定位</h2>
+            <span id="loop-status-text" class="section-sub">展示选中运行在闭环中的状态落点</span>
+          </div>
+          <span id="loop-progress-pill" class="pill">已完成</span>
+        </div>
+        <div class="progress-track" aria-hidden="true">
+          <div id="loop-progress-bar" class="progress-fill"></div>
+        </div>
+        <div class="loop-wrap" style="margin-top: 14px;">
+          <svg id="loop-flow" class="loop-svg" viewBox="0 0 1120 500" role="img" aria-label="TraceKV 闭环阶段架构图">
+            <defs>
+              <marker id="loop-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+                <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="currentColor"></path>
+              </marker>
+            </defs>
+            <path class="loop-edge" data-edge="collect-diagnose" d="M 110 418 L 110 188" marker-end="url(#loop-arrow)"></path>
+            <path class="loop-edge" data-edge="diagnose-strategy" d="M 196 158 L 207 158 A 7 7 0 0 1 221 158 L 228 158 L 228 210 L 244 210" marker-end="url(#loop-arrow)"></path>
+            <path class="loop-edge" data-edge="strategy-controller" d="M 338 236 L 338 306 L 476 306" marker-end="url(#loop-arrow)"></path>
+            <path class="loop-edge" data-edge="platform-controller" d="M 716 252 L 693 252 L 693 300 L 674 300" marker-end="url(#loop-arrow)"></path>
+            <path class="loop-edge" data-edge="continue-controller" d="M 575 232 L 575 280" marker-end="url(#loop-arrow)"></path>
+            <path class="loop-edge" data-edge="continue-report" d="M 670 208 L 976 208 L 976 278" marker-end="url(#loop-arrow)"></path>
+            <path class="loop-edge" data-edge="controller-compare" d="M 575 336 L 575 362" marker-end="url(#loop-arrow)"></path>
+            <path class="loop-edge" data-edge="controller-scheduler" d="M 670 318 L 712 318" marker-end="url(#loop-arrow)"></path>
+            <path class="loop-edge" data-edge="scheduler-vllm" d="M 808 344 L 808 366" marker-end="url(#loop-arrow)"></path>
+            <path class="loop-edge" data-edge="vllm-collect" d="M 808 418 L 808 484 L 110 484 L 110 474" marker-end="url(#loop-arrow)"></path>
+            <path class="loop-edge" data-edge="compare-evalapi" d="M 480 390 L 454 390 L 454 444 L 432 444" marker-end="url(#loop-arrow)"></path>
+            <path class="loop-edge" data-edge="evalapi-evaluate" d="M 248 444 L 214 444 L 214 40 L 244 40" marker-end="url(#loop-arrow)"></path>
+            <path class="loop-edge" data-edge="evaluate-accept" d="M 428 58 L 575 58 L 575 106" marker-end="url(#loop-arrow)"></path>
+            <path class="loop-edge" data-edge="evaluate-regression" d="M 428 44 L 808 44 L 808 106" marker-end="url(#loop-arrow)"></path>
+            <path class="loop-edge" data-edge="evaluate-insufficient" d="M 428 30 L 1006 30 L 1006 106" marker-end="url(#loop-arrow)"></path>
+            <path class="loop-edge" data-edge="accept-continue" d="M 575 158 L 575 180" marker-end="url(#loop-arrow)"></path>
+            <path class="loop-edge" data-edge="regression-continue" d="M 808 158 L 808 171 L 635 171 L 635 180" marker-end="url(#loop-arrow)"></path>
+            <path class="loop-edge" data-edge="insufficient-report" d="M 1030 158 L 1030 278" marker-end="url(#loop-arrow)"></path>
+
+            <g><rect class="edge-badge-bg" x="551" y="74" width="48" height="20" rx="10"></rect><text class="edge-badge-text" x="575" y="84">接受</text></g>
+            <g><rect class="edge-badge-bg" x="784" y="74" width="48" height="20" rx="10"></rect><text class="edge-badge-text" x="808" y="84">退化</text></g>
+            <g><rect class="edge-badge-bg" x="971" y="74" width="70" height="20" rx="10"></rect><text class="edge-badge-text" x="1006" y="84">证据不足</text></g>
+            <g><rect class="edge-badge-bg" x="551" y="248" width="48" height="20" rx="10"></rect><text class="edge-badge-text" x="575" y="258">继续</text></g>
+            <g><rect class="edge-badge-bg" x="791" y="198" width="48" height="20" rx="10"></rect><text class="edge-badge-text" x="815" y="208">结束</text></g>
+            <g><rect class="edge-badge-bg" x="357" y="296" width="70" height="20" rx="10"></rect><text class="edge-badge-text" x="392" y="306">候选配置</text></g>
+
+            <g class="loop-node" data-node="evaluate" data-stage="evaluate" transform="translate(248, 14)"><rect class="loop-node-box dashed" width="180" height="52" rx="14"></rect><text class="loop-node-title" x="90" y="22">评价结果</text><text class="loop-node-note" x="90" y="39">待判定</text></g>
+            <g class="loop-node" data-node="accept" data-stage="evaluate" transform="translate(480, 110)"><rect class="loop-node-box" width="190" height="48" rx="14"></rect><text class="loop-node-title" x="95" y="20">更新最佳配置</text><text class="loop-node-note" x="95" y="37">收益验证通过</text></g>
+            <g class="loop-node" data-node="regression" data-stage="evaluate" transform="translate(716, 110)"><rect class="loop-node-box" width="184" height="48" rx="14"></rect><text class="loop-node-title" x="92" y="20">回退上一最佳配置</text><text class="loop-node-note" x="92" y="37">触发回退</text></g>
+            <g class="loop-node" data-node="insufficient" data-stage="evaluate" transform="translate(924, 110)"><rect class="loop-node-box" width="172" height="48" rx="14"></rect><text class="loop-node-title" x="86" y="20">补充实验或停止</text><text class="loop-node-note" x="86" y="37">样本不足提示</text></g>
+            <g class="loop-node" data-node="diagnose" data-stage="diagnose" transform="translate(24, 132)"><rect class="loop-node-box" width="172" height="52" rx="14"></rect><text class="loop-node-title" x="86" y="22">跨层瓶颈诊断</text><text class="loop-node-note" x="86" y="39">瓶颈识别</text></g>
+            <g class="loop-node" data-node="strategy" data-stage="strategy" transform="translate(248, 184)"><rect class="loop-node-box" width="180" height="52" rx="14"></rect><text class="loop-node-title" x="90" y="22">策略模块</text><text class="loop-node-note" x="90" y="39">策略推荐</text></g>
+            <g class="loop-node" data-node="continue" data-stage="controller" transform="translate(480, 184)"><rect class="loop-node-box dashed" width="190" height="48" rx="14"></rect><text class="loop-node-title" x="95" y="20">是否继续</text><text class="loop-node-note" x="95" y="37">轮次判定</text></g>
+            <g class="loop-node" data-node="platform" data-stage="controller" transform="translate(716, 228)"><rect class="loop-node-box" width="184" height="48" rx="14"></rect><text class="loop-node-title" x="92" y="20">CLI / Web 平台</text><text class="loop-node-note" x="92" y="37">上下文就绪</text></g>
+            <g class="loop-node" data-node="controller" data-stage="controller" transform="translate(480, 284)"><rect class="loop-node-box" width="190" height="52" rx="14"></rect><text class="loop-node-title" x="95" y="22">自循环控制器</text><text class="loop-node-note" x="95" y="39">闭环控制</text></g>
+            <g class="loop-node" data-node="scheduler" data-stage="controller" transform="translate(716, 296)"><rect class="loop-node-box" width="184" height="48" rx="14"></rect><text class="loop-node-title" x="92" y="20">实验调度器</text><text class="loop-node-note" x="92" y="37">参数调度</text></g>
+            <g class="loop-node" data-node="report" data-stage="report" transform="translate(924, 282)"><rect class="loop-node-box" width="172" height="52" rx="14"></rect><text class="loop-node-title" x="86" y="22">生成报告</text><text class="loop-node-note" x="86" y="39">结论归档</text></g>
+            <g class="loop-node" data-node="compare_exp" data-stage="controller" transform="translate(480, 366)"><rect class="loop-node-box" width="190" height="48" rx="14"></rect><text class="loop-node-title" x="95" y="20">重复对照实验</text><text class="loop-node-note" x="95" y="37">多轮对照</text></g>
+            <g class="loop-node" data-node="vllm_exp" data-stage="collect" transform="translate(716, 370)"><rect class="loop-node-box" width="184" height="48" rx="14"></rect><text class="loop-node-title" x="92" y="20">vLLM 推理实验</text><text class="loop-node-note" x="92" y="37">负载测试</text></g>
+            <g class="loop-node" data-node="collect" data-stage="collect" transform="translate(24, 418)"><rect class="loop-node-box" width="172" height="52" rx="14"></rect><text class="loop-node-title" x="86" y="22">监测与数据采集</text><text class="loop-node-note" x="86" y="39">遥测采集中</text></g>
+            <g class="loop-node" data-node="eval_api" data-stage="evaluate" transform="translate(248, 418)"><rect class="loop-node-box" width="180" height="52" rx="14"></rect><text class="loop-node-title" x="90" y="22">策略评价接口</text><text class="loop-node-note" x="90" y="39">指标量化</text></g>
+          </svg>
+        </div>
+      </section>
+
+      <!-- 默认折叠的详细历史与原始报告 -->
+      <details id="rpt-history-details" class="glass-collapse">
+        <summary>
+          <span>历史数据逐条明细（默认折叠 · 仅统计已完成实验，全部状态见“运行记录”）</span>
+          <span id="rpt-history-count" class="pill">0 条记录</span>
+        </summary>
+        <div class="collapse-body">
+          <div id="rpt-history-rows" class="history-list"></div>
+          <div id="rpt-row-drawer" class="detail-drawer" hidden></div>
+        </div>
+      </details>
+
+      <details id="rpt-md-details" class="glass-collapse">
+        <summary>
+          <span>完整 Markdown 报告原文与决策字段（默认折叠）</span>
+          <span class="pill">report.md</span>
+        </summary>
+        <div class="collapse-body">
+          <div id="rpt-decision-card" class="decision-card"></div>
+          <pre id="rpt-markdown-body" class="pre-box" style="margin-top: 12px;">等待选择报告…</pre>
+        </div>
+      </details>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

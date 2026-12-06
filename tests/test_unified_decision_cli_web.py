@@ -263,8 +263,141 @@ class UnifiedDecisionCliWebTests(unittest.TestCase):
         self.assertIn("Error:", err_out)
 
     def test_web_pages_include_decision_containers(self):
+        monitor_html = self.client.get("/monitor").text
+        self.assertIn('id="home-launch-btn"', monitor_html)
+        self.assertIn('id="loop-flow"', monitor_html)
+        self.assertIn('id="home-delta-strip"', monitor_html)
+        self.assertIn('id="home-history-details"', monitor_html)
         self.assertIn('id="decision-panel"', self.client.get("/runs").text)
-        self.assertIn('id="advice-preview"', self.client.get("/experiments").text)
+        exp_html = self.client.get("/experiments").text
+        self.assertIn('id="advice-preview"', exp_html)
+        self.assertIn('id="save-preset-btn"', exp_html)
+        report_html = self.client.get("/report").text
+        self.assertIn('id="loop-flow"', report_html)
+        self.assertIn('id="rpt-issues"', report_html)
+        self.assertIn('id="report-chart"', report_html)
+        self.assertIn('id="trend-chart"', report_html)
+        self.assertIn('id="trend-tooltip"', report_html)
+
+    def test_launch_preset_roundtrip(self):
+        default = self.client.get("/api/v1/launch-preset")
+        self.assertEqual(default.status_code, 200)
+        self.assertEqual(default.json()["mode"], "fixed_comparison")
+        updated = self.client.put("/api/v1/launch-preset", json={
+            "mode": "long_auto_loop",
+            "run_config": {"policy": "cpu_lru", "requests": 12},
+            "comparison_config": {"repetitions": 6, "cpu_kv_blocks": 72},
+        })
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(self.client.get("/api/v1/launch-preset").json()["mode"], "long_auto_loop")
+        self.assertEqual(self.client.put("/api/v1/launch-preset", json={"mode": "bad"}).status_code, 422)
+
+    def test_report_view_filters_only_issues_and_basic_data(self):
+        self._make_run("run-clean", policy="gpu_only", cpu_blocks=0, e2e_ms=90.0, ttft_ms=15.0, tok_s=55.0, cpu_psi=1.0)
+        clean_view = self.client.get("/api/v1/runs/run-clean/report-view")
+        self.assertEqual(clean_view.status_code, 200)
+        c_data = clean_view.json()
+        self.assertEqual(c_data["basic"]["strategy_name"], "GPU-only")
+        self.assertEqual(c_data["basic"]["e2e_p95_ms"], 90.0)
+        self.assertIn("GPU-only", c_data["basic"]["process_trace"])
+        # Normal / clear KV rules and NO_RULE_TRIGGERED diagnosis must not clutter issues
+        issue_sources = [item["source"] for item in c_data["issues"]]
+        self.assertNotIn("diagnosis", issue_sources)
+        self.assertLessEqual(sum(1 for item in c_data["issues"] if "证据不足" in item["title"]), 1)
+        self.assertTrue(all("clear" not in item["title"] for item in c_data["issues"]))
+        self.assertEqual(c_data["loop_stages"]["report"]["status"], "ready")
+
+        # High CPU PSI + failed request must appear in issues
+        bad_dir = self._make_run("run-bad", policy="gpu_only", cpu_blocks=0, e2e_ms=150.0, cpu_psi=45.0)
+        req_sum = json.loads((bad_dir / "request_summary.json").read_text(encoding="utf-8"))
+        req_sum["failed_requests"] = 2
+        write_json(bad_dir / "request_summary.json", req_sum)
+        bad_view = self.client.get("/api/v1/runs/run-bad/report-view").json()
+        bad_sources = {item["source"] for item in bad_view["issues"]}
+        self.assertIn("requests", bad_sources)
+        self.assertIn("diagnosis", bad_sources)
+        self.assertEqual(bad_view["loop_stages"]["diagnose"]["status"], "alert")
+        self.assertEqual(bad_view["loop_stages"]["evaluate"]["status"], "insufficient_data")
+
+    def test_comparison_report_view_endpoint(self):
+        cmp_dir = self.root / ".comparisons" / "cmp-view"
+        cmp_dir.mkdir(parents=True)
+        members = []
+        for policy, cpu_blocks, e2e in (("gpu_only", 0, 100.0), ("cpu_lru", 72, 70.0)):
+            for rep in range(1, 4):
+                rid = f"v-{policy}-r{rep}"
+                self._make_run(rid, policy=policy, cpu_blocks=cpu_blocks, e2e_ms=e2e, requests=100)
+                members.append({"repeat": rep, "policy": policy, "trace_profile": "sampling", "status": "completed", "run_id": rid})
+        write_json(cmp_dir / "manifest.json", {
+            "comparison_id": "cmp-view",
+            "status": "completed",
+            "created_at_utc": "2026-12-06T00:00:00Z",
+            "finished_at_utc": "2026-12-06T00:05:00Z",
+            "config": {
+                "base_config": {"gpu_kv_blocks": 64, "requests": 100, "concurrency": 1},
+                "policies": ["gpu_only", "cpu_lru"],
+                "trace_profiles": ["sampling"],
+                "repetitions": 3,
+                "cpu_kv_blocks": 72,
+                "order_seed": 42,
+                "effect_threshold_pct": 5,
+            },
+            "members": members,
+        })
+        summarize_comparison(cmp_dir, self.root)
+        resp = self.client.get("/api/v1/comparisons/cmp-view/report-view")
+        self.assertEqual(resp.status_code, 200)
+        view = resp.json()
+        self.assertEqual(view["kind"], "comparison")
+        self.assertEqual(view["basic"]["strategy_name"], "CPU LRU")
+        self.assertEqual(view["loop_stages"]["evaluate"]["status"], "accept")
+        self.assertEqual(view["issues"], [])
+
+    def test_runtime_report_view_and_recent_trend_scoring(self):
+        self._make_run("20261206T000100Z-gpu-only-1", policy="gpu_only", cpu_blocks=0, e2e_ms=100.0, ttft_ms=20.0, tok_s=50.0)
+        self._make_run("20261206T000200Z-cpu-lru-2", policy="cpu_lru", cpu_blocks=72, e2e_ms=80.0, ttft_ms=16.0, tok_s=62.5)
+        trend_resp = self.client.get("/api/v1/reports/trend?limit=10")
+        self.assertEqual(trend_resp.status_code, 200)
+        trend = trend_resp.json()
+        self.assertEqual(trend["count"], 2)
+        self.assertEqual(trend["baseline_run_id"], "20261206T000100Z-gpu-only-1")
+        self.assertEqual(trend["best_run_id"], "20261206T000200Z-cpu-lru-2")
+        self.assertEqual(trend["items"][0]["composite_score"], 100.0)
+        self.assertGreater(trend["items"][1]["composite_score"], 120.0)
+        self.assertGreater(trend["latest_vs_baseline_pct"], 20.0)
+
+        # Active running run exposes phase-level running stages
+        live_dir = self.root / "20261206T000300Z-gpu-only-live"
+        live_dir.mkdir()
+        write_json(live_dir / "manifest.json", {
+            "schema_version": 1,
+            "run_id": live_dir.name,
+            "status": "running",
+            "phase": "measuring",
+            "recorded_requests": 4,
+            "created_at_utc": "2026-12-06T00:03:00Z",
+            "config": validate_config({"model_path": str(self.root), "workload_path": str(ROOT / "workloads/smoke.jsonl"), "requests": 10}),
+            "sources": {"system": {"status": "ok"}, "gpu": {"status": "ok"}, "kv": {"status": "ok"}},
+        })
+        live_view = self.client.get(f"/api/v1/runs/{live_dir.name}/report-view").json()
+        self.assertEqual(live_view["loop_stages"]["collect"]["status"], "running")
+        self.assertEqual(live_view["loop_stages"]["controller"]["status"], "running")
+        self.assertEqual(live_view["loop_stages"]["evaluate"]["status"], "pending")
+        self.assertEqual(live_view["basic"]["final_decision"]["next_action"], "wait_completion")
+
+        # Active running comparison works even before summary.json exists
+        cmp_live = self.root / ".comparisons" / "cmp-live"
+        cmp_live.mkdir(parents=True)
+        write_json(cmp_live / "manifest.json", {
+            "comparison_id": "cmp-live",
+            "status": "running",
+            "created_at_utc": "2026-12-06T00:04:00Z",
+            "config": {"base_config": {"gpu_kv_blocks": 64}, "policies": ["gpu_only", "cpu_lru"], "trace_profiles": ["sampling"], "repetitions": 3, "cpu_kv_blocks": 72},
+            "members": [{"repeat": 1, "policy": "gpu_only", "trace_profile": "sampling", "status": "running", "run_id": live_dir.name}],
+        })
+        cmp_live_resp = self.client.get("/api/v1/comparisons/cmp-live/report-view")
+        self.assertEqual(cmp_live_resp.status_code, 200)
+        self.assertEqual(cmp_live_resp.json()["loop_stages"]["controller"]["status"], "running")
 
 
 if __name__ == "__main__":

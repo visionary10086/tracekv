@@ -81,6 +81,32 @@ def runs_page():
     return FileResponse(STATIC / "runs.html")
 
 
+@app.get("/report", include_in_schema=False)
+def report_page():
+    return FileResponse(STATIC / "report.html")
+
+
+@app.get("/api/v1/reports/trend")
+def recent_reports_trend(limit: int = Query(10, ge=1, le=30)):
+    from app.decisions import build_recent_trend
+    return build_recent_trend(jobs.root, limit=limit)
+
+
+@app.get("/api/v1/launch-preset")
+def get_launch_preset():
+    from app.decisions import load_launch_preset
+    return load_launch_preset(jobs.root)
+
+
+@app.put("/api/v1/launch-preset")
+def update_launch_preset(payload: dict):
+    from app.decisions import save_launch_preset
+    try:
+        return save_launch_preset(jobs.root, payload)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 @app.get("/api/v1/interfaces", tags=["Integration contracts"])
 def interface_contracts():
     return integrations.contracts()
@@ -340,6 +366,19 @@ def comparison_decision(comparison_id: str):
         raise HTTPException(404, "Decision record not found") from exc
 
 
+@app.get("/api/v1/comparisons/{comparison_id}/report-view")
+def comparison_report_view(comparison_id: str):
+    from app.decisions import build_comparison_report_view
+    try:
+        folder = comparisons.resolve(comparison_id)
+        view = build_comparison_report_view(folder)
+        if view is None:
+            raise FileNotFoundError("summary.json")
+        return view
+    except (ValueError, OSError) as exc:
+        raise HTTPException(404, "Comparison report view not found") from exc
+
+
 @app.get("/api/v1/comparisons/{comparison_id}/files/{filename}")
 def comparison_file(comparison_id: str,filename: str):
     if filename not in ("manifest.json","summary.json","report.md","report.html","decision_record.json"):
@@ -412,6 +451,19 @@ def run_decision(run_id: str):
         return record
     except (ValueError, OSError) as exc:
         raise HTTPException(404, "Decision record not found") from exc
+
+
+@app.get("/api/v1/runs/{run_id}/report-view")
+def run_report_view(run_id: str):
+    from app.decisions import build_run_report_view
+    try:
+        out = jobs.resolve(run_id)
+        view = build_run_report_view(out)
+        if view is None:
+            raise FileNotFoundError("manifest.json")
+        return view
+    except (ValueError, OSError) as exc:
+        raise HTTPException(404, "Report view not found") from exc
 
 
 @app.get("/api/v1/runs/{run_id}/timeline")
