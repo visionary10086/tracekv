@@ -218,6 +218,7 @@ def analyze(out, monitoring_profile=None):
     write_json(out / "kv_monitoring.json", monitoring)
     write_json(out / "next_detection.json", monitoring["next_detection"]["config"])
     from app.recommendations import assess
+    from app.decisions import build_run_decision_record, write_decision_record, render_decision_markdown
     assessment = assess(out, manifest, summary)
     analysis = {"run_id": manifest["run_id"], "status": manifest["status"],
                 "summary": summary, "source_status": manifest.get("sources", {}),
@@ -229,6 +230,11 @@ def analyze(out, monitoring_profile=None):
     diagnosis = diagnose_system_bottlenecks(samples)
     diagnosis["run_id"] = manifest["run_id"]
     analysis["diagnosis"] = diagnosis
+    decision_record = build_run_decision_record(
+        out, manifest, summary, diagnosis=diagnosis, monitoring=monitoring, assessment=assessment,
+    )
+    analysis["decision_record"] = decision_record
+    write_decision_record(out, decision_record)
     write_json(out / "bottleneck_diagnosis.json", diagnosis)
     write_json(out / "analysis.json", analysis)
     write_json(out / "summary.json", {
@@ -237,7 +243,7 @@ def analyze(out, monitoring_profile=None):
         "source_status": manifest.get("sources", {}),
         "diagnosis": diagnosis, "limitations": limits, "telemetry": telemetry,
         "stage_histograms": stage_summary, "recommendation_assessment": assessment,
-        "kv_monitoring": monitoring,
+        "kv_monitoring": monitoring, "decision_record": decision_record,
     })
     lines = ["# TraceKV 实验报告", "", f"- run_id: {manifest['run_id']}",
              f"- 状态: {manifest['status']}", f"- 策略: {manifest['config']['policy']}",
@@ -277,6 +283,7 @@ def analyze(out, monitoring_profile=None):
               "- 平台不会根据单次短负载宣称建议有效。"]
 
     lines += report_lines(monitoring)
+    lines += render_decision_markdown(decision_record)
     (out / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return analysis
 
@@ -560,9 +567,10 @@ def main():
     parser.add_argument("--results-dir", type=Path, default=ROOT / "results")
     parser.add_argument("--analyze-only", action="store_true")
     parser.add_argument("--monitoring-profile", type=Path, help="JSON monitoring profile for offline reanalysis")
+    parser.add_argument("--recommendation-id", type=str, default=None, help="Recommendation ID from strategy evaluation")
     args = parser.parse_args()
     if args.analyze_only:
-        if args.config:
+        if args.config or args.recommendation_id:
             parser.error("--analyze-only requires --run-dir")
         profile = json.loads(args.monitoring_profile.read_text(encoding="utf-8")) if args.monitoring_profile else None
         analyze(args.run_dir, profile)
@@ -574,11 +582,18 @@ def main():
             config = json.loads(args.config.read_text(encoding="utf-8"))
             if not isinstance(config, dict):
                 raise ValueError("Configuration must be a JSON object")
-            args.run_dir, manifest = create_run(config, args.results_dir)
+            recommendation = None
+            if args.recommendation_id:
+                from app.jobs import Jobs
+                from app.recommendations import resolve
+                recommendation = resolve(Jobs(args.results_dir), args.recommendation_id, config)
+            args.run_dir, manifest = create_run(config, args.results_dir, recommendation=recommendation)
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
         print(json.dumps({"run_id": manifest["run_id"], "result_dir": str(args.run_dir)},
                          ensure_ascii=False), flush=True)
+    elif args.recommendation_id:
+        parser.error("--recommendation-id requires --config")
     data = json.loads((args.run_dir / "manifest.json").read_text())
     return execute(args.run_dir, validate_config(data["config"]))
 

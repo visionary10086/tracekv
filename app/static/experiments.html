@@ -28,6 +28,7 @@
 <div class="policy-advice">
 <div class="form-actions"><button class="secondary" type="button" id="recommend-button" disabled>根据当前观测获取建议</button><button class="secondary" type="button" id="apply-advice" disabled>填入下一轮配置</button></div>
 <p id="advice-text" role="status">建议只用于下一轮，需要对照实验验证。</p>
+<div id="advice-preview" class="decision-card" hidden></div>
 </div><p class="form-note">每次启动独立模型服务，先预热后测量；不重置每条请求的缓存。端口占用时实验失败并保留日志。</p>
 <div class="form-actions"><button class="primary" type="submit" id="start-button" disabled>＋ 启动实验</button><span id="launch-message" role="status"></span></div>
 </form>

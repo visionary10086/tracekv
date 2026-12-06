@@ -110,7 +110,21 @@ def monitoring_strategies():
 def strategy_recommendation(request: StrategyRequest):
     try:
         from app.recommendations import register
-        return register(jobs,evaluate(request),request.snapshot,request.current_config.model_dump())
+        return register(
+            jobs, evaluate(request), request.snapshot,
+            request.current_config.model_dump(), diagnosis=request.diagnosis,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.get("/api/v1/recommendations/{recommendation_id}", tags=["Cache strategy"])
+def recommendation_detail(recommendation_id: str):
+    from app.recommendations import get
+    try:
+        return get(jobs, recommendation_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Recommendation not found") from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -231,9 +245,22 @@ def stop_comparison(comparison_id: str):
         raise HTTPException(409,str(exc)) from exc
 
 
+@app.get("/api/v1/comparisons/{comparison_id}/decision")
+def comparison_decision(comparison_id: str):
+    from app.decisions import load_comparison_decision_record
+    try:
+        folder = comparisons.resolve(comparison_id)
+        record = load_comparison_decision_record(folder)
+        if record is None:
+            raise FileNotFoundError("decision_record.json")
+        return record
+    except (ValueError, OSError) as exc:
+        raise HTTPException(404, "Decision record not found") from exc
+
+
 @app.get("/api/v1/comparisons/{comparison_id}/files/{filename}")
 def comparison_file(comparison_id: str,filename: str):
-    if filename not in ("manifest.json","summary.json","report.md"):
+    if filename not in ("manifest.json","summary.json","report.md","decision_record.json"):
         raise HTTPException(404,"Unknown artifact")
     try:
         path=comparisons.resolve(comparison_id)/filename
@@ -273,6 +300,7 @@ def stop_run(run_id: str):
 
 @app.get("/api/v1/runs/{run_id}")
 def get_run(run_id: str):
+    from app.decisions import load_run_decision_record
     try:
         out = jobs.resolve(run_id)
         manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
@@ -280,12 +308,28 @@ def get_run(run_id: str):
         for key, filename in (("analysis", "analysis.json"), ("summary", "request_summary.json"), ("diagnosis", "bottleneck_diagnosis.json")):
             if (out / filename).is_file():
                 result[key] = json.loads((out / filename).read_text(encoding="utf-8"))
+        decision_record = load_run_decision_record(out)
+        if decision_record is not None:
+            result["decision_record"] = decision_record
         result["telemetry"] = integrations.summarize(out)
         has_external = any(s["batch_count"] for s in result["telemetry"]["sources"].values())
         result["report_outdated"] = has_external and result.get("analysis", {}).get("telemetry_revision") != result["telemetry"]["revision"]
         return result
     except (ValueError, OSError) as exc:
         raise HTTPException(404, "Experiment not found") from exc
+
+
+@app.get("/api/v1/runs/{run_id}/decision")
+def run_decision(run_id: str):
+    from app.decisions import load_run_decision_record
+    try:
+        out = jobs.resolve(run_id)
+        record = load_run_decision_record(out)
+        if record is None:
+            raise FileNotFoundError("decision_record.json")
+        return record
+    except (ValueError, OSError) as exc:
+        raise HTTPException(404, "Decision record not found") from exc
 
 
 @app.get("/api/v1/runs/{run_id}/timeline")

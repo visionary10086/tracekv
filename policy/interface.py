@@ -14,14 +14,25 @@ def evaluate(request: StrategyRequest):
     candidate = dict(current)
     memory = snap["system"].get("mem_available_mb")
     usage, hit = snap["kv"].get("usage_ratio"), snap["kv"].get("prefix_hit_ratio")
+    diagnosis = request.diagnosis or {}
+    diag_bottleneck = diagnosis.get("primary_bottleneck")
     evidence = {"mem_available_mb": memory, "kv_usage_ratio": usage, "prefix_hit_ratio": hit,
                 "scope": snap.get("scope", {"system": "whole_host"})}
+    if diagnosis:
+        evidence["diagnosis"] = {
+            "run_id": diagnosis.get("run_id"),
+            "primary_bottleneck": diag_bottleneck,
+            "missing": diagnosis.get("missing") or diagnosis.get("source_coverage"),
+        }
     codes = ["KEEP_BASELINE"]
     reason = "当前观测不足以证明更换缓存策略有益，保留当前配置。"
     if current["policy"] == "cpu_lru" and memory is not None and memory < 1024:
         candidate.update(policy="gpu_only", cpu_kv_blocks=0)
         codes = ["HOST_MEMORY_LOW", "COMPARE_WITHOUT_CPU_OFFLOAD"]
         reason = "整机可用内存低于 1024 MB，建议下一轮对照关闭 CPU 卸载；尚不能归因于 KV。"
+    elif diag_bottleneck in ("HOST_SCHEDULING_CONTENTION", "CPU_PREEMPTION_CONTENTION", "FUTEX_LOCK_CONTENTION"):
+        codes = ["CPU_SCHEDULING_CONTENTION", "DEFER_CACHE_TUNING"]
+        reason = "主要诊断证据指向 CPU 调度竞争或同步阻塞，建议先做 CPU 竞争对照，暂缓调整缓存。"
     elif current["policy"] == "gpu_only" and memory is not None and memory >= 4096 and usage is not None and usage >= .85:
         candidate.update(policy="cpu_lru", cpu_kv_blocks=request.candidate_cpu_kv_blocks)
         codes = ["GPU_KV_PRESSURE", "TRIAL_CPU_OFFLOAD"]

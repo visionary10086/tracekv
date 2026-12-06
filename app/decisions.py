@@ -1,0 +1,665 @@
+"""Unified strategy decision record shared across CLI, Web backend, and reports."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from contracts.platform import DecisionRecord
+from contracts.schema import utc_now
+from policy.interface import STRATEGIES
+
+STRATEGY_NAMES = {item["id"]: item["name"] for item in STRATEGIES}
+
+CONFIG_FIELDS = (
+    ("policy", "缓存策略"),
+    ("gpu_kv_blocks", "GPU KV 块预算"),
+    ("cpu_kv_blocks", "CPU KV 块预算"),
+    ("trace_profile", "采集档位"),
+    ("requests", "正式请求数"),
+    ("concurrency", "并发数"),
+    ("warmup", "预热请求数"),
+    ("max_tokens", "最大生成 token"),
+    ("seed", "随机种子"),
+    ("slo_ttft_ms", "TTFT SLO (ms)"),
+    ("slo_e2e_ms", "E2E SLO (ms)"),
+    ("slo_tpot_ms", "TPOT 估计 SLO (ms)"),
+)
+
+RUN_METRIC_SPECS = (
+    ("client_ttft_ms_p95", "TTFT P95", "ms", "lower"),
+    ("client_e2e_ms_p95", "E2E P95", "ms", "lower"),
+    ("client_tpot_estimate_ms_p95", "客户端 TPOT 估计 P95", "ms", "lower"),
+    ("successful_output_tokens_per_second", "输出吞吐", "token/s", "higher"),
+    ("slo_goodput_requests_per_second", "SLO 达标吞吐", "req/s", "higher"),
+    ("prefix_hit_ratio", "本地前缀命中率", "ratio", "higher"),
+    ("total_hit_ratio", "总前缀命中率", "ratio", "higher"),
+)
+
+CPU_CONTENTION_BOTTLENECKS = {
+    "HOST_SCHEDULING_CONTENTION",
+    "CPU_PREEMPTION_CONTENTION",
+    "FUTEX_LOCK_CONTENTION",
+}
+
+
+def strategy_display_name(strategy_id: str | None) -> str:
+    if not strategy_id:
+        return "未知策略"
+    return STRATEGY_NAMES.get(strategy_id, strategy_id)
+
+
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    if val != val or val in (float("inf"), float("-inf")):
+        return None
+    return val
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_json(path: Path, value: dict[str, Any]) -> None:
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    temp.replace(path)
+
+
+def extract_effective_params(config: dict[str, Any] | None) -> dict[str, Any]:
+    cfg = config or {}
+    return {field: cfg.get(field) for field, _ in CONFIG_FIELDS if field in cfg}
+
+
+def build_config_diff(
+    baseline_config: dict[str, Any] | None,
+    current_config: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    if not baseline_config or not current_config:
+        return []
+    diffs = []
+    for field, label in CONFIG_FIELDS:
+        if field not in baseline_config and field not in current_config:
+            continue
+        before = baseline_config.get(field)
+        after = current_config.get(field)
+        diffs.append({
+            "field": field,
+            "label": label,
+            "baseline": before,
+            "current": after,
+            "changed": before != after,
+        })
+    return diffs
+
+
+def _extract_run_metrics(summary: dict[str, Any] | None, monitoring: dict[str, Any] | None) -> dict[str, float | None]:
+    summary = summary or {}
+    mon_metrics = (monitoring or {}).get("metrics") or {}
+    slo = summary.get("slo") or {}
+    return {
+        "client_ttft_ms_p95": _finite_number(summary.get("client_ttft_ms_p95")),
+        "client_e2e_ms_p95": _finite_number(summary.get("client_e2e_ms_p95")),
+        "client_tpot_estimate_ms_p95": _finite_number(summary.get("client_tpot_estimate_ms_p95")),
+        "successful_output_tokens_per_second": _finite_number(summary.get("successful_output_tokens_per_second")),
+        "slo_goodput_requests_per_second": _finite_number(slo.get("goodput_requests_per_second")),
+        "prefix_hit_ratio": _finite_number((mon_metrics.get("prefix_hit_ratio") or {}).get("value")),
+        "total_hit_ratio": _finite_number((mon_metrics.get("total_hit_ratio") or {}).get("value")),
+    }
+
+
+def relative_change_pct(baseline: Any, current: Any, digits: int | None = None) -> float | None:
+    """Compute signed percentage change from a non-zero finite baseline."""
+    base = _finite_number(baseline)
+    curr = _finite_number(current)
+    if base in (None, 0.0) or curr is None:
+        return None
+    pct = (curr - base) / base * 100.0
+    return round(pct, digits) if digits is not None else pct
+
+
+def build_metric_changes(
+    baseline_metrics: dict[str, float | None] | None,
+    current_metrics: dict[str, float | None] | None,
+    scope: str = "run",
+) -> list[dict[str, Any]]:
+    baseline_metrics = baseline_metrics or {}
+    current_metrics = current_metrics or {}
+    items = []
+    for metric, label, unit, direction in RUN_METRIC_SPECS:
+        base = _finite_number(baseline_metrics.get(metric))
+        curr = _finite_number(current_metrics.get(metric))
+        delta = round(curr - base, 4) if base is not None and curr is not None else None
+        rel = relative_change_pct(base, curr, digits=2)
+        items.append({
+            "metric": metric,
+            "label": label,
+            "unit": unit,
+            "baseline": base,
+            "current": curr,
+            "delta": delta,
+            "relative_change_pct": rel,
+            "better_direction": direction,
+            "scope": scope,
+        })
+    return items
+
+
+def build_advice_decision_record(
+    advice: dict[str, Any],
+    current_config: dict[str, Any],
+    snapshot: dict[str, Any] | None = None,
+    diagnosis: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    patch = advice.get("config_patch") or {}
+    strategy_id = advice.get("strategy_id") or patch.get("policy") or current_config.get("policy") or "gpu_only"
+    run_id = advice.get("run_id") or (snapshot or {}).get("run_id") or "unknown"
+    reason = advice.get("reason") or "已生成下一轮候选配置。"
+    merged_next = dict(current_config, **patch)
+    changed = [d for d in build_config_diff(current_config, merged_next) if d["changed"]]
+    diag_bottleneck = (diagnosis or {}).get("primary_bottleneck")
+    defer_cpu = "DEFER_CACHE_TUNING" in advice.get("reason_codes", []) or (
+        diag_bottleneck in CPU_CONTENTION_BOTTLENECKS and not changed
+    )
+    if defer_cpu:
+        decision_code, label, next_action = "defer_for_cpu_contention", "先做 CPU 竞争对照，暂缓调整缓存", "compare_cpu_contention"
+    elif changed:
+        decision_code = "propose_candidate_policy"
+        label = f"建议下一轮试验 {strategy_display_name(strategy_id)}"
+        next_action = f"compare_{strategy_id}"
+    else:
+        decision_code, label, next_action = "keep_baseline", "保留当前策略配置", "observe"
+
+    snap_kv = (snapshot or {}).get("kv") or {}
+    snap_sys = (snapshot or {}).get("system") or {}
+    current_metrics = {
+        "prefix_hit_ratio": _finite_number(snap_kv.get("prefix_hit_ratio")),
+    }
+    record = {
+        "schema_version": "1.0",
+        "record_kind": "advice_preview",
+        "record_id": advice.get("recommendation_id") or run_id,
+        "run_id": run_id,
+        "comparison_id": None,
+        "recommendation_id": advice.get("recommendation_id"),
+        "created_at_utc": advice.get("created_at_utc") or utc_now(),
+        "strategy_id": strategy_id,
+        "strategy_name": strategy_display_name(strategy_id),
+        "effective_params": extract_effective_params(merged_next),
+        "candidate_reasons": {
+            "summary": reason,
+            "reason_codes": list(advice.get("reason_codes", [])),
+            "evidence": dict(advice.get("evidence", {}), snapshot_mem_available_mb=snap_sys.get("mem_available_mb")),
+            "bottleneck_hypothesis": diag_bottleneck,
+            "limitations": list(advice.get("limitations", [])),
+            "source_run_id": run_id,
+            "source_run_verified": bool(advice.get("source_run_verified", False)),
+        },
+        "config_diff": build_config_diff(current_config, merged_next),
+        "next_config_diff": [],
+        "metric_changes": build_metric_changes({}, current_metrics, scope="snapshot"),
+        "final_decision": {
+            "decision": decision_code,
+            "label": label,
+            "summary": reason,
+            "next_action": next_action,
+            "apply_mode": "next_run",
+            "recommended_next_config": dict(patch),
+            "requires_comparison": True,
+            "causality_established": False,
+            "comparability_ok": None,
+            "reasons": list(advice.get("reason_codes", [])),
+        },
+    }
+    return DecisionRecord.model_validate(record).model_dump()
+
+
+def build_run_decision_record(
+    out: Path | str,
+    manifest: dict[str, Any],
+    summary: dict[str, Any] | None = None,
+    diagnosis: dict[str, Any] | None = None,
+    monitoring: dict[str, Any] | None = None,
+    assessment: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    out_dir = Path(out)
+    cfg = manifest.get("config") or {}
+    rec = manifest.get("recommendation")
+    rec_advice = (rec or {}).get("advice") or {}
+    source_meta = (rec or {}).get("source") or {}
+    source_run_id = (assessment or {}).get("source_run_id") or source_meta.get("run_id")
+
+    baseline_cfg = source_meta.get("config")
+    baseline_summary = None
+    baseline_monitoring = None
+    if source_run_id:
+        source_dir = out_dir.parent / source_run_id
+        if baseline_cfg is None:
+            old_manifest = _read_json(source_dir / "manifest.json")
+            baseline_cfg = (old_manifest or {}).get("config")
+        baseline_summary = _read_json(source_dir / "request_summary.json")
+        baseline_monitoring = _read_json(source_dir / "kv_monitoring.json")
+
+    current_metrics = _extract_run_metrics(summary, monitoring)
+    baseline_metrics = _extract_run_metrics(baseline_summary, baseline_monitoring) if (baseline_summary or baseline_monitoring) else None
+    metric_changes = build_metric_changes(baseline_metrics, current_metrics, scope="run")
+
+    next_det = (monitoring or {}).get("next_detection") or {}
+    next_cfg = next_det.get("config")
+    next_patch = next_det.get("cache_config_patch") or {}
+    triggered_rules = list(next_det.get("triggered_rules") or [])
+    mon_checks = list(next_det.get("checks") or [])
+    diag_primary = (diagnosis or {}).get("primary_bottleneck")
+    diag_summary = (diagnosis or {}).get("summary")
+
+    reasons_parts = []
+    if rec_advice.get("reason"):
+        reasons_parts.append(rec_advice["reason"])
+    if mon_checks:
+        reasons_parts.extend(mon_checks)
+    if diag_summary and diag_primary not in (None, "NO_RULE_TRIGGERED"):
+        reasons_parts.append(f"诊断提示[{diag_primary}]：{diag_summary}")
+    if not reasons_parts:
+        reasons_parts.append("已保存本轮配置与观测记录；单轮实验不建立因果归因。")
+
+    reason_codes = list(rec_advice.get("reason_codes") or [])
+    for rule_id in triggered_rules:
+        code = f"RULE_{rule_id.upper()}"
+        if code not in reason_codes:
+            reason_codes.append(code)
+    if diag_primary and diag_primary not in ("NO_RULE_TRIGGERED", "INSUFFICIENT_DATA"):
+        if diag_primary not in reason_codes:
+            reason_codes.append(diag_primary)
+
+    strategy_id = cfg.get("policy") or "gpu_only"
+    next_policy = (next_cfg or {}).get("policy")
+    next_patch_changed = any(d["changed"] for d in build_config_diff(cfg, next_cfg)) if next_cfg else False
+
+    status = manifest.get("status")
+    comparability_ok = (assessment or {}).get("comparable_configuration") if assessment else None
+
+    if status != "completed":
+        decision_code = "run_incomplete"
+        decision_label = "实验未完成，暂不作出策略结论"
+        decision_summary = f"当前实验状态为 {status or 'unknown'}，保留配置与已采样本供排查。"
+        next_action = "inspect_failure"
+        apply_mode = "none"
+    elif assessment:
+        assess_status = assessment.get("status")
+        if assess_status == "incomparable_configuration":
+            decision_code = "incomparable"
+            decision_label = "配置或环境不一致，暂不可比"
+            decision_summary = "来源基线与当前运行在负载、模型权重、预算或 Git 状态上存在差异，不能比较策略收益。"
+            next_action = "rerun_comparable_baseline"
+        elif assess_status == "paired_observation_requires_repeats":
+            decision_code = "requires_repeated_comparison"
+            decision_label = "单轮成对已记录，需多轮对照验证"
+            decision_summary = assessment.get("reason") or "已完成单轮成对记录，需启动随机多轮对照后再作最终采纳决定。"
+            next_action = "run_comparison"
+        else:
+            decision_code = "insufficient_data"
+            decision_label = "样本不足，需多轮对照验证"
+            decision_summary = assessment.get("reason") or "单次短负载不能证明策略收益，需多轮随机对照。"
+            next_action = "run_comparison"
+        apply_mode = "next_run"
+    elif diag_primary in CPU_CONTENTION_BOTTLENECKS and not next_patch:
+        decision_code = "defer_for_cpu_contention"
+        decision_label = "先做 CPU 竞争对照，暂缓调整缓存"
+        decision_summary = "诊断证据指向 CPU 调度竞争或同步阻塞，建议先执行可控 CPU 竞争对照，暂缓更改 KV 缓存预算。"
+        next_action = "compare_cpu_contention"
+        apply_mode = "next_run"
+    elif next_patch and next_patch_changed:
+        target_name = strategy_display_name(next_policy)
+        decision_code = f"propose_{next_policy}" if next_policy else "propose_next_run"
+        decision_label = f"建议下一轮对照 {target_name}"
+        decision_summary = "监测规则已触发候选调整：" + ("；".join(mon_checks) if mon_checks else f"建议试验 {target_name}。")
+        next_action = f"compare_{next_policy}" if next_policy else "run_comparison"
+        apply_mode = "next_run"
+    else:
+        decision_code = "keep_baseline"
+        decision_label = "维持当前基线配置"
+        decision_summary = "当前观测未要求切换缓存策略，建议保持基线或在需要时执行多轮对照。"
+        next_action = "observe"
+        apply_mode = "next_run"
+
+    limitations = list((monitoring or {}).get("limitations") or [])
+    if not limitations:
+        limitations = [
+            "单次运行结果不建立因果关系，策略收益结论需要固定预算与负载下的多轮随机对照。",
+        ]
+
+    record = {
+        "schema_version": "1.0",
+        "record_kind": "run",
+        "record_id": manifest["run_id"],
+        "run_id": manifest["run_id"],
+        "comparison_id": manifest.get("comparison_id"),
+        "recommendation_id": (rec or {}).get("recommendation_id"),
+        "created_at_utc": manifest.get("finished_at_utc") or manifest.get("created_at_utc") or utc_now(),
+        "strategy_id": strategy_id,
+        "strategy_name": strategy_display_name(strategy_id),
+        "effective_params": extract_effective_params(cfg),
+        "candidate_reasons": {
+            "summary": " ".join(reasons_parts),
+            "reason_codes": reason_codes,
+            "triggered_rules": triggered_rules,
+            "checks": mon_checks,
+            "bottleneck_hypothesis": diag_primary,
+            "bottleneck_summary": diag_summary,
+            "evidence": rec_advice.get("evidence") or {
+                "source_coverage": (diagnosis or {}).get("source_coverage"),
+                "metrics_summary": (diagnosis or {}).get("metrics_summary"),
+            },
+            "limitations": limitations,
+            "source_run_id": source_run_id,
+            "source_run_verified": bool(source_meta) if rec else None,
+        },
+        "config_diff": build_config_diff(baseline_cfg, cfg),
+        "next_config_diff": build_config_diff(cfg, next_cfg) if next_cfg else [],
+        "metric_changes": metric_changes,
+        "final_decision": {
+            "decision": decision_code,
+            "label": decision_label,
+            "summary": decision_summary,
+            "next_action": next_action,
+            "apply_mode": apply_mode,
+            "recommended_next_config": next_patch or None,
+            "requires_comparison": True,
+            "causality_established": False,
+            "comparability_ok": comparability_ok,
+            "reasons": reason_codes,
+        },
+    }
+    return DecisionRecord.model_validate(record).model_dump()
+
+
+def build_comparison_decision_record(
+    manifest: dict[str, Any],
+    summary: dict[str, Any],
+) -> dict[str, Any]:
+    cfg = manifest.get("config") or {}
+    base_cfg = cfg.get("base_config") or {}
+    cells = summary.get("cells") or {}
+    policies = cfg.get("policies") or sorted({c.get("policy") for c in cells.values() if c.get("policy")})
+    candidate_policy = "cpu_lru" if "cpu_lru" in policies else (policies[-1] if policies else "cpu_lru")
+
+    baseline_eff = dict(base_cfg, policy="gpu_only", cpu_kv_blocks=0)
+    candidate_eff = dict(
+        base_cfg,
+        policy=candidate_policy,
+        cpu_kv_blocks=cfg.get("cpu_kv_blocks", 72) if candidate_policy == "cpu_lru" else 0,
+    )
+
+    candidate_cells = [
+        (key, cell) for key, cell in cells.items() if cell.get("policy") == candidate_policy
+    ]
+    preferred_key = f"{candidate_policy}/sampling"
+    primary_entry = next(
+        ((key, cell) for key, cell in candidate_cells if key == preferred_key),
+        candidate_cells[0] if candidate_cells else (None, None),
+    )
+    primary_key, primary_cell = primary_entry
+
+    metric_changes: list[dict[str, Any]] = []
+    for key, cell in candidate_cells:
+        profile = cell.get("trace_profile", "sampling")
+        baseline_cell = cells.get(f"gpu_only/{profile}")
+        b_stats = (baseline_cell or {}).get("descriptive_statistics") or {}
+        c_stats = cell.get("descriptive_statistics") or {}
+        b_metrics = {
+            metric: (b_stats.get(metric) or {}).get("mean")
+            for metric, _, _, _ in RUN_METRIC_SPECS[:4]
+        }
+        b_metrics["slo_goodput_requests_per_second"] = (baseline_cell or {}).get("slo_goodput_mean")
+        c_metrics = {
+            metric: (c_stats.get(metric) or {}).get("mean")
+            for metric, _, _, _ in RUN_METRIC_SPECS[:4]
+        }
+        c_metrics["slo_goodput_requests_per_second"] = cell.get("slo_goodput_mean")
+        for row in build_metric_changes(b_metrics, c_metrics, scope=key):
+            if row["baseline"] is not None or row["current"] is not None:
+                metric_changes.append(row)
+
+    if not metric_changes:
+        metric_changes = build_metric_changes({}, {}, scope="comparison")
+
+    identity_checks = summary.get("identity_checks") or {}
+    comparability_ok = bool(identity_checks) and all(v.get("consistent") for v in identity_checks.values())
+    status = manifest.get("status")
+    result_code = (primary_cell or {}).get("comparison_result") or ("in_progress" if status == "running" else "insufficient_data")
+
+    decision_map = {
+        "observed_improvement": ("adopt_candidate", "观察到改善，可作为下一轮候选配置", "adopt_candidate"),
+        "observed_regression": ("reject_candidate", "观察到性能退化，保留基线配置", "keep_baseline"),
+        "no_clear_gain": ("no_clear_gain", "未见明确收益，建议保留基线", "keep_baseline"),
+        "output_mismatch": ("output_mismatch", "输出不一致，拒绝候选策略", "inspect_mismatch"),
+        "incomparable_or_unverified_identity": ("incomparable", "身份或代码状态不一致，暂不可比", "rerun_comparable_baseline"),
+        "insufficient_data": ("insufficient_data", "样本量或完成轮次不足，暂不下结论", "run_comparison"),
+        "baseline": ("baseline_only", "仅含基线组，无可对比候选策略", "run_comparison"),
+        "in_progress": ("in_progress", "多轮对照执行中", "wait_completion"),
+    }
+    if status in ("running", "external_running"):
+        decision_code, decision_label, next_action = decision_map["in_progress"]
+    else:
+        decision_code, decision_label, next_action = decision_map.get(
+            result_code,
+            ("insufficient_data", "样本或条件不足，暂不下结论", "run_comparison"),
+        )
+
+    eval_rule = summary.get("evaluation_rule") or {}
+    cell_summaries = {
+        key: {
+            "comparison_result": cell.get("comparison_result"),
+            "completed": cell.get("completed"),
+            "failed_or_interrupted": cell.get("failed_or_interrupted"),
+            "successful_requests": cell.get("successful_requests"),
+            "e2e_p95_improvement_pct": cell.get("e2e_p95_improvement_pct"),
+            "output_consistency": cell.get("output_consistency"),
+        }
+        for key, cell in cells.items()
+    }
+    decision_summary = (
+        f"主观察组 {primary_key or candidate_policy} 评价结论为 {result_code}；"
+        f"判定规则：每组至少 {eval_rule.get('minimum_completed_rounds', 3)} 轮、"
+        f"每轮至少 {eval_rule.get('minimum_successful_requests_per_round', 100)} 次成功请求，"
+        f"E2E P95 均值相对变化阈值 {cfg.get('effect_threshold_pct', 5)}%。"
+    )
+
+    record = {
+        "schema_version": "1.0",
+        "record_kind": "comparison",
+        "record_id": manifest["comparison_id"],
+        "run_id": None,
+        "comparison_id": manifest["comparison_id"],
+        "recommendation_id": None,
+        "created_at_utc": manifest.get("finished_at_utc") or manifest.get("created_at_utc") or utc_now(),
+        "strategy_id": candidate_policy,
+        "strategy_name": strategy_display_name(candidate_policy),
+        "effective_params": {
+            "policies": policies,
+            "trace_profiles": cfg.get("trace_profiles"),
+            "repetitions": cfg.get("repetitions"),
+            "cpu_kv_blocks": cfg.get("cpu_kv_blocks"),
+            "order_seed": cfg.get("order_seed"),
+            "effect_threshold_pct": cfg.get("effect_threshold_pct"),
+            **extract_effective_params(base_cfg),
+        },
+        "candidate_reasons": {
+            "summary": decision_summary,
+            "reason_codes": [result_code.upper()],
+            "evaluation_rule": eval_rule,
+            "cells": cell_summaries,
+            "identity_checks": identity_checks,
+            "limitations": list(summary.get("limitations") or []),
+        },
+        "config_diff": build_config_diff(baseline_eff, candidate_eff),
+        "next_config_diff": [],
+        "metric_changes": metric_changes,
+        "final_decision": {
+            "decision": decision_code,
+            "label": decision_label,
+            "summary": decision_summary,
+            "next_action": next_action,
+            "apply_mode": "next_run",
+            "recommended_next_config": {
+                "policy": candidate_policy if decision_code == "adopt_candidate" else "gpu_only",
+                "gpu_kv_blocks": base_cfg.get("gpu_kv_blocks"),
+                "cpu_kv_blocks": cfg.get("cpu_kv_blocks", 72) if decision_code == "adopt_candidate" else 0,
+            } if base_cfg.get("gpu_kv_blocks") is not None else None,
+            "requires_comparison": True,
+            "causality_established": False,
+            "comparability_ok": comparability_ok,
+            "reasons": [result_code.upper()],
+        },
+    }
+    return DecisionRecord.model_validate(record).model_dump()
+
+
+def write_decision_record(folder: Path | str, record: dict[str, Any]) -> Path:
+    validated = DecisionRecord.model_validate(record).model_dump()
+    target = Path(folder) / "decision_record.json"
+    _write_json(target, validated)
+    return target
+
+
+def load_run_decision_record(folder: Path | str) -> dict[str, Any] | None:
+    out = Path(folder)
+    saved = _read_json(out / "decision_record.json")
+    if saved is not None:
+        return saved
+    manifest = _read_json(out / "manifest.json")
+    if manifest is None or "config" not in manifest:
+        return None
+    analysis = _read_json(out / "analysis.json") or {}
+    summary = _read_json(out / "request_summary.json") or analysis.get("summary")
+    diagnosis = _read_json(out / "bottleneck_diagnosis.json") or analysis.get("diagnosis")
+    monitoring = _read_json(out / "kv_monitoring.json") or analysis.get("kv_monitoring")
+    assessment = analysis.get("recommendation_assessment")
+    return build_run_decision_record(out, manifest, summary, diagnosis, monitoring, assessment)
+
+
+def load_comparison_decision_record(folder: Path | str) -> dict[str, Any] | None:
+    comp_dir = Path(folder)
+    saved = _read_json(comp_dir / "decision_record.json")
+    if saved is not None:
+        return saved
+    manifest = _read_json(comp_dir / "manifest.json")
+    summary = _read_json(comp_dir / "summary.json")
+    if manifest is None or summary is None:
+        return None
+    return build_comparison_decision_record(manifest, summary)
+
+
+def _fmt_val(value: Any) -> str:
+    if value is None:
+        return "—"
+    if isinstance(value, float):
+        return f"{value:.4g}"
+    return str(value)
+
+
+def _select_diffs_and_metrics(record: dict[str, Any]) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+    diffs = [row for row in record.get("config_diff") or [] if row.get("changed")]
+    next_diffs = [row for row in record.get("next_config_diff") or [] if row.get("changed")]
+    if diffs:
+        diff_mode, active_diffs = "baseline_to_current", diffs
+    elif next_diffs:
+        diff_mode, active_diffs = "current_to_next", next_diffs
+    else:
+        diff_mode, active_diffs = "none", []
+    metrics = [
+        row for row in record.get("metric_changes") or []
+        if row.get("baseline") is not None or row.get("current") is not None
+    ]
+    return diff_mode, active_diffs, metrics
+
+
+def render_decision_markdown(record: dict[str, Any]) -> list[str]:
+    decision = record.get("final_decision") or {}
+    reasons = record.get("candidate_reasons") or {}
+    eff = record.get("effective_params") or {}
+    lines = [
+        "",
+        "## 统一策略决策记录（CLI / Web / 报告同源）",
+        "",
+        f"- 策略名称: {record.get('strategy_name')} (`{record.get('strategy_id')}`)",
+        f"- 最终决定: {decision.get('label')} (`{decision.get('decision')}`)",
+        f"- 决定说明: {decision.get('summary')}",
+        f"- 下一步动作: `{decision.get('next_action')}`（apply_mode=`{decision.get('apply_mode')}`）",
+        f"- 生效参数: `{json.dumps(eff, ensure_ascii=False)}`",
+        f"- 候选理由: {reasons.get('summary') or '—'}",
+        f"- 依据文件: decision_record.json",
+    ]
+    if reasons.get("reason_codes"):
+        lines.append("- 触发编码: " + ", ".join(reasons["reason_codes"]))
+
+    diff_mode, active_diffs, metrics = _select_diffs_and_metrics(record)
+    lines += ["", "### 配置差异", ""]
+    if diff_mode == "baseline_to_current":
+        lines += ["| 参数 | 基线/参考 | 当前生效 |", "| --- | --- | --- |"]
+    elif diff_mode == "current_to_next":
+        lines += ["| 参数 | 当前生效 | 下一轮候选 |", "| --- | --- | --- |"]
+    if active_diffs:
+        for row in active_diffs:
+            lines.append(f"| {row['label']} (`{row['field']}`) | {_fmt_val(row.get('baseline'))} | {_fmt_val(row.get('current'))} |")
+    else:
+        lines.append("- 无配置差异（当前与参考/候选配置一致，或无来源基线）。")
+
+    lines += ["", "### 指标变化", ""]
+    if metrics:
+        lines += ["| 范围 | 指标 | 基线 | 当前/候选 | 绝对变化 | 相对变化 % |", "| --- | --- | --- | --- | --- | --- |"]
+        for row in metrics:
+            rel = f"{row['relative_change_pct']:+.2f}%" if row.get("relative_change_pct") is not None else "—"
+            delta = f"{row['delta']:+.4g}" if row.get("delta") is not None else "—"
+            lines.append(
+                f"| {row.get('scope', 'run')} | {row['label']} ({row['unit']}) | "
+                f"{_fmt_val(row.get('baseline'))} | {_fmt_val(row.get('current'))} | {delta} | {rel} |"
+            )
+    else:
+        lines.append("- 暂无可比较指标变化（缺失值保留为 null，不补零）。")
+    return lines
+
+
+def format_decision_text(record: dict[str, Any]) -> str:
+    decision = record.get("final_decision") or {}
+    reasons = record.get("candidate_reasons") or {}
+    lines = [
+        f"记录类型: {record.get('record_kind')} | 记录 ID: {record.get('record_id')}",
+        f"策略名称: {record.get('strategy_name')} ({record.get('strategy_id')})",
+        f"最终决定: {decision.get('label')} [{decision.get('decision')}] -> 下一步: {decision.get('next_action')}",
+        f"决定说明: {decision.get('summary')}",
+        f"生效参数: {json.dumps(record.get('effective_params') or {}, ensure_ascii=False)}",
+        f"候选理由: {reasons.get('summary') or '—'}",
+    ]
+    if reasons.get("reason_codes"):
+        lines.append("触发编码: " + ", ".join(reasons["reason_codes"]))
+    diff_mode, active_diffs, metrics = _select_diffs_and_metrics(record)
+    if diff_mode == "baseline_to_current":
+        lines.append("配置差异(基线 -> 当前):")
+    elif diff_mode == "current_to_next":
+        lines.append("配置差异(当前 -> 下一轮候选):")
+    if active_diffs:
+        for row in active_diffs:
+            lines.append(f"  - {row['label']} ({row['field']}): {_fmt_val(row.get('baseline'))} -> {_fmt_val(row.get('current'))}")
+    else:
+        lines.append("配置差异: 无差异")
+    if metrics:
+        lines.append("指标变化:")
+        for row in metrics:
+            rel = f" ({row['relative_change_pct']:+.2f}%)" if row.get("relative_change_pct") is not None else ""
+            lines.append(
+                f"  - [{row.get('scope', 'run')}] {row['label']} ({row['unit']}): "
+                f"基线={_fmt_val(row.get('baseline'))}, 当前={_fmt_val(row.get('current'))}, "
+                f"差值={_fmt_val(row.get('delta'))}{rel}"
+            )
+    else:
+        lines.append("指标变化: 暂无可比较数值")
+    return "\n".join(lines)
