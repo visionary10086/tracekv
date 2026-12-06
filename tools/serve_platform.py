@@ -10,7 +10,7 @@ def serve(host: str = "127.0.0.1", port: int = 8010, results_dir: Path | None = 
     if platform.system() != "Linux":
         raise RuntimeError("Run the monitoring platform in Linux / WSL")
     if results_dir is not None:
-        os.environ.setdefault("TRACEKV_RESULTS_DIR", str(results_dir))
+        os.environ["TRACEKV_RESULTS_DIR"] = str(results_dir.resolve())
     uvicorn.run("app.main:app", host=host, port=port, workers=1)
 
 

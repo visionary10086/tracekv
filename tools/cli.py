@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from pathlib import Path
 import sys
 
@@ -17,11 +16,10 @@ from app.jobs import Jobs
 from app.recommendations import get as get_recommendation, register as register_recommendation, resolve as resolve_recommendation
 from contracts.platform import StrategyRequest
 from policy.interface import evaluate as evaluate_strategy
-from tools.run_experiment import ROOT, analyze, create_run, execute, load_jsonl, validate_config
-
-
-def _default_results_dir() -> Path:
-    return Path(os.environ.get("TRACEKV_RESULTS_DIR", str(ROOT / "results"))).resolve()
+from tools.run_experiment import analyze, create_run, execute, load_jsonl, validate_config
+from tools.results import results_root
+from tools.report import report_arguments, report_command
+from tools.optimize import arguments as optimization_arguments
 
 
 def _emit(payload: dict | list, text: str, as_json: bool) -> None:
@@ -213,9 +211,13 @@ def _add_common(subparser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="TraceKV 统一 CLI：操作实验、策略评估、多轮对照与统一决策报告")
-    parser.add_argument("--results-dir", type=Path, default=_default_results_dir(), help="实验结果根目录")
+    parser.add_argument("--results-dir", type=Path, default=results_root(), help="实验结果根目录")
     parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
     sub = parser.add_subparsers(dest="command", required=True)
+    report = _add_common(sub.add_parser("report", help="离线重建报告"))
+    report_arguments(report)
+    report.set_defaults(func=report_command)
+    optimization_arguments(_add_common(sub.add_parser("optimize", help="启动、暂停、恢复、取消或查看优化任务")))
 
     p_runs = _add_common(sub.add_parser("runs", help="列出历史运行记录"))
     p_runs.add_argument("--status", default=None, help="按状态筛选 (running/completed/failed/interrupted/orphaned)")
@@ -270,6 +272,9 @@ def main(argv: list[str] | None = None) -> int:
         return args.func(args)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except KeyError as exc:
+        print(f"Error: 结果记录缺少字段 {exc}", file=sys.stderr)
         return 2
 
 

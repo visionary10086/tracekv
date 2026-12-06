@@ -51,6 +51,8 @@ def build(out, start=None, end=None, limit=500, cursor=None):
                        "data": data})
     for row in records(out / "requests.jsonl"):
         try:
+            if row.get("synthetic"):
+                continue
             if row.get("run_id",out.name)!=out.name:
                 raise ValueError("Request run_id mismatch")
             a, b = epoch(row["started_at_utc"]), epoch(row["finished_at_utc"])
@@ -62,6 +64,8 @@ def build(out, start=None, end=None, limit=500, cursor=None):
             invalid += 1
     for row in records(out / "snapshots.jsonl"):
         try:
+            if row.get("synthetic"):
+                continue
             if row.get("run_id", out.name) != out.name:
                 invalid += 1
                 continue
@@ -72,9 +76,9 @@ def build(out, start=None, end=None, limit=500, cursor=None):
     for source in ("ebpf","cache"):
         for receipt in read_batches(out,source):
             packet = receipt["payload"]
-            if packet.get("synthetic"):
+            if packet.get("synthetic") or packet.get("run_id") != out.name or packet.get("status") != "ok":
                 continue
-            if source == "ebpf":
+            if source == "ebpf" and packet["collector_id"] == "managed-scheduler-v1":
                 external_ebpf = True
             for row in packet["events"]:
                 try:
@@ -89,6 +93,8 @@ def build(out, start=None, end=None, limit=500, cursor=None):
     if anchor:
         for row in records(out / "kv_transfers.jsonl"):
             try:
+                if row.get("synthetic"):
+                    continue
                 if row.get("run_id",out.name)!=out.name:
                     raise ValueError("Cache run_id mismatch")
                 ns = row.get("observed_ns") or row.get("submitted_ns")
@@ -98,11 +104,11 @@ def build(out, start=None, end=None, limit=500, cursor=None):
     summary_path = out / "sched_summary.json"
     if not external_ebpf and summary_path.exists():
         summary = json.loads(summary_path.read_text())
-        anchor = {"wall_ns":summary["start_wall_ns"],"monotonic_ns":summary["start_monotonic_ns"]}
+        anchor = {"wall_ns":summary.get("start_wall_ns"),"monotonic_ns":summary.get("start_monotonic_ns")}
         for row in records(out / "sched_events.jsonl"):
             try:
-                if row.get("is_target"):
-                    add("ebpf",calibrate(row["timestamp_ns"],anchor),row["metric"],dict(row,scope=summary.get("scope"),collector_id="managed-scheduler-v1"))
+                if row.get("is_target") and not row.get("synthetic") and row.get("run_id",out.name)==out.name:
+                    add("ebpf",calibrate(row["timestamp_ns"],anchor),row["metric"],dict(row,scope="target_threads",collector_id="managed-scheduler-v1"))
             except (KeyError,TypeError,ValueError):
                 invalid += 1
     events.sort(key=lambda item:(item["epoch_s"],item["source"],str(item["data"].get("request_id",""))))
