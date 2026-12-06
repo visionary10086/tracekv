@@ -13,7 +13,7 @@ from tools.run_experiment import ROOT, create_run, validate_config, write_json
 
 ARTIFACTS = {
     "diagnosis_record.json", "report.html",
-    "kv_monitoring.json", "next_detection.json", "monitoring_profile.json",
+    "decision_record.json", "kv_monitoring.json", "next_detection.json", "monitoring_profile.json",
     "manifest.json", "requests.jsonl", "request_summary.json", "analysis.json", "warmup.jsonl",
     "report.md", "snapshots.jsonl", "aligned_snapshots.jsonl", "kv_samples.jsonl",
     "gpu_samples.jsonl", "system_samples.jsonl", "kv_transfers.jsonl", "kv_cpu_occupancy.jsonl",

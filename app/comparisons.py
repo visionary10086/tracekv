@@ -150,11 +150,15 @@ def summarize_comparison(folder, result_root):
                             "CPU LRU uses additional CPU capacity; fixed GPU budget does not mean equal total memory resources.",
                             "No significance test or causal attribution is implied.",
                             "SLO goodput and TTFT are reported separately; the decision label uses the declared E2E-P95 observation rule."]}
+    from app.decisions import build_comparison_decision_record, write_decision_record
     source_sets["clean_worktree"]={"consistent":bool(run_info) and all(m["identities"].get("git_worktree_dirty") is False for m in run_info)}
     if any(not check["consistent"] for check in source_sets.values()):
         for cell in cells.values():
             if cell["policy"]=="cpu_lru":
                 cell["comparison_result"]="incomparable_or_unverified_identity"
+    decision_record=build_comparison_decision_record(manifest,summary)
+    summary["decision_record"]=decision_record
+    write_decision_record(folder,decision_record)
     write_json(folder/"summary.json",summary)
     from tools.report import comparison_report
     comparison_report(folder, manifest, summary)
@@ -267,6 +271,10 @@ class Comparisons:
         }}
         if (folder/"summary.json").exists():
             result["summary"]=json.loads((folder/"summary.json").read_text())
+        from app.decisions import load_comparison_decision_record
+        decision = load_comparison_decision_record(folder)
+        if decision is not None:
+            result["decision_record"] = decision
         return result
 
     def decision(self, name, profile, request=None):

@@ -18,6 +18,7 @@ class OptimizerTests(unittest.TestCase):
         self.config = {"model_path": temp.name, "requests": 100}
 
     def fixture(self, out):
+        (out / "report.html").write_text("<html>fixture</html>", encoding="utf-8")
         manifest = read_json(out / "manifest.json")
         blocks = manifest["config"]["cpu_kv_blocks"]
         manifest.update(status="completed", git_worktree_dirty=False)

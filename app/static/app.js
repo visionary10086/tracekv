@@ -128,6 +128,46 @@ function renderArchive(){
   const td=document.createElement("td"),button=document.createElement("button");button.className="secondary";button.textContent="查看详情";button.onclick=()=>inspect(run.run_id,true);td.append(button);tr.append(td);$("run-list").append(tr);
  }
 }
+function renderDecisionCard(container,record){
+ if(!container)return;
+ container.replaceChildren();
+ if(!record){container.hidden=true;return;}
+ container.hidden=false;
+ const decision=record.final_decision||{},reasons=record.candidate_reasons||{};
+ const head=document.createElement("div");head.className="decision-head";
+ const title=document.createElement("h3");title.textContent="策略决策与评价结果 · "+(record.strategy_name||record.strategy_id);
+ const badge=document.createElement("span");badge.className="pill "+(decision.decision==="adopt_candidate"?"completed":decision.decision==="reject_candidate"||decision.decision==="output_mismatch"?"failed":"");
+ badge.textContent=decision.label||decision.decision||"已记录";
+ head.append(title,badge);container.append(head);
+ const summary=document.createElement("p");summary.textContent=(decision.summary||"")+" 下一步："+(decision.next_action||"—");container.append(summary);
+ const meta=document.createElement("div");meta.className="decision-meta";
+ for(const [label,text] of [["生效参数",JSON.stringify(record.effective_params||{})],["候选理由",(reasons.summary||"—")+(reasons.reason_codes?.length?" ["+reasons.reason_codes.join(", ")+"]":"")]]){
+  const box=document.createElement("div"),strong=document.createElement("strong"),p=document.createElement("p");
+  strong.textContent=label;p.textContent=text;box.append(strong,p);meta.append(box);
+ }
+ container.append(meta);
+ const diffs=(record.config_diff||[]).filter(r=>r.changed),nextDiffs=(record.next_config_diff||[]).filter(r=>r.changed);
+ const activeDiffs=diffs.length?diffs:nextDiffs;
+ const diffTitle=document.createElement("h4");diffTitle.textContent=diffs.length?"配置差异（基线 → 当前）":nextDiffs.length?"配置差异（当前 → 下一轮候选）":"配置差异";container.append(diffTitle);
+ if(activeDiffs.length){
+  const scroll=document.createElement("div");scroll.className="table-scroll";const table=document.createElement("table"),thead=document.createElement("thead"),tbody=document.createElement("tbody");
+  fillRow(thead,["参数","参考值","生效/候选值"]);
+  for(const row of activeDiffs)fillRow(tbody,[row.label+" ("+row.field+")",String(row.baseline??"—"),String(row.current??"—")]);
+  table.append(thead,tbody);scroll.append(table);container.append(scroll);
+ }else{const p=document.createElement("p");p.textContent="无配置差异（或无来源基线）。";container.append(p);}
+ const metrics=(record.metric_changes||[]).filter(m=>m.baseline!==null||m.current!==null);
+ const metricTitle=document.createElement("h4");metricTitle.textContent="指标变化";container.append(metricTitle);
+ if(metrics.length){
+  const scroll=document.createElement("div");scroll.className="table-scroll";const table=document.createElement("table"),thead=document.createElement("thead"),tbody=document.createElement("tbody");
+  fillRow(thead,["范围","指标","基线","当前/候选","变化"]);
+  for(const m of metrics){
+   const rel=m.relative_change_pct!=null?" ("+(m.relative_change_pct>0?"+":"")+m.relative_change_pct.toFixed(2)+"%)":"";
+   const delta=m.delta!=null?((m.delta>0?"+":"")+numeric(m.delta,4)+rel):"—";
+   fillRow(tbody,[m.scope||"run",m.label+" ("+m.unit+")",numeric(m.baseline,4),numeric(m.current,4),delta]);
+  }
+  table.append(thead,tbody);scroll.append(table);container.append(scroll);
+ }else{const p=document.createElement("p");p.textContent="暂无可比较指标变化（缺失值保留为空）。";container.append(p);}
+}
 function renderTelemetry(telemetry){
  $("telemetry-detail").replaceChildren();
  for(const [source,label] of [["cache","外部缓存事件"],["ebpf","外部 eBPF 事件"]]){
@@ -169,6 +209,7 @@ async function inspect(id,scroll=false){
   for(const text of ["客户端 TPOT 估计 P95 / ms："+numeric(data.summary?.client_tpot_estimate_ms_p95),slo?.configured?("SLO 达标："+slo.passed+" / "+slo.planned_requests+" 计划 · 未知 "+slo.unknown+" · 达标吞吐 "+numeric(slo.goodput_requests_per_second)+" 请求/s"):"SLO：本次未配置","建议复核："+(assessmentNames[data.analysis?.recommendation_assessment?.status]||data.analysis?.recommendation_assessment?.status||"未关联建议")]){
    const el=document.createElement("span");el.textContent=text;$("detail-metrics").append(el);
   }
+  renderDecisionCard($("decision-panel"),data.decision_record);
   renderTelemetry(data.telemetry);
   $("report-freshness").textContent=data.report_outdated?"报告尚未纳入最新接入批次。":"接入数据与已有报告分别保留；旧实验无外部数据时不补造数值。";
   $("reanalyze-button").hidden=!data.report_outdated||data.manifest.status==="running";
@@ -189,7 +230,7 @@ function formConfig(){
 function updatePolicy(reset=true){
  const enabled=$("policy").value==="cpu_lru";$("cpu-blocks").disabled=!enabled;$("cpu-blocks").min=enabled?"1":"0";
  if(reset)$("cpu-blocks").value=enabled?72:0;
- advice=null;appliedAdvice=null;$("apply-advice").disabled=true;
+ advice=null;appliedAdvice=null;$("apply-advice").disabled=true;if($("advice-preview"))$("advice-preview").hidden=true;
 }
 async function initExperiments(){
  const [env,catalog,integration,monitoring]=await Promise.all([api("/api/v1/environment"),api("/api/v1/strategies"),api("/api/v1/integrations"),api("/api/v1/monitoring/strategies")]);
@@ -237,7 +278,7 @@ async function initExperiments(){
  }catch(_){}
  const saveDraft=()=>{try{sessionStorage.setItem("tracekv-experiment-draft",JSON.stringify({...formConfig(),recommendation_id:appliedAdvice}));}catch(_){}};
  $("policy").onchange=()=>{updatePolicy();saveDraft();};
- const draftChanged=()=>{advice=null;appliedAdvice=null;detectionPlan=null;$("monitoring-apply").disabled=true;$("apply-advice").disabled=true;saveDraft();};
+ const draftChanged=()=>{advice=null;appliedAdvice=null;detectionPlan=null;$("monitoring-apply").disabled=true;$("apply-advice").disabled=true;if($("advice-preview"))$("advice-preview").hidden=true;saveDraft();};
  $("run-form").addEventListener("change",draftChanged);
  $("run-form").addEventListener("input",draftChanged);
  $("monitoring-evaluate").onclick=async()=>{
@@ -285,8 +326,9 @@ async function initExperiments(){
   try{
    if(!contextId)throw new Error("请先选择作为建议依据的具体实验。");
    const [snapshot,source]=await Promise.all([api("/api/v1/runs/"+encodeURIComponent(contextId)+"/snapshot"),api("/api/v1/runs/"+encodeURIComponent(contextId))]),cfg=source.manifest.config;
-   advice=await api("/api/v1/strategies/evaluate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({interface_version:"1.0",snapshot,current_config:{policy:cfg.policy,gpu_kv_blocks:cfg.gpu_kv_blocks,cpu_kv_blocks:cfg.cpu_kv_blocks}})});
+   advice=await api("/api/v1/strategies/evaluate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({interface_version:"1.0",snapshot,current_config:{policy:cfg.policy,gpu_kv_blocks:cfg.gpu_kv_blocks,cpu_kv_blocks:cfg.cpu_kv_blocks},diagnosis:source.diagnosis||null})});
    $("advice-text").textContent=advice.reason+" 来源："+advice.run_id+"；来源记录"+(advice.source_run_verified?"已核对":"未核对")+"，仅供下一轮对照。";$("apply-advice").disabled=!advice.source_run_verified;
+   if(advice.recommendation_id){const rec=await api("/api/v1/recommendations/"+encodeURIComponent(advice.recommendation_id));renderDecisionCard($("advice-preview"),rec.decision_record);}
   }catch(e){showError(e.message);}finally{$("recommend-button").disabled=false;}
  };
  $("apply-advice").onclick=()=>{
@@ -337,7 +379,7 @@ function updateContextLinks(){
  const query=new URLSearchParams(location.search);query.set("run_id",contextId||"host");window.history.replaceState(null,"",location.pathname+"?"+query);
 }
 function setContext(id,refresh=true){
- contextId=id;contextVersion++;timelineCursor=null;timelineData=null;timelineFilters={};advice=null;detectionPlan=null;if($("monitoring-apply"))$("monitoring-apply").disabled=true;if($("apply-advice"))$("apply-advice").disabled=true;if(page==="monitor"){$("timeline-start").value="";$("timeline-end").value="";}
+ contextId=id;contextVersion++;timelineCursor=null;timelineData=null;timelineFilters={};advice=null;detectionPlan=null;if($("monitoring-apply"))$("monitoring-apply").disabled=true;if($("apply-advice"))$("apply-advice").disabled=true;if($("advice-preview"))$("advice-preview").hidden=true;if(page==="monitor"){$("timeline-start").value="";$("timeline-end").value="";}
  try{sessionStorage.setItem("tracekv-run-context",id||"host");}catch(_){}
  updateContextLinks();renderContexts();
  if(page==="runs"){selected=id;if(!id)$("detail").hidden=true;}
@@ -457,7 +499,8 @@ async function refreshComparisons(){
   scroll.append(table);box.append(scroll);
   const info=document.createElement("p");info.textContent="每轮 P95 的描述统计；不等于合并请求的 P95。身份核验、SLO 和采集开销见完整报告。";box.append(info);
  }
- for(const file of ["report.md","summary.json","manifest.json"]){const a=document.createElement("a");a.textContent="下载 "+file;a.href="/api/v1/comparisons/"+encodeURIComponent(comparisonId)+"/files/"+file;a.target="_blank";box.append(a);}
+ if(data.decision_record){const card=document.createElement("div");card.className="decision-card";renderDecisionCard(card,data.decision_record);box.append(card);}
+ for(const file of ["decision_record.json","report.md","summary.json","manifest.json"]){const a=document.createElement("a");a.textContent="下载 "+file;a.href="/api/v1/comparisons/"+encodeURIComponent(comparisonId)+"/files/"+file;a.target="_blank";box.append(a);}
  const details=document.createElement("details"),summary=document.createElement("summary");details.open=!!expanded;summary.textContent="各轮原始记录";details.append(summary);
  for(const member of m.members){
   const p=document.createElement("p");p.textContent="第 "+member.repeat+" 轮 · "+member.policy+" / "+member.trace_profile+" · "+(stateNames[member.status]||member.status)+(member.error?" · "+member.error:"");

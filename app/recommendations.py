@@ -5,9 +5,10 @@ from pathlib import Path
 import re
 from uuid import uuid4
 from tools.run_experiment import write_json, load_jsonl
+from app.decisions import build_advice_decision_record, relative_change_pct
 
 
-def register(jobs, advice, snapshot, current_config=None):
+def register(jobs, advice, snapshot, current_config=None, diagnosis=None):
     key = "advice-"+uuid4().hex
     source = None
     try:
@@ -19,11 +20,28 @@ def register(jobs, advice, snapshot, current_config=None):
                     "snapshot_sha256":hashlib.sha256(json.dumps(snapshot,sort_keys=True).encode()).hexdigest()}
     except (OSError,ValueError,KeyError):
         pass
-    record={"recommendation_id":key,"advice":advice,"source":source,"snapshot":snapshot}
+    enriched = dict(advice, recommendation_id=key, source_run_verified=source is not None)
+    effective_base = (source or {}).get("config") or current_config or {}
+    decision_record = build_advice_decision_record(enriched, effective_base, snapshot=snapshot, diagnosis=diagnosis)
+    record={"recommendation_id":key,"advice":advice,"source":source,"snapshot":snapshot,"decision_record":decision_record}
     folder=jobs.root/".recommendations"
     folder.mkdir(parents=True,exist_ok=True)
     write_json(folder/(key+".json"),record)
-    return dict(advice,recommendation_id=key,source_run_verified=source is not None)
+    return enriched
+
+
+def get(jobs, key):
+    if not isinstance(key, str) or not re.fullmatch(r"advice-[a-f0-9]{32}", key):
+        raise ValueError("Invalid recommendation_id")
+    path = jobs.root / ".recommendations" / (key + ".json")
+    if not path.is_file():
+        raise FileNotFoundError(key)
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if "decision_record" not in record:
+        advice = dict(record["advice"], recommendation_id=key, source_run_verified=record.get("source") is not None)
+        base_cfg = (record.get("source") or {}).get("config") or {}
+        record["decision_record"] = build_advice_decision_record(advice, base_cfg, snapshot=record.get("snapshot"))
+    return record
 
 
 def resolve(jobs,key,config):
@@ -57,7 +75,7 @@ def assess(out,manifest,summary):
         result["comparable_configuration"]=bool(same)
         for metric in ("client_ttft_ms_p95","client_e2e_ms_p95","successful_output_tokens_per_second"):
             a,b=baseline.get(metric),summary.get(metric)
-            result[metric]={"baseline":a,"candidate":b,"relative_change_pct":(b-a)/a*100 if isinstance(a,(int,float)) and a and isinstance(b,(int,float)) else None}
+            result[metric]={"baseline":a,"candidate":b,"relative_change_pct":relative_change_pct(a,b)}
         if manifest.get("status")!="completed" or old_manifest.get("status")!="completed":
             result["reason"]="Both source and follow-up experiments must complete before assessing benefit."
         elif not same:

@@ -1,5 +1,5 @@
 """Versioned, strict contracts for cache-policy and collector integration."""
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, model_validator
 
 Count = Annotated[StrictInt, Field(ge=0)]
@@ -28,6 +28,7 @@ class StrategyRequest(Contract):
     snapshot: dict
     current_config: StrategyConfig
     candidate_cpu_kv_blocks: Annotated[StrictInt, Field(ge=1, le=100000)] = 72
+    diagnosis: dict | None = None
 
 
 class ClockAnchor(Contract):
@@ -148,3 +149,54 @@ class StrategyAdvice(Contract):
     limitations: list[StrictStr]
     recommendation_id: StrictStr | None = None
     source_run_verified: StrictBool = False
+
+
+class ConfigDiffItem(Contract):
+    field: StrictStr
+    label: StrictStr
+    baseline: Any = None
+    current: Any = None
+    changed: StrictBool
+
+
+class MetricDeltaItem(Contract):
+    metric: StrictStr
+    label: StrictStr
+    unit: StrictStr
+    baseline: float | None = None
+    current: float | None = None
+    delta: float | None = None
+    relative_change_pct: float | None = None
+    better_direction: Literal["lower", "higher", "neutral"] = "neutral"
+    scope: StrictStr = "run"
+
+
+class DecisionConclusion(Contract):
+    decision: StrictStr
+    label: StrictStr
+    summary: StrictStr
+    next_action: StrictStr
+    apply_mode: Literal["next_run", "none"] = "next_run"
+    recommended_next_config: dict | None = None
+    requires_comparison: StrictBool = True
+    causality_established: Literal[False] = False
+    comparability_ok: StrictBool | None = None
+    reasons: list[StrictStr] = Field(default_factory=list)
+
+
+class DecisionRecord(Contract):
+    schema_version: Literal["1.0"] = "1.0"
+    record_kind: Literal["run", "comparison", "advice_preview"]
+    record_id: StrictStr
+    run_id: StrictStr | None = None
+    comparison_id: StrictStr | None = None
+    recommendation_id: StrictStr | None = None
+    created_at_utc: StrictStr
+    strategy_id: StrictStr
+    strategy_name: StrictStr
+    effective_params: dict
+    candidate_reasons: dict
+    config_diff: list[ConfigDiffItem]
+    next_config_diff: list[ConfigDiffItem] = Field(default_factory=list)
+    metric_changes: list[MetricDeltaItem]
+    final_decision: DecisionConclusion

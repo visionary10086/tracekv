@@ -7,6 +7,8 @@ import tempfile
 from urllib.parse import quote
 
 from policy.monitoring import report_lines
+from app.decisions import render_decision_markdown
+from tools.results import history_path, results_root
 
 
 def cross_layer_lines(cross):
@@ -101,15 +103,38 @@ def optimization_report(folder, state):
                 bars.append((f"轮 {step['round']} / 重复 {pair['repeat']} / {role}", p95))
                 goodput = metrics.get("slo", {}).get("goodput_requests_per_second")
                 lines.append(f"| {pair['repeat']} | {role} | {run['run_id']} | {p95} | {goodput} | {run['host_available_mb_min']} |")
-    links = [(r["run_id"], "../../" + quote(r["run_id"], safe="") + "/report.html") for r in state["runs"]]
+    links = []
+    for run in state["runs"]:
+        name = run["run_id"]
+        if (folder.parent.parent / name / "report.html").is_file():
+            links.append((name, "../../" + quote(name, safe="") + "/report.html"))
+        else:
+            lines.append(f"- {name} 缺少单次运行报告，请检查该实验的 analysis.json 和 manifest.json。")
     publish(folder, lines, bars, "各轮首 token P95（ms）", links)
 
 
-def render(folder):
+def render(folder, *, include_runs=False):
+    folder = Path(folder)
+    if folder.name == "history.json":
+        folder = folder.parent
+    if not folder.is_dir():
+        raise FileNotFoundError(f"结果目录不存在：{folder}。WSL /tmp 中的实验可能已清理，请检查 --results-dir 和任务 ID")
     def read(name):
-        return json.loads((folder / name).read_text(encoding="utf-8"))
+        path = folder / name
+        if not path.is_file():
+            raise FileNotFoundError(f"缺少结果文件 {path}，请检查实验状态和结果目录")
+        return json.loads(path.read_text(encoding="utf-8"))
     if (folder / "history.json").is_file():
-        optimization_report(folder, read("history.json"))
+        state = read("history.json")
+        if include_runs:
+            root = folder.resolve().parent.parent
+            for run in state["runs"]:
+                member = root / run["run_id"]
+                if member.is_symlink() or member.resolve().parent != root:
+                    raise ValueError("Invalid member run path")
+                if (member / "analysis.json").is_file() and (member / "manifest.json").is_file():
+                    render(member)
+        optimization_report(folder, state)
     else:
         manifest = read("manifest.json")
         if "members" in manifest:
@@ -174,6 +199,8 @@ def run_report(out, manifest, analysis):
     if monitoring:
         lines += report_lines(monitoring)
     lines += cross_layer_lines(diagnosis.get("cross_layer", {}))
+    if analysis.get("decision_record"):
+        lines += render_decision_markdown(analysis["decision_record"])
     publish(out, lines, run_bars(summary))
 
 
@@ -195,10 +222,30 @@ def comparison_report(folder, manifest, summary):
     lines+=["","## 执行配置","",json.dumps(manifest["config"],ensure_ascii=False,indent=2)]
     lines+=["","## 原始实验",""]+["- 第 "+str(m["repeat"])+" 轮 "+m["policy"]+"/"+m["trace_profile"]+" "+str(m.get("run_id") or "未启动")+"："+m["status"]+("；"+m["error"] if m.get("error") else "") for m in manifest["members"]]
     lines+=["","## 评价规则与限制",""]+["- "+s for s in summary["limitations"]]
+    if summary.get("decision_record"):
+        lines += render_decision_markdown(summary["decision_record"])
     publish(folder, lines, [(key, cell["descriptive_statistics"]["client_e2e_ms_p95"]["mean"]) for key, cell in cells.items()], "各组合按轮 E2E P95 均值（ms）")
+
+
+def report_arguments(parser):
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("folder", type=Path, nargs="?", help="实验目录、对照目录或 history.json")
+    group.add_argument("--optimization-id", help="优化任务 ID 或 latest")
+    parser.add_argument("--include-runs", action="store_true", help="同时重建已有实验的报告")
+
+
+def report_command(args):
+    folder = args.folder or history_path(args.results_dir, args.optimization_id).parent
+    path = render(folder, include_runs=args.include_runs)
+    print(json.dumps({"report": str(path)}, ensure_ascii=False) if getattr(args, "json", False) else path)
+    return 0
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("folder", type=Path, help="Run, comparison or optimization directory")
-    print(render(parser.parse_args().folder))
+    parser.add_argument("--results-dir", type=Path, default=results_root())
+    report_arguments(parser)
+    try:
+        report_command(parser.parse_args())
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        parser.error(str(exc))
