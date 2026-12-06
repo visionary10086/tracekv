@@ -399,6 +399,189 @@ class UnifiedDecisionCliWebTests(unittest.TestCase):
         self.assertEqual(cmp_live_resp.status_code, 200)
         self.assertEqual(cmp_live_resp.json()["loop_stages"]["controller"]["status"], "running")
 
+    def test_backend_optimization_enhancements(self):
+        # 1. keep_baseline loop_stages + compare_to=prev
+        self._make_run("20261206T000100Z-gpu-only-1", policy="gpu_only", cpu_blocks=0, e2e_ms=100.0, ttft_ms=20.0, tok_s=50.0)
+        self._make_run("20261206T000200Z-cpu-lru-2", policy="cpu_lru", cpu_blocks=72, e2e_ms=80.0, ttft_ms=16.0, tok_s=62.5)
+        rv_prev = self.client.get("/api/v1/runs/20261206T000200Z-cpu-lru-2/report-view?compare_to=prev")
+        self.assertEqual(rv_prev.status_code, 200)
+        rv_data = rv_prev.json()
+        self.assertEqual(rv_data["loop_stages"]["evaluate"]["status"], "keep")
+        self.assertEqual(rv_data["diff_mode"], "previous_run")
+        self.assertEqual(rv_data["compared_baseline_run_id"], "20261206T000100Z-gpu-only-1")
+        e2e_row = next(m for m in rv_data["metric_changes"] if m["metric"] == "client_e2e_ms_p95")
+        self.assertEqual(e2e_row["baseline"], 100.0)
+        self.assertEqual(e2e_row["current"], 80.0)
+        self.assertEqual(e2e_row["relative_change_pct"], -20.0)
+
+        # 2. trend excluded_count & group_by
+        bad_dir = self.root / "20261206T000300Z-gpu-only-bad"
+        bad_dir.mkdir()
+        write_json(bad_dir / "manifest.json", {
+            "schema_version": 1,
+            "run_id": bad_dir.name,
+            "status": "interrupted",
+            "created_at_utc": "2026-12-06T00:03:00Z",
+            "config": validate_config({"model_path": str(self.root), "workload_path": str(ROOT / "workloads/smoke.jsonl"), "requests": 6}),
+        })
+        trend_grp = self.client.get("/api/v1/reports/trend?limit=10&group_by=policy").json()
+        self.assertEqual(trend_grp["excluded_count"], 1)
+        self.assertEqual(trend_grp["excluded_reasons"]["interrupted"], 1)
+        self.assertEqual(trend_grp["group_by"], "policy")
+        self.assertEqual(len(trend_grp["grouped_summary"]), 2)
+
+        # 3. structured eBPF capability fields & environment root hint
+        integ = self.client.get("/api/v1/integrations").json()
+        self.assertIn("missing_capabilities", integ["ebpf"])
+        self.assertEqual(integ["ebpf"]["fallback_profile"], "sampling")
+        env = self.client.get("/api/v1/environment").json()
+        self.assertIn("model_root", env)
+        self.assertIn("model_root_hint", env)
+
+        # 4. optimization report-view
+        opt_dir = self.root / ".optimizations" / "opt-test123"
+        opt_dir.mkdir(parents=True)
+        write_json(opt_dir / "history.json", {
+            "schema_version": 2,
+            "optimization_id": "opt-test123",
+            "status": "completed",
+            "max_rounds": 3,
+            "options": {"max_rounds": 3, "repetitions": 3, "budgets": [72], "threshold": 5, "strategy": "adaptive_lru"},
+            "best_config": {"policy": "cpu_lru", "gpu_kv_blocks": 64, "cpu_kv_blocks": 72, "trace_profile": "sampling"},
+            "rounds": [{"round": 1, "outcome": "accept", "reason": "TTFT improved 20%", "paired_ttft_p95_gain_pct": 20.0}],
+            "runs": [{"run_id": "20261206T000200Z-cpu-lru-2", "status": "completed"}],
+            "elapsed_seconds": 1.2,
+            "stop_reason": "round_budget_reached",
+        })
+        opt_rv = self.client.get("/api/v1/optimizations/opt-test123/report-view")
+        self.assertEqual(opt_rv.status_code, 200)
+        opt_data = opt_rv.json()
+        self.assertEqual(opt_data["kind"], "optimization")
+        self.assertEqual(opt_data["loop_stages"]["evaluate"]["status"], "accept")
+        self.assertEqual(opt_data["round_progress"]["current_round"], 1)
+
+        # 5. SSE stream endpoint
+        sse = self.client.get("/api/v1/events/stream?interval_ms=300&max_events=1")
+        self.assertEqual(sse.status_code, 200)
+        self.assertIn("text/event-stream", sse.headers.get("content-type", ""))
+        self.assertIn('"type": "heartbeat"', sse.text)
+
+        # 6. Monitor & Report HTML include pause/resume buttons, detailed collection channel chips, and unified ?v=3 assets
+        mon_html = self.client.get("/monitor").text
+        self.assertIn('id="home-pause-btn"', mon_html)
+        self.assertIn('id="home-resume-btn"', mon_html)
+        for ch in ("ebpf", "gpu", "system", "kv"):
+            self.assertIn(f'data-channel="{ch}"', mon_html)
+
+        rpt_html = self.client.get("/report").text
+        for ch in ("ebpf", "gpu", "system", "kv"):
+            self.assertIn(f'data-channel="{ch}"', rpt_html)
+
+        exp_html = self.client.get("/experiments").text
+        self.assertIn('value="sampling"', exp_html)
+        self.assertIn('value="gpu_only,cpu_lru"', exp_html)
+        self.assertIn('min="250"', exp_html)
+        self.assertNotIn("sched_mem_io", exp_html)
+        self.assertNotIn("baseline,offload,adaptive", exp_html)
+
+        run_rv = self.client.get("/api/v1/runs/20261206T000200Z-cpu-lru-2/report-view")
+        self.assertEqual(run_rv.status_code, 200)
+        channels = run_rv.json()["loop_stages"]["collect"]["channels"]
+        self.assertEqual(channels["ebpf"]["status"], "off")
+        self.assertEqual(channels["gpu"]["status"], "ok")
+
+        # Trend grouping tolerates missing values cleanly
+        grp_res = self.client.get("/api/v1/reports/trend?limit=10&group_by=cpu_kv_blocks")
+        self.assertEqual(grp_res.status_code, 200)
+        self.assertTrue(len(grp_res.json()["grouped_summary"]) >= 1)
+
+    def test_ebpf_telemetry_full_fuses_into_analyze_diagnosis_and_decision(self):
+        import threading
+        from unittest.mock import patch
+        from app.collectors import SchedulerSession
+        from collector.cpu_scheduler import CollectorResult, CollectorStats, TimeAnchor
+        from tools.run_experiment import analyze
+
+        # Verify SchedulerSession defaults to telemetry_full.bt
+        seen_scripts = []
+        started = threading.Event()
+        def fake_collect(run_id, path, **kwargs):
+            seen_scripts.append(kwargs.get("script_path"))
+            started.set()
+            kwargs["stop_event"].wait(timeout=2)
+            return CollectorResult(run_id, TimeAnchor(1000000000, 100), TimeAnchor(1000001000, 1100),
+                                   stats=CollectorStats(event_count=0), target_stats=CollectorStats(event_count=0),
+                                   target_pids=[42], scope="target_threads", bpftrace_exit_code=0)
+
+        out = self.root / "20261206T000500Z-gpu-only-ebpf"
+        out.mkdir()
+        with patch("app.collectors.capability", return_value={"can_attempt": True}), \
+                patch("app.collectors.tree_tids", return_value=[42]), \
+                patch("collector.cpu_scheduler.run_collector", side_effect=fake_collect):
+            session = SchedulerSession(out, 123).start()
+            self.assertTrue(started.wait(timeout=2))
+            session.stop()
+        self.assertTrue(seen_scripts and str(seen_scripts[0]).endswith("telemetry_full.bt"))
+
+        # Verify analyze() fuses sched_events + sched_summary via correlator into bottleneck_diagnosis & decision_record
+        cfg = validate_config({
+            "model_path": str(self.root),
+            "workload_path": str(ROOT / "workloads/smoke.jsonl"),
+            "policy": "gpu_only",
+            "cpu_kv_blocks": 0,
+            "trace_profile": "ebpf",
+            "requests": 2,
+            "sample_interval_ms": 1000,
+        })
+        write_json(out / "manifest.json", {
+            "schema_version": 1,
+            "run_id": out.name,
+            "status": "completed",
+            "created_at_utc": "2026-12-06T00:05:00Z",
+            "measurement_started_at_utc": "2026-12-06T00:05:00Z",
+            "measurement_finished_at_utc": "2026-12-06T00:05:02Z",
+            "measurement_seconds": 2.0,
+            "config": cfg,
+            "sources": {"system": {"status": "ok"}, "gpu": {"status": "ok"}, "kv": {"status": "ok"}, "sched": {"status": "ok"}},
+        })
+        from datetime import datetime, timezone
+        base_ns = int(datetime(2026, 12, 6, 0, 5, 0, tzinfo=timezone.utc).timestamp() * 1_000_000_000)
+        write_json(out / "sched_summary.json", {
+            "start_wall_ns": base_ns,
+            "start_monotonic_ns": 1_000_000_000,
+            "scope": "target_threads",
+        })
+        (out / "sched_events.jsonl").write_text(
+            json.dumps({
+                "metric": "blocked", "timestamp_ns": 1_500_000_000, "tid": 42, "pid": 42,
+                "comm": "vllm", "value": 45_000_000, "unit": "ns", "is_target": True,
+            }) + "\n",
+            encoding="utf-8",
+        )
+        (out / "snapshots.jsonl").write_text(
+            json.dumps({
+                "timestamp": "2026-12-06T00:05:01Z", "window_ms": 1000,
+                "system": {"mem_available_mb": 4096}, "gpu": {"memory_used_mb": 1024},
+                "kv": {"usage_ratio": 0.9, "prefix_hit_ratio": 0.2, "running_requests": 2},
+                "sources": {"system": "proc", "gpu": "nvidia-smi", "kv": "vllm"},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        (out / "requests.jsonl").write_text(
+            json.dumps({
+                "request_id": "req-1", "case_id": "c1", "success": True, "ttft_ms": 20.0,
+                "e2e_ms": 100.0, "completion_tokens": 16, "output_text": "same",
+                "started_at_utc": "2026-12-06T00:05:00.200000Z",
+                "finished_at_utc": "2026-12-06T00:05:00.800000Z",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        analysis = analyze(out)
+        self.assertEqual(analysis["diagnosis"]["primary_bottleneck"], "FUTEX_LOCK_CONTENTION")
+        self.assertEqual(analysis["decision_record"]["final_decision"]["decision"], "defer_for_cpu_contention")
+        aligned_rows = [json.loads(line) for line in (out / "aligned_snapshots.jsonl").read_text().splitlines()]
+        self.assertTrue(any(r.get("synchronization", {}).get("blocked_stall_ms", 0) >= 40.0 for r in aligned_rows))
+
 
 if __name__ == "__main__":
     unittest.main()

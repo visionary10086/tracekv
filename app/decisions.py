@@ -669,6 +669,8 @@ def format_decision_text(record: dict[str, Any]) -> str:
 def _loop_eval_branch(decision_code: str) -> str:
     if decision_code in ("adopt_candidate",):
         return "accept"
+    if decision_code in ("keep_baseline", "keep"):
+        return "keep"
     if decision_code in ("reject_candidate", "output_mismatch"):
         return "regression"
     if decision_code in ("insufficient_data", "incomparable", "requires_repeated_comparison", "defer_for_cpu_contention"):
@@ -680,7 +682,86 @@ def _issue(severity: str, source: str, title: str, detail: str, value: Any = Non
     return {"severity": severity, "source": source, "title": title, "detail": detail, "value": value}
 
 
-def build_run_report_view(folder: Path | str) -> dict[str, Any] | None:
+def _norm_channel_state(raw: str | None, *, enabled: bool, is_running: bool) -> str:
+    if not enabled:
+        return "off"
+    s = str(raw or "").lower()
+    if s in ("ok", "active", "ready"):
+        return "running" if is_running else "ok"
+    if s in ("running",):
+        return "running"
+    if s in ("failed", "error"):
+        return "warning"
+    if s in ("unavailable", "warning"):
+        return "running" if is_running else "warning"
+    if s in ("disabled", "off"):
+        return "off"
+    return "running" if is_running else "warning"
+
+
+def _build_collect_channels(
+    *,
+    trace_profiles: list[str] | tuple[str, ...],
+    sources: dict[str, Any] | None = None,
+    telemetry: dict[str, Any] | None = None,
+    is_running: bool = False,
+) -> dict[str, dict[str, str]]:
+    """Summarize per-channel collection status across eBPF, GPU NVML, host /proc, and vLLM metrics."""
+    profiles = [str(p).lower() for p in (trace_profiles or ["sampling"]) if p]
+    any_sampling = any(p in ("sampling", "ebpf") for p in profiles)
+    ebpf_enabled = "ebpf" in profiles
+    srcs = sources or {}
+    ext_ebpf = bool(((telemetry or {}).get("sources") or {}).get("ebpf"))
+
+    sched_raw = (srcs.get("sched") or {}).get("status")
+    if ebpf_enabled and ext_ebpf:
+        sched_raw = "ok"
+    ebpf_status = _norm_channel_state(sched_raw, enabled=ebpf_enabled, is_running=is_running)
+
+    def _sampling_channel(key: str) -> str:
+        raw = (srcs.get(key) or {}).get("status")
+        if raw is None and any_sampling and not srcs:
+            return "running" if is_running else "ok"
+        return _norm_channel_state(raw, enabled=any_sampling, is_running=is_running)
+
+    return {
+        "ebpf": {"label": "eBPF 内核", "status": ebpf_status},
+        "gpu": {"label": "GPU NVML", "status": _sampling_channel("gpu")},
+        "system": {"label": "主机 /proc", "status": _sampling_channel("system")},
+        "kv": {"label": "vLLM /metrics", "status": _sampling_channel("kv")},
+    }
+
+
+def find_previous_completed_run(results_root: Path | str, run_id: str) -> Path | None:
+    """Return the completed run folder immediately preceding run_id."""
+    root = Path(results_root)
+    if not root.is_dir():
+        return None
+    completed: list[tuple[str, str, Path]] = []
+    for folder in sorted(root.iterdir()):
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        manifest = _read_json(folder / "manifest.json")
+        if not manifest or "config" not in manifest:
+            continue
+        rid = manifest.get("run_id") or folder.name
+        if manifest.get("status") == "completed" or rid == run_id:
+            completed.append((manifest.get("created_at_utc") or "", rid, folder))
+    completed.sort(key=lambda item: (item[0], item[1]))
+    idx = next((i for i, item in enumerate(completed) if item[1] == run_id), None)
+    if idx is None:
+        return None
+    for j in range(idx - 1, -1, -1):
+        cand_manifest = _read_json(completed[j][2] / "manifest.json") or {}
+        if cand_manifest.get("status") == "completed":
+            return completed[j][2]
+    return None
+
+
+def build_run_report_view(
+    folder: Path | str,
+    baseline_folder: Path | str | None = None,
+) -> dict[str, Any] | None:
     """Build a focused view containing only basic metrics, loop stage status, and potential issues."""
     out = Path(folder)
     manifest = _read_json(out / "manifest.json")
@@ -773,6 +854,20 @@ def build_run_report_view(folder: Path | str) -> dict[str, Any] | None:
             issues.append(_issue("warning", "metrics", f"{m['label']} 出现退化 ({pct:+.2f}%)", f"基线 {_fmt_val(m.get('baseline'))} → 当前 {_fmt_val(m.get('current'))} {m['unit']}。", pct))
 
     diff_mode, active_diffs, metrics = _select_diffs_and_metrics(record)
+    compared_baseline_run_id: str | None = None
+    if baseline_folder is not None and not any(m.get("baseline") is not None for m in metrics):
+        base_out = Path(baseline_folder)
+        base_manifest = _read_json(base_out / "manifest.json") or {}
+        base_summary = _read_json(base_out / "request_summary.json") or {}
+        base_monitoring = _read_json(base_out / "kv_monitoring.json") or {}
+        if "config" in base_manifest:
+            base_cfg = base_manifest.get("config") or {}
+            active_diffs = build_config_diff(base_cfg, cfg)
+            curr_metrics = _extract_run_metrics(summary, monitoring)
+            base_metrics = _extract_run_metrics(base_summary, base_monitoring)
+            metrics = build_metric_changes(base_metrics, curr_metrics, scope="run")
+            diff_mode = "previous_run"
+            compared_baseline_run_id = base_manifest.get("run_id") or base_out.name
     eval_branch = _loop_eval_branch(decision.get("decision", ""))
     collect_ok = trace_profile == "off" or any((v or {}).get("status") == "ok" for v in sources.values())
     recorded_reqs = manifest.get("recorded_requests", summary.get("requests", 0))
@@ -785,6 +880,12 @@ def build_run_report_view(folder: Path | str) -> dict[str, Any] | None:
         "stopping": "停止并保存数据…",
         "finished": "实验已结束",
     }
+    collect_channels = _build_collect_channels(
+        trace_profiles=[trace_profile],
+        sources=sources,
+        telemetry=telemetry,
+        is_running=(status == "running"),
+    )
     if status == "running":
         is_measuring = phase == "measuring"
         is_stopping = phase == "stopping"
@@ -792,6 +893,7 @@ def build_run_report_view(folder: Path | str) -> dict[str, Any] | None:
             "collect": {
                 "status": "off" if trace_profile == "off" else ("running" if is_measuring else "pending"),
                 "note": f"实时采集 ({trace_profile})" if is_measuring else f"等待测量 ({trace_profile})",
+                "channels": collect_channels,
             },
             "diagnose": {"status": "pending", "note": "实验结束后诊断"},
             "strategy": {"status": "ok", "note": record.get("strategy_name")},
@@ -803,7 +905,11 @@ def build_run_report_view(folder: Path | str) -> dict[str, Any] | None:
         process_trace = f"运行阶段({phase_labels.get(phase, phase)}) → 策略({record.get('strategy_name')}) → 等待完成后评价"
     else:
         loop_stages = {
-            "collect": {"status": "off" if trace_profile == "off" else ("ok" if collect_ok else "warning"), "note": f"采集档位 {trace_profile}"},
+            "collect": {
+                "status": "off" if trace_profile == "off" else ("ok" if collect_ok else "warning"),
+                "note": f"采集档位 {trace_profile}",
+                "channels": collect_channels,
+            },
             "diagnose": {"status": "alert" if diag_primary not in (None, "NO_RULE_TRIGGERED", "INSUFFICIENT_DATA") else ("insufficient" if diag_primary == "INSUFFICIENT_DATA" else "ok"), "note": diag_primary or "未运行诊断"},
             "strategy": {"status": "defer" if decision.get("decision") == "defer_for_cpu_contention" else ("proposed" if active_diffs else "keep"), "note": record.get("strategy_name")},
             "controller": {"status": status or "unknown", "note": f"{summary.get('successful_requests', 0)}/{planned_reqs} 请求"},
@@ -845,6 +951,7 @@ def build_run_report_view(folder: Path | str) -> dict[str, Any] | None:
         "issues": issues,
         "loop_stages": loop_stages,
         "diff_mode": diff_mode,
+        "compared_baseline_run_id": compared_baseline_run_id,
         "config_diff": active_diffs,
         "metric_changes": metrics,
         "urls": {
@@ -903,10 +1010,13 @@ def build_comparison_report_view(comp_dir: Path | str) -> dict[str, Any] | None:
     eval_branch = _loop_eval_branch(decision.get("decision", ""))
     is_running = manifest.get("status") in ("running", "external_running")
     running_member = next((m for m in manifest.get("members") or [] if m.get("status") == "running"), None)
+    comp_traces = (manifest.get("config") or {}).get("trace_profiles") or ["sampling"]
+    comp_channels = _build_collect_channels(trace_profiles=comp_traces, is_running=is_running)
     loop_stages = {
         "collect": {
             "status": "running" if is_running else "ok",
-            "note": ", ".join((manifest.get("config") or {}).get("trace_profiles") or []),
+            "note": ", ".join(comp_traces),
+            "channels": comp_channels,
         },
         "diagnose": {
             "status": "pending" if is_running and not issues else ("ok" if not issues else "alert"),
@@ -966,25 +1076,151 @@ def build_comparison_report_view(comp_dir: Path | str) -> dict[str, Any] | None:
     }
 
 
-def build_recent_trend(results_root: Path | str, limit: int = 10) -> dict[str, Any]:
+def build_optimization_report_view(results_root: Path | str, task_id: str) -> dict[str, Any] | None:
+    """Translate an App optimization controller state into unified loop_stages & decision view."""
+    from app.optimization import status as opt_status
+    from tools.results import history_path
+
+    hist_file = history_path(Path(results_root), task_id)
+    state = opt_status(hist_file)
+    rounds = state.get("rounds") or []
+    runs = state.get("runs") or []
+    last_round = rounds[-1] if rounds else None
+    opt_status_str = state.get("status") or "unknown"
+    is_running = opt_status_str == "running"
+    max_rounds = state.get("max_rounds") or (state.get("options") or {}).get("max_rounds") or 3
+    current_round = len(rounds)
+    last_outcome = (last_round or {}).get("outcome") or ""
+
+    opt_trace_profile = (state.get("best_config") or {}).get("trace_profile", "sampling")
+    opt_channels = _build_collect_channels(trace_profiles=[opt_trace_profile], is_running=is_running)
+    if is_running:
+        if last_round and last_outcome == "running":
+            pairs = last_round.get("pairs") or []
+            completed_slots = sum(1 for p in pairs for role in p.get("order", []) if role in p)
+            total_slots = sum(len(p.get("order", [])) for p in pairs)
+            loop_stages = {
+                "collect": {
+                    "status": "running",
+                    "note": f"第 {current_round}/{max_rounds} 轮对照 ({completed_slots}/{total_slots})",
+                    "channels": opt_channels,
+                },
+                "diagnose": {"status": "ok", "note": "已触发闭环推荐"},
+                "strategy": {"status": "ok", "note": (last_round.get("candidate_reason") or "自适应候选")},
+                "controller": {"status": "running", "note": f"第 {current_round}/{max_rounds} 轮执行中"},
+                "evaluate": {"status": "pending", "note": "等待本轮成对结束"},
+                "report": {"status": "pending", "note": "运行中"},
+            }
+        else:
+            loop_stages = {
+                "collect": {"status": "running", "note": "基线测量中", "channels": opt_channels},
+                "diagnose": {"status": "pending", "note": "等待基线采样"},
+                "strategy": {"status": "ok", "note": (state.get("options") or {}).get("strategy") or "adaptive_lru"},
+                "controller": {"status": "running", "note": f"准备第 1/{max_rounds} 轮"},
+                "evaluate": {"status": "pending", "note": "等待对照结果"},
+                "report": {"status": "pending", "note": "运行中"},
+            }
+        decision = {
+            "decision": "running",
+            "label": f"自适应闭环运行中（第 {max(1, current_round)}/{max_rounds} 轮）",
+            "summary": f"已完成 {len([r for r in runs if r.get('status') == 'completed'])} 次子实验，按成对对照推进调优。",
+            "next_action": "wait_completion",
+        }
+    else:
+        if last_outcome == "accept":
+            eval_st = "accept"
+            dec_code = "adopt_candidate"
+            dec_label = "已采纳更优配置并更新最佳基线"
+        elif last_outcome == "rollback":
+            eval_st = "regression"
+            dec_code = "reject_candidate"
+            dec_label = "候选退化或无显著收益，已自动回退"
+        elif last_outcome == "inconclusive":
+            eval_st = "insufficient_data"
+            dec_code = "insufficient_data"
+            dec_label = "统计证据不足，建议补充样本"
+        else:
+            eval_st = "keep" if opt_status_str == "completed" else "warning"
+            dec_code = "keep_baseline" if opt_status_str == "completed" else "run_incomplete"
+            dec_label = state.get("stop_reason") or opt_status_str
+
+        report_file = hist_file.parent / "report.md"
+        loop_stages = {
+            "collect": {"status": "ok" if runs else "warning", "note": f"共 {len(runs)} 次子实验", "channels": opt_channels},
+            "diagnose": {"status": "ok" if rounds else "warning", "note": f"完成 {current_round} 轮闭环"},
+            "strategy": {"status": "proposed" if rounds else "keep", "note": (state.get("options") or {}).get("strategy") or "adaptive_lru"},
+            "controller": {"status": opt_status_str, "note": state.get("stop_reason") or f"{current_round}/{max_rounds} 轮"},
+            "evaluate": {"status": eval_st, "note": dec_label},
+            "report": {"status": "ready" if report_file.is_file() else "pending", "note": "闭环报告已归档" if report_file.is_file() else "等待报告"},
+        }
+        decision = {
+            "decision": dec_code,
+            "label": dec_label,
+            "summary": (last_round or {}).get("reason") or state.get("stop_reason") or f"闭环任务状态：{opt_status_str}",
+            "next_action": "resume" if opt_status_str in ("paused", "interrupted") else "review_report",
+        }
+
+    best_cfg = state.get("best_config") or {}
+    return {
+        "kind": "optimization",
+        "id": task_id,
+        "basic": {
+            "id": task_id,
+            "status": opt_status_str,
+            "strategy_id": (state.get("options") or {}).get("strategy") or "adaptive_lru",
+            "strategy_name": strategy_display_name(best_cfg.get("policy")),
+            "trace_profile": best_cfg.get("trace_profile", "sampling"),
+            "gpu_kv_blocks": best_cfg.get("gpu_kv_blocks"),
+            "cpu_kv_blocks": best_cfg.get("cpu_kv_blocks"),
+            "final_decision": decision,
+        },
+        "round_progress": {
+            "current_round": current_round,
+            "max_rounds": max_rounds,
+            "completed_runs": len([r for r in runs if r.get("status") == "completed"]),
+            "total_runs": len(runs),
+            "stop_reason": state.get("stop_reason"),
+            "last_outcome": last_outcome,
+            "paired_ttft_p95_gain_pct": (last_round or {}).get("paired_ttft_p95_gain_pct"),
+        },
+        "loop_stages": loop_stages,
+        "rounds": rounds,
+        "best_config": best_cfg,
+    }
+
+
+def build_recent_trend(
+    results_root: Path | str,
+    limit: int = 10,
+    group_by: str | None = None,
+) -> dict[str, Any]:
     """Build a baseline-indexed quantitative score trend across the most recent completed runs."""
     root = Path(results_root)
     capped = max(1, min(30, int(limit)))
+    allowed_groups = {"gpu_kv_blocks", "cpu_kv_blocks", "concurrency", "policy"}
+    active_group_by = group_by if group_by in allowed_groups else None
     candidates: list[dict[str, Any]] = []
+    excluded_reasons: dict[str, int] = {}
+    excluded_count = 0
     if root.is_dir():
         for folder in sorted(root.iterdir()):
-            if folder.is_symlink() or not folder.is_dir():
+            if folder.is_symlink() or not folder.is_dir() or folder.name.startswith("."):
                 continue
             manifest = _read_json(folder / "manifest.json")
             if not manifest or "config" not in manifest:
                 continue
-            if manifest.get("status") != "completed":
+            st = manifest.get("status") or "unknown"
+            if st != "completed":
+                excluded_count += 1
+                excluded_reasons[st] = excluded_reasons.get(st, 0) + 1
                 continue
             summary = _read_json(folder / "request_summary.json") or {}
             e2e = _finite_number(summary.get("client_e2e_ms_p95"))
             ttft = _finite_number(summary.get("client_ttft_ms_p95"))
             tps = _finite_number(summary.get("successful_output_tokens_per_second"))
             if e2e is None and ttft is None and tps is None:
+                excluded_count += 1
+                excluded_reasons["missing_summary"] = excluded_reasons.get("missing_summary", 0) + 1
                 continue
             cfg = manifest.get("config") or {}
             record = _read_json(folder / "decision_record.json") or {}
@@ -1015,6 +1251,10 @@ def build_recent_trend(results_root: Path | str, limit: int = 10) -> dict[str, A
     if not recent:
         return {
             "count": 0,
+            "excluded_count": excluded_count,
+            "excluded_reasons": excluded_reasons,
+            "group_by": active_group_by,
+            "grouped_summary": [],
             "baseline_run_id": None,
             "best_run_id": None,
             "best_score": None,
@@ -1070,12 +1310,42 @@ def build_recent_trend(results_root: Path | str, limit: int = 10) -> dict[str, A
             "decision_code": row["decision_code"],
         })
 
+    grouped_summary: list[dict[str, Any]] = []
+    if active_group_by:
+        buckets: dict[Any, list[dict[str, Any]]] = {}
+        for item in items:
+            buckets.setdefault(item.get(active_group_by), []).append(item)
+        for val, grp in buckets.items():
+            scores_g = [x["composite_score"] for x in grp if x["composite_score"] is not None]
+            e2e_g = [x["e2e_p95_ms"] for x in grp if x["e2e_p95_ms"] is not None]
+            ttft_g = [x["ttft_p95_ms"] for x in grp if x["ttft_p95_ms"] is not None]
+            tps_g = [x["throughput_tok_s"] for x in grp if x["throughput_tok_s"] is not None]
+            grouped_summary.append({
+                "value": val,
+                "count": len(grp),
+                "avg_score": round(sum(scores_g) / len(scores_g), 1) if scores_g else None,
+                "avg_e2e_p95_ms": round(sum(e2e_g) / len(e2e_g), 1) if e2e_g else None,
+                "avg_ttft_p95_ms": round(sum(ttft_g) / len(ttft_g), 1) if ttft_g else None,
+                "avg_throughput_tok_s": round(sum(tps_g) / len(tps_g), 1) if tps_g else None,
+            })
+        grouped_summary.sort(
+            key=lambda g: (
+                (0, g["value"])
+                if isinstance(g["value"], (int, float)) and not isinstance(g["value"], bool)
+                else (1, str(g["value"] if g["value"] is not None else ""))
+            )
+        )
+
     scored = [item for item in items if item["composite_score"] is not None]
     best = max(scored, key=lambda x: x["composite_score"]) if scored else None
     latest = scored[-1] if scored else None
     previous = scored[-2] if len(scored) >= 2 else None
     return {
         "count": len(items),
+        "excluded_count": excluded_count,
+        "excluded_reasons": excluded_reasons,
+        "group_by": active_group_by,
+        "grouped_summary": grouped_summary,
         "baseline_run_id": ref["run_id"],
         "best_run_id": best["run_id"] if best else None,
         "best_score": best["composite_score"] if best else None,
@@ -1089,10 +1359,21 @@ def build_recent_trend(results_root: Path | str, limit: int = 10) -> dict[str, A
     }
 
 
+def _default_optimization_options() -> dict[str, Any]:
+    return {
+        "max_rounds": 3,
+        "repetitions": 3,
+        "budgets": [72, 96],
+        "threshold": 5,
+        "strategy": "adaptive_lru",
+    }
+
+
 def load_launch_preset(results_root: Path | str) -> dict[str, Any]:
     path = Path(results_root) / ".launch_preset.json"
     saved = _read_json(path)
     if saved and saved.get("mode") in ("single", "fixed_comparison", "long_auto_loop"):
+        saved.setdefault("optimization_options", _default_optimization_options())
         return saved
     return {
         "mode": "fixed_comparison",
@@ -1114,6 +1395,7 @@ def load_launch_preset(results_root: Path | str) -> dict[str, Any]:
             "cpu_kv_blocks": 72,
             "order_seed": 42,
         },
+        "optimization_options": _default_optimization_options(),
     }
 
 
@@ -1125,13 +1407,15 @@ def save_launch_preset(results_root: Path | str, payload: dict[str, Any]) -> dic
         raise ValueError("mode must be single, fixed_comparison, or long_auto_loop")
     run_cfg = payload.get("run_config")
     cmp_cfg = payload.get("comparison_config") or {}
-    if not isinstance(run_cfg, dict) or not isinstance(cmp_cfg, dict):
-        raise ValueError("run_config and comparison_config must be JSON objects")
+    opt_cfg = payload.get("optimization_options") or _default_optimization_options()
+    if not isinstance(run_cfg, dict) or not isinstance(cmp_cfg, dict) or not isinstance(opt_cfg, dict):
+        raise ValueError("run_config, comparison_config, and optimization_options must be JSON objects")
     preset = {
         "mode": mode,
         "updated_at_utc": utc_now(),
         "run_config": run_cfg,
         "comparison_config": cmp_cfg,
+        "optimization_options": opt_cfg,
     }
     target = Path(results_root) / ".launch_preset.json"
     target.parent.mkdir(parents=True, exist_ok=True)

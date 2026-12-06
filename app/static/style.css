@@ -54,6 +54,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html,
 body {
   margin: 0;
@@ -938,6 +942,56 @@ a:hover {
 
 .loop-node.state-muted {
   opacity: 0.62;
+}
+
+.collect-chip rect {
+  fill: rgba(241, 245, 249, 0.92);
+  stroke: rgba(148, 163, 184, 0.48);
+  stroke-width: 1;
+  transition: fill 0.25s var(--ease), stroke 0.25s var(--ease);
+}
+
+.collect-chip text {
+  font-size: 9.5px;
+  font-weight: 600;
+  fill: #475569;
+  text-anchor: middle;
+  dominant-baseline: central;
+}
+
+.collect-chip.ch-ok rect {
+  fill: rgba(220, 252, 231, 0.96);
+  stroke: rgba(22, 163, 74, 0.55);
+}
+
+.collect-chip.ch-ok text {
+  fill: #14532d;
+}
+
+.collect-chip.ch-running rect {
+  fill: rgba(219, 234, 254, 0.96);
+  stroke: rgba(37, 99, 235, 0.6);
+}
+
+.collect-chip.ch-running text {
+  fill: #1e3a8a;
+}
+
+.collect-chip.ch-warn rect {
+  fill: rgba(254, 243, 199, 0.96);
+  stroke: rgba(217, 119, 6, 0.62);
+}
+
+.collect-chip.ch-warn text {
+  fill: #78350f;
+}
+
+.collect-chip.ch-off {
+  opacity: 0.56;
+}
+
+.collect-chip.ch-off rect {
+  stroke-dasharray: 3 2;
 }
 
 @keyframes nodePulse {

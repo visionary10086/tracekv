@@ -9,6 +9,7 @@
     runs: [],
     comparisons: [],
     preset: null,
+    resumableOpt: null,
     selectedRunId: "",
     selectedComparisonId: "",
     activeJob: null,
@@ -135,7 +136,21 @@
       payload = { detail: raw };
     }
     if (!res.ok) {
-      throw new Error(payload?.detail || payload?.message || `HTTP ${res.status}`);
+      let msg = `HTTP ${res.status}`;
+      const d = payload?.detail ?? payload?.message;
+      if (typeof d === "string" && d) msg = d;
+      else if (Array.isArray(d)) {
+        msg = d
+          .map((item) =>
+            typeof item === "string"
+              ? item
+              : `${Array.isArray(item?.loc) ? item.loc[item.loc.length - 1] : "字段"}: ${item?.msg || JSON.stringify(item)}`
+          )
+          .join("；");
+      } else if (d && typeof d === "object") {
+        msg = JSON.stringify(d);
+      }
+      throw new Error(msg);
     }
     return payload;
   }
@@ -150,12 +165,17 @@
     if (!preset) return "等待加载预设";
     const rc = preset.run_config || {};
     const cc = preset.comparison_config || {};
-    if (preset.mode === "fixed_comparison" || preset.mode === "long_auto_loop") {
-      const policies = Array.isArray(cc.policies) ? cc.policies.join("/") : rc.policy || "-";
-      const reps = preset.mode === "long_auto_loop" ? Math.max(Number(cc.repetitions || 6), 6) : cc.repetitions || 3;
-      return `${policies} · ${reps} 轮对照 · ${rc.requests || 24} req · ${rc.trace_profile || "sched_mem_io"}`;
+    const opt = preset.optimization_options || {};
+    if (preset.mode === "long_auto_loop") {
+      const budgets = Array.isArray(opt.budgets) ? opt.budgets.join("/") : "72/96";
+      return `${opt.strategy || "adaptive_lru"} · 最多 ${opt.max_rounds || 3} 轮 · 预算 ${budgets} · ${rc.requests || 6} req`;
     }
-    return `${rc.policy || "baseline"} · ${rc.requests || 24} req · 并发 ${rc.concurrency || 4} · KV ${rc.gpu_kv_blocks || 512}/${rc.cpu_kv_blocks ?? 256} · ${rc.trace_profile || "sched_mem_io"}`;
+    if (preset.mode === "fixed_comparison") {
+      const policies = Array.isArray(cc.policies) ? cc.policies.join("/") : rc.policy || "-";
+      const reps = cc.repetitions || 3;
+      return `${policies} · ${reps} 轮对照 · ${rc.requests || 6} req · ${rc.trace_profile || "sampling"}`;
+    }
+    return `${rc.policy || "gpu_only"} · ${rc.requests || 6} req · 并发 ${rc.concurrency || 1} · KV ${rc.gpu_kv_blocks || 64}/${rc.cpu_kv_blocks ?? 0} · ${rc.trace_profile || "sampling"}`;
   }
 
   function classifyDecision(code) {
@@ -194,7 +214,7 @@
       return;
     }
 
-    const concl = record.final_decision || record.conclusion || {};
+    const concl = record.final_decision || {};
     const pillClass = toneForDecision(concl.decision);
     const reasonSummary = record.candidate_reasons?.summary;
 
@@ -255,13 +275,13 @@
     const metrics = Array.isArray(record.metric_changes) ? record.metric_changes : [];
     if (metrics.length) {
       const mRows = metrics.map((m) => {
-        const pct = m.relative_change_pct ?? m.delta_pct;
+        const pct = m.relative_change_pct;
         const unit = m.unit ? ` ${m.unit}` : "";
         return el("tr", {}, [
           el("td", { text: m.label || m.metric || "-" }),
           el("td", { class: "mono", text: `${fmtCompactVal(m.baseline)}${unit}` }),
           el("td", { class: "mono", text: `${fmtCompactVal(m.current)}${unit}` }),
-          el("td", { class: "mono", text: pct != null ? fmtSignedPct(pct) : String(m.delta_display || "-") }),
+          el("td", { class: "mono", text: pct != null ? fmtSignedPct(pct) : "-" }),
         ]);
       });
       blocks.push(
@@ -283,45 +303,20 @@
     container.replaceChildren(...blocks);
   }
 
-  function computeAdjacentConfigDiff(prevCfg, currCfg) {
-    if (!prevCfg || !currCfg) return [];
-    const fields = [
-      ["policy", "缓存策略"],
-      ["trace_profile", "Trace 档位"],
-      ["gpu_kv_blocks", "GPU KV Blocks"],
-      ["cpu_kv_blocks", "CPU KV Blocks"],
-      ["requests", "请求总数"],
-      ["concurrency", "并发数"],
-      ["max_tokens", "Max Tokens"],
-    ];
-    return fields
-      .filter(([key]) => String(prevCfg[key] ?? "") !== String(currCfg[key] ?? ""))
-      .map(([key, label]) => ({
-        field: key,
-        label,
-        prev: prevCfg[key],
-        curr: currCfg[key],
-      }));
-  }
-
   async function openRunDetailDrawer(drawerEl, runId, extraTrendItem = null, prevRunId = "") {
     if (!drawerEl || !runId) return;
     drawerEl.hidden = false;
     drawerEl.replaceChildren(el("div", { class: "section-sub", text: `正在加载 ${runId} 的详细参数调整与报告…` }));
 
     try {
-      const [rv, currDetail, prevDetail] = await Promise.all([
-        apiJson(`/api/v1/runs/${encodeURIComponent(runId)}/report-view`),
-        apiJson(`/api/v1/runs/${encodeURIComponent(runId)}`).catch(() => null),
-        prevRunId ? apiJson(`/api/v1/runs/${encodeURIComponent(prevRunId)}`).catch(() => null) : Promise.resolve(null),
-      ]);
+      const rv = await apiJson(`/api/v1/runs/${encodeURIComponent(runId)}/report-view?compare_to=prev`);
 
       const basic = rv.basic || {};
       const decision = basic.final_decision || {};
       const issues = Array.isArray(rv.issues) ? rv.issues : [];
       const diffs = (Array.isArray(rv.config_diff) ? rv.config_diff : []).filter((d) => d.changed);
       const changes = Array.isArray(rv.metric_changes) ? rv.metric_changes : [];
-      const adjDiffs = computeAdjacentConfigDiff(prevDetail?.manifest?.config, currDetail?.manifest?.config);
+      const baselineRunId = rv.compared_baseline_run_id || prevRunId || "";
 
       const header = el("div", { class: "section-head", style: "margin-bottom:10px;" }, [
         el("div", {}, [
@@ -370,13 +365,10 @@
         ]),
         el("div", { class: "kpi-tile" }, [
           el("span", { class: "kpi-label", text: "相邻调参项" }),
-          el("span", { class: "kpi-value", style: "font-size:18px;", text: `${(adjDiffs.length || diffs.length)} 项` }),
+          el("span", { class: "kpi-value", style: "font-size:18px;", text: `${diffs.length} 项` }),
           el("span", {
             class: "kpi-sub",
-            text:
-              adjDiffs.map((d) => `${d.label}:${d.prev}→${d.curr}`).join(", ") ||
-              diffs.map((d) => `${d.label}:${d.baseline}→${d.current}`).join(", ") ||
-              "参数与前次/基线一致",
+            text: diffs.map((d) => `${d.label}:${d.baseline}→${d.current}`).join(", ") || "参数与对比基线一致",
           }),
         ]),
       ]);
@@ -389,52 +381,28 @@
 
       const parts = [header, metricsRow, conclusionBox];
 
-      if (prevRunId) {
+      if (baselineRunId) {
         parts.push(
           el("div", { class: "glass-inset", style: "margin-bottom:10px;" }, [
-            el("div", { class: "field-label", style: "margin-bottom:6px;", text: `较紧邻前一次 (${prevRunId}) 参数差异` }),
-            adjDiffs.length
-              ? el("div", { style: "display:flex;flex-wrap:wrap;gap:6px;" }, adjDiffs.map((d) =>
-                  el("span", { class: "pill pill-running", text: `${d.label}: ${fmtCompactVal(d.prev)} → ${fmtCompactVal(d.curr)}` })
+            el("div", { class: "field-label", style: "margin-bottom:6px;", text: `较紧邻前一次 (${baselineRunId}) 参数差异` }),
+            diffs.length
+              ? el("div", { style: "display:flex;flex-wrap:wrap;gap:6px;" }, diffs.map((d) =>
+                  el("span", { class: "pill pill-running", text: `${d.label}: ${fmtCompactVal(d.baseline)} → ${fmtCompactVal(d.current)}` })
                 ))
               : el("span", { class: "section-sub", text: "核心实验参数与紧邻前一次完全一致。" }),
           ])
         );
       }
 
-      const adjMetricFallback = (metricKey, currVal) => {
-        if (!prevDetail?.summary) return null;
-        const pSum = prevDetail.summary;
-        const val = pSum[metricKey];
-        if (typeof val !== "number" || !Number.isFinite(val) || typeof currVal !== "number" || val === 0) return null;
-        return { base: val, pct: ((currVal - val) / Math.abs(val)) * 100 };
-      };
-
-      const metricKeyMap = {
-        client_ttft_ms_p95: "client_ttft_ms_p95",
-        client_e2e_ms_p95: "client_e2e_ms_p95",
-        client_tpot_estimate_ms_p95: "client_tpot_estimate_ms_p95",
-        successful_output_tokens_per_second: "successful_output_tokens_per_second",
-        prefix_cache_hit_ratio: "prefix_cache_hit_ratio",
-      };
-
       if (changes.length) {
         parts.push(
           el("div", { class: "glass-inset", style: "margin-bottom:10px;" }, [
-            el("div", { class: "field-label", style: "margin-bottom:6px;", text: prevRunId && !changes.some((x) => x.baseline != null) ? "较紧邻前一次指标变化" : "指标变化详情" }),
+            el("div", { class: "field-label", style: "margin-bottom:6px;", text: rv.diff_mode === "previous_run" ? "较紧邻前一次指标变化" : "指标变化详情" }),
             el("div", { style: "display:flex;flex-wrap:wrap;gap:8px;" }, changes.map((c) => {
-              let base = c.baseline;
-              let pct = c.relative_change_pct ?? c.delta_pct;
-              if (base == null && metricKeyMap[c.metric]) {
-                const fb = adjMetricFallback(metricKeyMap[c.metric], c.current);
-                if (fb) {
-                  base = fb.base;
-                  pct = fb.pct;
-                }
-              }
+              const pct = c.relative_change_pct;
               return el("span", {
                 class: "pill",
-                text: `${c.label || c.metric}: ${fmtCompactVal(base)} → ${fmtCompactVal(c.current)} (${pct != null ? fmtSignedPct(pct) : (c.delta_display || "-")})`,
+                text: `${c.label || c.metric}: ${fmtCompactVal(c.baseline)} → ${fmtCompactVal(c.current)} (${pct != null ? fmtSignedPct(pct) : "-"})`,
               });
             })),
           ])
@@ -674,6 +642,41 @@
       if (cls) node.classList.add(cls);
       const noteEl = qs(".loop-node-note", node);
       if (noteEl && note) noteEl.textContent = truncNote(note, 14);
+
+      if (name === "collect") {
+        const chMap = st.channels || {};
+        const liveSources = opts.liveSources || {};
+        const keyMap = { ebpf: "sched", gpu: "gpu", system: "system", kv: "kv" };
+        const summaryParts = [];
+        qsa(".collect-chip", node).forEach((chip) => {
+          const chKey = chip.getAttribute("data-channel") || "";
+          chip.classList.remove("ch-ok", "ch-running", "ch-warn", "ch-off", "ch-muted");
+          const rawEntry = chMap[chKey] || liveSources[keyMap[chKey]] || liveSources[chKey];
+          const rawSt = String(typeof rawEntry === "string" ? rawEntry : rawEntry?.status || "").toLowerCase();
+          let chCls = "ch-muted";
+          let chLabel = "待命";
+          if (rawSt === "ok" || rawSt === "active" || rawSt === "ready") {
+            chCls = isRunning ? "ch-running" : "ch-ok";
+            chLabel = isRunning ? "采集中" : "已采集";
+          } else if (rawSt === "running") {
+            chCls = "ch-running";
+            chLabel = "采集中";
+          } else if (rawSt === "warning" || rawSt === "failed" || rawSt === "unavailable") {
+            chCls = "ch-warn";
+            chLabel = "未就绪/异常";
+          } else if (rawSt === "off" || rawSt === "disabled") {
+            chCls = "ch-off";
+            chLabel = "未开启";
+          }
+          chip.classList.add(chCls);
+          const chipTitle = chip.textContent?.trim() || chKey;
+          summaryParts.push(`${chipTitle}:${chLabel}`);
+        });
+        const titleEl = qs("title", node);
+        if (titleEl && summaryParts.length) {
+          titleEl.textContent = `点击展开实时采样波形（${summaryParts.join(" · ")}）`;
+        }
+      }
     });
 
     const evalClass = stageToNodeClass(stageMap.evaluate?.status);
@@ -1215,17 +1218,25 @@
 
   async function refreshMonitorTick() {
     try {
-      const [runsPayload, compsPayload] = await Promise.all([
+      const [runsPayload, compsPayload, optsPayload] = await Promise.all([
         apiJson("/api/v1/runs"),
         apiJson("/api/v1/comparisons"),
+        apiJson("/api/v1/optimizations").catch(() => ({ optimizations: [] })),
       ]);
       state.runs = runsPayload.runs || [];
       state.comparisons = compsPayload.comparisons || [];
+      const optimizations = optsPayload.optimizations || [];
       populateRunSelect(qs("#run-context"), state.runs, false);
 
+      const runningOpt = optimizations.find((o) => o.status === "running");
+      const resumableOpt = !runningOpt
+        ? optimizations.find((o) => ["paused", "interrupted", "failed"].includes(o.status))
+        : null;
+      state.resumableOpt = resumableOpt || null;
       const runningRun = state.runs.find((r) => r.status === "running");
       const runningComp = state.comparisons.find((c) => c.status === "running");
-      if (runningRun) state.activeJob = { kind: "run", id: runningRun.run_id };
+      if (runningOpt) state.activeJob = { kind: "optimization", id: runningOpt.optimization_id };
+      else if (runningRun) state.activeJob = { kind: "run", id: runningRun.run_id };
       else if (runningComp) state.activeJob = { kind: "comparison", id: runningComp.comparison_id };
       else state.activeJob = null;
 
@@ -1243,12 +1254,24 @@
       state.wasRunning = isRunning;
 
       const launchBtn = qs("#home-launch-btn");
+      const pauseBtn = qs("#home-pause-btn");
+      const resumeBtn = qs("#home-resume-btn");
       const stopBtn = qs("#home-stop-btn");
       if (stopBtn) stopBtn.disabled = !isRunning;
+      if (pauseBtn) pauseBtn.hidden = !runningOpt;
+      if (resumeBtn) {
+        resumeBtn.hidden = isRunning || !resumableOpt;
+        if (resumableOpt) {
+          resumeBtn.textContent = `继续闭环 (${resumableOpt.rounds || 0}轮·${resumableOpt.status})`;
+          resumeBtn.title = `断点恢复任务 ${resumableOpt.optimization_id}`;
+        }
+      }
       if (launchBtn) {
         launchBtn.disabled = isRunning;
         launchBtn.classList.toggle("is-running", isRunning);
-        if (isRunning && runningComp) {
+        if (isRunning && runningOpt) {
+          launchBtn.textContent = `闭环优化中 (第 ${Math.max(1, runningOpt.rounds || 1)} 轮)…`;
+        } else if (isRunning && runningComp) {
           const done = runningComp.completed_runs ?? runningComp.completed_cells ?? 0;
           const total = runningComp.planned_runs ?? runningComp.total_runs ?? "";
           launchBtn.textContent = total ? `正在对照 (${done}/${total})…` : "正在多轮优化…";
@@ -1275,7 +1298,7 @@
 
       const ctxRunId = qs("#run-context")?.value || runningRun?.run_id || "";
       const histUrl = ctxRunId ? `/api/v1/runs/${encodeURIComponent(ctxRunId)}/history` : "/api/v1/history";
-      const hist = await apiJson(histUrl);
+      const hist = await apiJson(histUrl).catch(() => ({ samples: [], source_status: {} }));
       const samples = hist.samples || [];
 
       const liveChartsDetails = qs("#live-charts-panel");
@@ -1319,9 +1342,14 @@
       }
 
       const targetRunId = ctxRunId || state.runs[0]?.run_id;
+      const loopReportUrl = runningOpt
+        ? `/api/v1/optimizations/${encodeURIComponent(runningOpt.optimization_id)}/report-view`
+        : targetRunId
+        ? `/api/v1/runs/${encodeURIComponent(targetRunId)}/report-view`
+        : null;
       const [trendRes, rvRes] = await Promise.allSettled([
         apiJson("/api/v1/reports/trend?limit=10"),
-        targetRunId ? apiJson(`/api/v1/runs/${encodeURIComponent(targetRunId)}/report-view`) : Promise.resolve(null),
+        loopReportUrl ? apiJson(loopReportUrl) : Promise.resolve(null),
       ]);
 
       if (trendRes.status === "fulfilled") {
@@ -1346,9 +1374,14 @@
           isRunning,
           isCompleted: String(rv.basic?.status).toLowerCase() === "completed",
           activePhase: runningRun?.phase || runningComp?.phase || "",
+          liveSources: latestSample?.source_status || hist.source_status || null,
         });
       } else {
-        renderLoopStages({}, { isRunning, activePhase: runningComp?.phase || "" });
+        renderLoopStages({}, {
+          isRunning,
+          activePhase: runningComp?.phase || "",
+          liveSources: latestSample?.source_status || hist.source_status || null,
+        });
       }
       return isRunning;
     } catch (err) {
@@ -1416,12 +1449,16 @@
       btn.disabled = true;
       try {
         const preset = state.preset || (await apiJson("/api/v1/launch-preset"));
-        if (preset.mode === "fixed_comparison" || preset.mode === "long_auto_loop") {
+        if (preset.mode === "long_auto_loop") {
+          const opt = preset.optimization_options || {};
+          const res = await apiJson("/api/v1/optimizations", {
+            method: "POST",
+            body: JSON.stringify({ config: preset.run_config || {}, options: opt }),
+          });
+          showToast("#home-action-toast", `已启动真实闭环自适应优化：${res.optimization_id}`);
+        } else if (preset.mode === "fixed_comparison") {
           const body = { ...(preset.comparison_config || {}) };
           if (!body.base_config) body.base_config = preset.run_config || {};
-          if (preset.mode === "long_auto_loop") {
-            body.repetitions = Math.max(Number(body.repetitions || 6), 6);
-          }
           const comp = await apiJson("/api/v1/comparisons", { method: "POST", body: JSON.stringify(body) });
           showToast("#home-action-toast", `已按“${mapPresetLabel(preset.mode)}”启动对照实验：${comp.comparison_id}`);
         } else {
@@ -1429,7 +1466,7 @@
             method: "POST",
             body: JSON.stringify(preset.run_config || {}),
           });
-          showToast("#home-action-toast", `已启动实时自优化实验：${run.run_id}`);
+          showToast("#home-action-toast", `已启动实时实验：${run.run_id}`);
         }
         await refreshMonitorTick();
       } catch (err) {
@@ -1438,11 +1475,35 @@
       }
     });
 
+    qs("#home-pause-btn")?.addEventListener("click", async () => {
+      if (!state.activeJob || state.activeJob.kind !== "optimization") return;
+      try {
+        await apiJson(`/api/v1/optimizations/${encodeURIComponent(state.activeJob.id)}/pause`, { method: "POST" });
+        showToast("#home-action-toast", `已请求暂停闭环（当前子实验完成后保存检查点）：${state.activeJob.id}`);
+        await refreshMonitorTick();
+      } catch (err) {
+        showToast("#home-action-toast", `暂停失败：${err.message}`);
+      }
+    });
+
+    qs("#home-resume-btn")?.addEventListener("click", async () => {
+      if (!state.resumableOpt) return;
+      try {
+        const res = await apiJson(`/api/v1/optimizations/${encodeURIComponent(state.resumableOpt.optimization_id)}/resume`, { method: "POST" });
+        showToast("#home-action-toast", `已从检查点断点恢复闭环：${res.optimization_id}`);
+        await refreshMonitorTick();
+      } catch (err) {
+        showToast("#home-action-toast", `断点续跑失败：${err.message}`);
+      }
+    });
+
     qs("#home-stop-btn")?.addEventListener("click", async () => {
       if (!state.activeJob) return;
       try {
         const url =
-          state.activeJob.kind === "comparison"
+          state.activeJob.kind === "optimization"
+            ? `/api/v1/optimizations/${encodeURIComponent(state.activeJob.id)}/cancel`
+            : state.activeJob.kind === "comparison"
             ? `/api/v1/comparisons/${encodeURIComponent(state.activeJob.id)}/stop`
             : `/api/v1/runs/${encodeURIComponent(state.activeJob.id)}/stop`;
         await apiJson(url, { method: "POST" });
@@ -1481,13 +1542,37 @@
     });
 
     await scheduleMonitorLoop();
+
+    if (typeof window.EventSource === "function") {
+      try {
+        let lastKey = "";
+        const es = new EventSource("/api/v1/events/stream?interval_ms=2500");
+        es.onmessage = (ev) => {
+          try {
+            const d = JSON.parse(ev.data || "{}");
+            const key = `${d.active_run_id || ""}|${d.active_run_phase || ""}|${d.active_comparison_id || ""}|${d.active_optimization_id || ""}`;
+            if (lastKey && key !== lastKey && !document.hidden) {
+              refreshMonitorTick();
+            }
+            lastKey = key;
+          } catch {
+            /* ignore malformed heartbeat */
+          }
+        };
+        window.addEventListener("pagehide", () => es.close());
+      } catch {
+        /* fallback polling handles updates cleanly */
+      }
+    }
   }
 
   // ---------- Trend & Report Page ----------
 
   async function loadTrendSection() {
     const limit = Number(qs("#trend-limit")?.value || 10);
-    const trend = await apiJson(`/api/v1/reports/trend?limit=${limit}`);
+    const groupBy = qs("#trend-group-by")?.value || "";
+    const qsGroup = groupBy ? `&group_by=${encodeURIComponent(groupBy)}` : "";
+    const trend = await apiJson(`/api/v1/reports/trend?limit=${limit}${qsGroup}`);
     state.trendData = trend;
     setText("#trend-formula", trend.formula || "由 E2E P95、TTFT P95 与吞吐量量化合成综合得分");
 
@@ -1495,6 +1580,14 @@
     if (badges) {
       badges.replaceChildren(
         el("span", { class: "pill", text: `样本数 ${trend.count ?? 0}` }),
+        trend.excluded_count
+          ? el("a", {
+              class: "pill",
+              href: "/runs",
+              title: JSON.stringify(trend.excluded_reasons || {}),
+              text: `已过滤 ${trend.excluded_count} 条未完成`,
+            })
+          : null,
         el("span", {
           class: `pill ${(trend.latest_vs_previous_pct ?? 0) >= 0 ? "pill-ok" : "pill-alert"}`,
           text: `较上次 ${fmtSignedPct(trend.latest_vs_previous_pct)}`,
@@ -1505,6 +1598,26 @@
         }),
         trend.best_run_id ? el("span", { class: "pill pill-running", text: `历史最佳 ${trend.best_run_id}` }) : null
       );
+    }
+
+    const groupBox = qs("#trend-group-summary");
+    if (groupBox) {
+      const grpList = Array.isArray(trend.grouped_summary) ? trend.grouped_summary : [];
+      if (trend.group_by && grpList.length) {
+        groupBox.hidden = false;
+        groupBox.replaceChildren(
+          el("div", { class: "field-label", style: "margin-bottom:8px;", text: `参数敏感度聚合 (${trend.group_by})` }),
+          el("div", { class: "grid-4" }, grpList.slice(0, 8).map((g) =>
+            el("div", { class: "kpi-tile" }, [
+              el("span", { class: "kpi-label", text: `${trend.group_by} = ${g.value ?? "-"}` }),
+              el("span", { class: "kpi-value", style: "font-size:17px;", text: `均分 ${fmtNum(g.avg_score, 1)}` }),
+              el("span", { class: "kpi-sub", text: `${g.count} 次 · E2E ${fmtNum(g.avg_e2e_p95_ms, 0, "ms")} · ${fmtNum(g.avg_throughput_tok_s, 1)} tok/s` }),
+            ])
+          ))
+        );
+      } else {
+        groupBox.hidden = true;
+      }
     }
 
     drawTrendChart(trend);
@@ -1690,6 +1803,7 @@
     });
 
     qs("#trend-limit")?.addEventListener("change", loadTrendSection);
+    qs("#trend-group-by")?.addEventListener("change", loadTrendSection);
     window.addEventListener("resize", () => {
       if (state.trendData) drawTrendChart(state.trendData);
     });
@@ -1736,9 +1850,10 @@
         ...(files.length
           ? files.map((f) => {
               const name = typeof f === "string" ? f : f.name || f.filename || "file";
+              const safePath = String(name).split("/").map(encodeURIComponent).join("/");
               return el("a", {
                 class: "btn btn-sm",
-                href: `/api/v1/runs/${encodeURIComponent(runId)}/files/${encodeURIComponent(name)}`,
+                href: `/api/v1/runs/${encodeURIComponent(runId)}/files/${safePath}`,
                 target: "_blank",
                 text: name,
               });
@@ -1833,8 +1948,16 @@
     qs("#refresh-runs-btn")?.addEventListener("click", loadAll);
     qs("#reanalyze-button")?.addEventListener("click", async () => {
       if (!state.selectedRunId) return;
-      await apiJson(`/api/v1/runs/${encodeURIComponent(state.selectedRunId)}/analyze`, { method: "POST", body: "{}" });
-      await selectRunArchive(state.selectedRunId);
+      const btn = qs("#reanalyze-button");
+      if (btn) btn.disabled = true;
+      try {
+        await apiJson(`/api/v1/runs/${encodeURIComponent(state.selectedRunId)}/analyze`, { method: "POST", body: "{}" });
+        await selectRunArchive(state.selectedRunId);
+      } catch (err) {
+        setText("#detail-sub", `重新诊断失败：${err.message}`);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
     });
 
     await loadAll();
@@ -1857,19 +1980,21 @@
       }
     }
 
+    const policy = qs("#policy")?.value || "gpu_only";
+    const cpuBlocksRaw = Number(qs("#cpu-kv-blocks")?.value ?? 0);
     return {
-      model_path: qs("#model-path")?.value || "",
+      model_path: qs("#model-path")?.value?.trim() || "",
       workload_path: qs("#workload-path")?.value || "",
-      policy: qs("#policy")?.value || "baseline",
-      trace_profile: qs("#trace-profile")?.value || "sched_mem_io",
-      gpu_kv_blocks: Number(qs("#gpu-kv-blocks")?.value || 512),
-      cpu_kv_blocks: Number(qs("#cpu-kv-blocks")?.value || 256),
-      requests: Number(qs("#requests")?.value || 24),
-      concurrency: Number(qs("#concurrency")?.value || 4),
-      max_tokens: Number(qs("#max-tokens")?.value || 128),
-      warmup: Number(qs("#warmup")?.value || 2),
-      sample_interval_ms: Number(qs("#sample-interval-ms")?.value || 200),
-      seed: Number(qs("#seed")?.value || 42),
+      policy,
+      trace_profile: qs("#trace-profile")?.value || "sampling",
+      gpu_kv_blocks: Number(qs("#gpu-kv-blocks")?.value || 64),
+      cpu_kv_blocks: policy === "gpu_only" ? 0 : Math.max(1, Number.isFinite(cpuBlocksRaw) ? cpuBlocksRaw : 72),
+      requests: Number(qs("#requests")?.value || 6),
+      concurrency: Number(qs("#concurrency")?.value || 1),
+      max_tokens: Number(qs("#max-tokens")?.value || 32),
+      warmup: Number(qs("#warmup")?.value ?? 1),
+      sample_interval_ms: Number(qs("#sample-interval-ms")?.value || 1000),
+      seed: Number(qs("#seed")?.value ?? 0),
       slo_ttft_ms: optNum("#slo-ttft-ms"),
       slo_e2e_ms: optNum("#slo-e2e-ms"),
       slo_tpot_ms: optNum("#slo-tpot-ms"),
@@ -1883,13 +2008,27 @@
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
-    const cpuList = splitCsv(qs("#batch-cpu-blocks")?.value).map((n) => Number(n)).filter((n) => Number.isFinite(n));
+    const rawCpu = Number(qs("#batch-cpu-blocks")?.value);
     return {
-      policies: splitCsv(qs("#batch-policies")?.value || "baseline,offload,adaptive"),
-      trace_profiles: splitCsv(qs("#batch-traces")?.value || "sched_mem_io"),
+      policies: splitCsv(qs("#batch-policies")?.value || "gpu_only,cpu_lru"),
+      trace_profiles: splitCsv(qs("#batch-traces")?.value || "off,sampling"),
       repetitions: Number(qs("#batch-repetitions")?.value || 3),
-      cpu_kv_blocks: cpuList.length ? cpuList : undefined,
-      order_seed: Number(qs("#seed")?.value || 42),
+      cpu_kv_blocks: Number.isInteger(rawCpu) && rawCpu >= 1 ? rawCpu : 72,
+      order_seed: Number(qs("#seed")?.value ?? 42),
+    };
+  }
+
+  function collectOptimizationOptions() {
+    const budgets = String(qs("#opt-budgets")?.value || "72,96")
+      .split(",")
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isFinite(n) && n >= 1);
+    return {
+      max_rounds: Number(qs("#opt-max-rounds")?.value || 3),
+      repetitions: Math.max(3, Number(qs("#batch-repetitions")?.value || 3)),
+      budgets: budgets.length ? budgets : [72, 96],
+      threshold: Number(qs("#opt-threshold")?.value ?? 5),
+      strategy: qs("#opt-strategy")?.value || "adaptive_lru",
     };
   }
 
@@ -1897,24 +2036,26 @@
     const singleCard = qs("#single-config-card");
     const batchCard = qs("#batch-config-card");
     const batchHint = qs("#batch-mode-hint");
-    const repInput = qs("#batch-repetitions");
+    const optRow = qs("#opt-options-row");
 
     if (mode === "single") {
       singleCard?.classList.add("highlighted-section");
       singleCard?.classList.remove("dimmed-section");
       batchCard?.classList.remove("highlighted-section");
       batchCard?.classList.add("dimmed-section");
+      if (optRow) optRow.hidden = true;
       setText(batchHint, "当前为主页“单次优化”模式；以下多轮对照配置仅在切换为对照模式后由主页一键触发");
     } else if (mode === "long_auto_loop") {
       singleCard?.classList.remove("highlighted-section", "dimmed-section");
       batchCard?.classList.add("highlighted-section");
       batchCard?.classList.remove("dimmed-section");
-      if (repInput && Number(repInput.value || 0) < 6) repInput.value = "6";
-      setText(batchHint, "当前为主页“长时间自动优化”模式：主页将自动下发不少于 6 轮的重复对照矩阵，以上基础参数作为公共基线");
+      if (optRow) optRow.hidden = false;
+      setText(batchHint, "当前为主页“自适应闭环优化”模式：主页将调用 /api/v1/optimizations 引擎按轮次自动推荐、成对对比并退化回滚");
     } else {
       singleCard?.classList.remove("highlighted-section", "dimmed-section");
       batchCard?.classList.add("highlighted-section");
       batchCard?.classList.remove("dimmed-section");
+      if (optRow) optRow.hidden = true;
       setText(batchHint, "当前为主页“固定多次对照”模式：主页将按下方策略矩阵与固定轮次依次对照，以上基础参数作为公共基线");
     }
   }
@@ -1955,7 +2096,14 @@
     if (Array.isArray(cc.policies)) setVal("#batch-policies", cc.policies.join(","));
     if (Array.isArray(cc.trace_profiles)) setVal("#batch-traces", cc.trace_profiles.join(","));
     if (cc.repetitions != null) setVal("#batch-repetitions", cc.repetitions);
-    if (Array.isArray(cc.cpu_kv_blocks)) setVal("#batch-cpu-blocks", cc.cpu_kv_blocks.join(","));
+    if (Array.isArray(cc.cpu_kv_blocks)) setVal("#batch-cpu-blocks", cc.cpu_kv_blocks[0]);
+    else if (cc.cpu_kv_blocks != null) setVal("#batch-cpu-blocks", cc.cpu_kv_blocks);
+
+    const opt = preset.optimization_options || {};
+    if (opt.max_rounds != null) setVal("#opt-max-rounds", opt.max_rounds);
+    if (Array.isArray(opt.budgets)) setVal("#opt-budgets", opt.budgets.join(","));
+    if (opt.threshold != null) setVal("#opt-threshold", opt.threshold);
+    if (opt.strategy) setVal("#opt-strategy", opt.strategy);
   }
 
   async function saveWorkbenchPreset(redirectHome = false) {
@@ -1967,6 +2115,7 @@
         base_config: collectRunFormConfig(),
         ...collectBatchConfig(),
       },
+      optimization_options: collectOptimizationOptions(),
     };
     const saved = await apiJson("/api/v1/launch-preset", { method: "PUT", body: JSON.stringify(body) });
     state.preset = saved;
@@ -2024,12 +2173,18 @@
     fillSelect("#policy", strategies.strategies || ["baseline", "offload", "adaptive"], "id", "name");
     qs("#policy")?.addEventListener("change", () => syncCpuBlocksState(true));
 
+    if (modelInput && !(env.models || []).length && env.model_root_hint) {
+      modelInput.placeholder = env.model_root_hint;
+    }
     setText("#environment-meta", `模型 ${(env.models || []).length} 个 · 负载 ${(env.workloads || []).length} 个`);
+    const envMeta = qs("#environment-meta");
+    if (envMeta && env.model_root_hint) envMeta.title = env.model_root_hint;
     const ebpf = integ.ebpf || {};
     const ebpfBadge = qs("#ebpf-meta");
     if (ebpfBadge) {
       ebpfBadge.textContent = ebpf.can_attempt ? "eBPF: 就绪" : "eBPF: 受限 (悬停查看)";
-      ebpfBadge.title = ebpf.message || "";
+      const cmdHint = ebpf.suggested_command ? ` | 建议命令: ${ebpf.suggested_command}` : "";
+      ebpfBadge.title = `${ebpf.message || ""}${cmdHint}`;
     }
     setText("#status-line", "工作台就绪，调优后保存为主页预设即可日常一键运行。");
 
@@ -2082,8 +2237,13 @@
 
     qs("#stop-button")?.addEventListener("click", async () => {
       if (!activeRunId) return;
-      await apiJson(`/api/v1/runs/${encodeURIComponent(activeRunId)}/stop`, { method: "POST" });
-      showToast("#exp-toast", `已请求停止 ${activeRunId}`);
+      try {
+        await apiJson(`/api/v1/runs/${encodeURIComponent(activeRunId)}/stop`, { method: "POST" });
+        setText("#status-line", `已发送停止请求：${activeRunId}`);
+        showToast("#exp-toast", `已请求停止 ${activeRunId}`);
+      } catch (err) {
+        showToast("#exp-toast", `停止失败：${err.message}`);
+      }
     });
 
     qs("#batch-launch-btn")?.addEventListener("click", async () => {
@@ -2105,9 +2265,31 @@
       const box = qs("#advice-preview");
       try {
         const cfg = collectRunFormConfig();
+        let snapshot = null;
+        try {
+          snapshot = await apiJson("/api/v1/snapshot");
+        } catch {
+          const runsPayload = await apiJson("/api/v1/runs").catch(() => ({ runs: [] }));
+          const latestRun = (runsPayload.runs || []).find((r) => r.status === "completed") || (runsPayload.runs || [])[0];
+          if (latestRun) {
+            snapshot = await apiJson(`/api/v1/runs/${encodeURIComponent(latestRun.run_id)}/snapshot`).catch(() => null);
+          }
+        }
+        if (!snapshot) {
+          if (box) box.textContent = "暂无实时采样或历史快照可用于策略试算；请先运行一次实验或开启实时采样。";
+          return;
+        }
         const evalRes = await apiJson("/api/v1/strategies/evaluate", {
           method: "POST",
-          body: JSON.stringify({ config: cfg }),
+          body: JSON.stringify({
+            snapshot,
+            current_config: {
+              policy: cfg.policy,
+              gpu_kv_blocks: cfg.gpu_kv_blocks,
+              cpu_kv_blocks: cfg.cpu_kv_blocks,
+            },
+            candidate_cpu_kv_blocks: Number(qs("#batch-cpu-blocks")?.value || 72),
+          }),
         });
         const rec = evalRes.decision_record || evalRes;
         renderDecisionCard(box, rec);

@@ -20,7 +20,7 @@ from app.monitor import Monitor
 from app.runtime import identity, PortLease
 from app.collectors import capability, SchedulerSession
 from tools.slo import evaluate as evaluate_slo
-from collector.correlator import diagnose_system_bottlenecks
+from collector.correlator import diagnose_system_bottlenecks, generate_aligned_snapshots
 from contracts.schema import utc_now
 from tools.results import results_root
 from contracts.monitoring import MonitoringProfile
@@ -174,6 +174,7 @@ def analyze(out, monitoring_profile=None):
         "No automatic causal attribution or strategy performance claim is made.",
         "KV ratios retain actual sampling intervals; they are not averaged into fixed buckets.",
     ]
+    aligned_rows = []
     if started and ended:
         epoch = lambda value: datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
         start_s, end_s = epoch(started), epoch(ended)
@@ -201,7 +202,62 @@ def analyze(out, monitoring_profile=None):
                 row["kv"] = dict(last["kv"], prefix_hit_ratio=None)
                 row["kv_interval"] = {"ended_at_utc": last["timestamp"], "window_ms": last["window_ms"],
                                       "prefix_hit_ratio": last["kv"]["prefix_hit_ratio"]}
-            append_json(aligned, row)
+            aligned_rows.append(row)
+
+    sched_events_path = out / "sched_events.jsonl"
+    sched_summary_path = out / "sched_summary.json"
+    ebpf_aligned = []
+    if sched_events_path.is_file() and sched_summary_path.is_file():
+        bucket_sec = max(0.1, manifest["config"]["sample_interval_ms"] / 1000)
+        ebpf_aligned = generate_aligned_snapshots(
+            manifest["run_id"],
+            sched_events_path=sched_events_path,
+            sched_summary_path=sched_summary_path,
+            gpu_samples_path=out / "gpu_samples.jsonl" if (out / "gpu_samples.jsonl").is_file() else None,
+            system_samples_path=out / "system_samples.jsonl" if (out / "system_samples.jsonl").is_file() else None,
+            kv_samples_path=out / "kv_samples.jsonl" if (out / "kv_samples.jsonl").is_file() else None,
+            bucket_sec=bucket_sec,
+        )
+        if aligned_rows and ebpf_aligned:
+            epoch_fn = lambda value: datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+            ebpf_windows = [
+                (epoch_fn(er["window_start_utc"]), epoch_fn(er["window_end_utc"]), er)
+                for er in ebpf_aligned if er.get("window_start_utc") and er.get("window_end_utc")
+            ]
+            for row in aligned_rows:
+                rw_start, rw_end = epoch_fn(row["window_start_utc"]), epoch_fn(row["window_end_utc"])
+                matched = [er for ew_s, ew_e, er in ebpf_windows if ew_s < rw_end and ew_e > rw_start]
+                if matched:
+                    last_er = matched[-1]
+                    for section_key in ("sched", "memory_stalls", "synchronization"):
+                        if section_key in last_er:
+                            row[section_key] = last_er[section_key]
+                    if len(matched) > 1:
+                        sync_stalls = [m.get("synchronization", {}).get("blocked_stall_ms") for m in matched if isinstance(m.get("synchronization", {}).get("blocked_stall_ms"), (int, float))]
+                        if sync_stalls and "synchronization" in row:
+                            row["synchronization"] = dict(row["synchronization"], blocked_stall_ms=max(sync_stalls))
+                        p99s = [m.get("sched", {}).get("p99_us") for m in matched if isinstance(m.get("sched", {}).get("p99_us"), (int, float))]
+                        rws = [m.get("sched", {}).get("runwait_p99_us") for m in matched if isinstance(m.get("sched", {}).get("runwait_p99_us"), (int, float))]
+                        if "sched" in row:
+                            row["sched"] = dict(row["sched"], p99_us=max(p99s) if p99s else row["sched"].get("p99_us"), runwait_p99_us=max(rws) if rws else row["sched"].get("runwait_p99_us"))
+                    for sys_ext in ("direct_reclaim_stall_ms", "compaction_stall_ms", "page_faults"):
+                        vals = [
+                            m.get("system", {}).get(sys_ext)
+                            for m in matched
+                            if sys_ext in (m.get("system") or {}) and m.get("system", {}).get(sys_ext) is not None
+                        ]
+                        num_vals = [v for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool)]
+                        if num_vals:
+                            row["system"][sys_ext] = max(num_vals)
+                        elif vals:
+                            row["system"][sys_ext] = vals[-1]
+                    if last_er.get("sources", {}).get("sched"):
+                        row["sources"]["sched"] = last_er["sources"]["sched"]
+        elif not aligned_rows and ebpf_aligned:
+            aligned_rows = ebpf_aligned
+
+    for row in aligned_rows:
+        append_json(aligned, row)
     from engine.histograms import summarize_samples
     stage_summary = summarize_samples(samples)
     write_json(out / "stage_summary.json", stage_summary)
@@ -234,7 +290,8 @@ def analyze(out, monitoring_profile=None):
     from collector.correlator import analyze_kv_pcie_transfers
     transfers_path = out / "kv_transfers.jsonl"
     pcie = analyze_kv_pcie_transfers(transfers_path, out / "gpu_samples.jsonl", run_id=out.name) if transfers_path.is_file() else None
-    diagnosis = diagnose_system_bottlenecks(samples, kv_pcie=pcie)
+    diagnosis_snapshots = ebpf_aligned if ebpf_aligned else samples
+    diagnosis = diagnose_system_bottlenecks(diagnosis_snapshots, kv_pcie=pcie)
     diagnosis["cross_layer"] = correlate(out, manifest, monitoring)
     diagnosis["run_id"] = manifest["run_id"]
     analysis["diagnosis"] = diagnosis

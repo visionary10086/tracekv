@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TraceKV — 实验工作台与主页预设</title>
-  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/style.css?v=3">
 </head>
 <body data-page="experiments">
   <div class="app-shell">
@@ -66,7 +66,7 @@
           <div id="mode-switcher" class="segmented" role="group" aria-label="主页启动模式">
             <button class="seg-btn active" type="button" data-mode="single">单次优化</button>
             <button class="seg-btn" type="button" data-mode="fixed_comparison">固定多次对照</button>
-            <button class="seg-btn" type="button" data-mode="long_auto_loop">长时间自动优化 (≥6 轮)</button>
+            <button class="seg-btn" type="button" data-mode="long_auto_loop">长时间自动优化</button>
           </div>
           <button id="save-preset-btn" class="btn" type="button">保存为主页启动预设</button>
           <button id="save-and-home-btn" class="btn btn-primary" type="button">保存并返回主页</button>
@@ -106,38 +106,38 @@
             <label class="field-group">
               <span class="field-label">Trace 采集规格 (trace_profile)</span>
               <select id="trace-profile" class="glass-select">
-                <option value="none">none（无 eBPF）</option>
-                <option value="sched_mem">sched_mem（调度+内存）</option>
-                <option value="sched_mem_io" selected>sched_mem_io（全栈推荐）</option>
+                <option value="off">off（关闭采样）</option>
+                <option value="sampling" selected>sampling（GPU/主机/vLLM 采样）</option>
+                <option value="ebpf">ebpf（全栈 eBPF 内核 + 采样）</option>
               </select>
             </label>
             <label class="field-group">
               <span class="field-label">GPU KV Blocks</span>
-              <input id="gpu-kv-blocks" class="glass-input" type="number" value="512" min="16">
+              <input id="gpu-kv-blocks" class="glass-input" type="number" value="64" min="1" max="100000">
             </label>
             <label class="field-group">
               <span class="field-label">CPU KV Blocks (Swap 上限)</span>
-              <input id="cpu-kv-blocks" class="glass-input" type="number" value="256" min="0">
+              <input id="cpu-kv-blocks" class="glass-input" type="number" value="0" min="0" max="100000">
             </label>
             <label class="field-group">
               <span class="field-label">请求总数 (requests)</span>
-              <input id="requests" class="glass-input" type="number" value="24" min="1">
+              <input id="requests" class="glass-input" type="number" value="6" min="1" max="10000">
             </label>
             <label class="field-group">
               <span class="field-label">并发数 (concurrency)</span>
-              <input id="concurrency" class="glass-input" type="number" value="4" min="1">
+              <input id="concurrency" class="glass-input" type="number" value="1" min="1" max="4">
             </label>
             <label class="field-group">
               <span class="field-label">最大生成 Token (max_tokens)</span>
-              <input id="max-tokens" class="glass-input" type="number" value="128" min="1">
+              <input id="max-tokens" class="glass-input" type="number" value="32" min="1" max="512">
             </label>
             <label class="field-group">
               <span class="field-label">预热请求数 (warmup)</span>
-              <input id="warmup" class="glass-input" type="number" value="2" min="0">
+              <input id="warmup" class="glass-input" type="number" value="1" min="0" max="100">
             </label>
             <label class="field-group">
               <span class="field-label">采样间隔 (sample_interval_ms)</span>
-              <input id="sample-interval-ms" class="glass-input" type="number" value="200" min="50">
+              <input id="sample-interval-ms" class="glass-input" type="number" value="1000" min="250" max="10000">
             </label>
             <label class="field-group">
               <span class="field-label">随机种子 (seed)</span>
@@ -180,19 +180,39 @@
         <div id="batch-form" class="grid-4">
           <label class="field-group">
             <span class="field-label">对照策略列表（逗号分隔）</span>
-            <input id="batch-policies" class="glass-input" type="text" value="baseline,offload,adaptive">
+            <input id="batch-policies" class="glass-input" type="text" value="gpu_only,cpu_lru">
           </label>
           <label class="field-group">
             <span class="field-label">Trace 规格列表（逗号分隔）</span>
-            <input id="batch-traces" class="glass-input" type="text" value="sched_mem_io">
+            <input id="batch-traces" class="glass-input" type="text" value="off,sampling">
           </label>
           <label class="field-group">
             <span class="field-label">重复轮次 (repetitions)</span>
-            <input id="batch-repetitions" class="glass-input" type="number" value="3" min="1" max="50">
+            <input id="batch-repetitions" class="glass-input" type="number" value="3" min="1" max="10">
           </label>
           <label class="field-group">
-            <span class="field-label">CPU Blocks 候选（可选逗号）</span>
-            <input id="batch-cpu-blocks" class="glass-input" type="text" placeholder="留空复用主参数">
+            <span class="field-label">对照 CPU Blocks 预算</span>
+            <input id="batch-cpu-blocks" class="glass-input" type="number" value="72" min="1" max="100000">
+          </label>
+        </div>
+        <div id="opt-options-row" class="grid-4" style="margin-top: 12px;" hidden>
+          <label class="field-group">
+            <span class="field-label">闭环最大轮次 (max_rounds)</span>
+            <input id="opt-max-rounds" class="glass-input" type="number" value="3" min="1" max="10">
+          </label>
+          <label class="field-group">
+            <span class="field-label">候选 CPU 预算 (budgets)</span>
+            <input id="opt-budgets" class="glass-input" type="text" value="72,96">
+          </label>
+          <label class="field-group">
+            <span class="field-label">显著收益阈值 % (threshold)</span>
+            <input id="opt-threshold" class="glass-input" type="number" value="5" min="0" max="100">
+          </label>
+          <label class="field-group">
+            <span class="field-label">自动搜索策略 (strategy)</span>
+            <select id="opt-strategy" class="glass-select">
+              <option value="adaptive_lru" selected>adaptive_lru</option>
+            </select>
           </label>
         </div>
         <div id="batch-result" class="glass-inset" style="margin-top: 12px; font-size: 12.5px;">批次预设：将在主页启动后按固定轮次或持续优化执行。</div>
@@ -225,6 +245,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=3"></script>
 </body>
 </html>

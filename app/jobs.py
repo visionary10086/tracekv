@@ -38,9 +38,32 @@ class Jobs:
             raise FileNotFoundError(name)
         return target
 
+    def model_roots(self):
+        primary = Path(os.environ.get("TRACEKV_MODEL_ROOT", "/opt/tracekv/models")).resolve()
+        roots = [primary]
+        extra_env = os.environ.get("TRACEKV_EXTRA_MODEL_ROOTS", "")
+        for part in extra_env.split(":"):
+            if part.strip():
+                p = Path(part.strip()).resolve()
+                if p not in roots:
+                    roots.append(p)
+        repo_models = (ROOT / "models").resolve()
+        if repo_models.is_dir() and repo_models not in roots:
+            roots.append(repo_models)
+        return roots
+
     def models(self):
-        root = Path(os.environ.get("TRACEKV_MODEL_ROOT", "/opt/tracekv/models")).resolve()
-        return [str(p) for p in sorted(root.iterdir()) if p.is_dir() and (p / "config.json").is_file()] if root.is_dir() else []
+        found = []
+        seen = set()
+        for root in self.model_roots():
+            if not root.is_dir():
+                continue
+            for p in sorted(root.iterdir()):
+                resolved = str(p.resolve())
+                if p.is_dir() and (p / "config.json").is_file() and resolved not in seen:
+                    seen.add(resolved)
+                    found.append(resolved)
+        return found
 
     def validate_paths(self, cfg):
         if str(Path(cfg["model_path"]).resolve()) not in self.models():

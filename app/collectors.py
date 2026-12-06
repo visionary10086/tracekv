@@ -16,11 +16,24 @@ def capability():
         permitted |= bool(bits & (1 << 21)) or bool(bits & (1 << 38) and bits & (1 << 39))
     except (OSError, StopIteration, ValueError):
         pass
+    missing = []
+    if not binary:
+        missing.append("bpftrace_binary")
+    if not permitted:
+        missing.extend(["CAP_BPF", "CAP_PERFMON"])
     reason = None if binary and permitted else (
         "bpftrace is not installed" if not binary else "Collector needs root or appropriate BPF/perf capabilities")
+    suggested = None
+    if not binary:
+        suggested = "sudo apt-get update && sudo apt-get install -y bpftrace"
+    elif not permitted:
+        suggested = f"sudo setcap cap_bpf,cap_perfmon,cap_sys_resource=ep {binary}"
     return {"bpftrace_found": bool(binary), "privilege_available": permitted,
             "can_attempt": bool(binary and permitted), "reason": reason,
-            "attachment_verified": False}
+            "attachment_verified": False,
+            "missing_capabilities": missing,
+            "suggested_command": suggested,
+            "fallback_profile": "sampling"}
 
 
 def tree_tids(root_pid):
@@ -50,9 +63,10 @@ def tree_tids(root_pid):
 
 
 class SchedulerSession:
-    def __init__(self, out, server_pid):
+    def __init__(self, out, server_pid, script_path=None):
         self.out = Path(out)
         self.tids = tree_tids(server_pid)
+        self.script_path = Path(script_path) if script_path else None
         self.stop_event = threading.Event()
         self.thread = None
         self.result = None
@@ -66,11 +80,18 @@ class SchedulerSession:
         if not self.tids:
             raise RuntimeError("No verified inference process-tree threads found")
         def run():
-            from collector.cpu_scheduler import run_collector
+            from collector import cpu_scheduler
+            full_script = getattr(cpu_scheduler, "_TELEMETRY_FULL_PATH", None)
+            chosen_script = self.script_path or (full_script if full_script and Path(full_script).is_file() else None)
+            kwargs = {
+                "duration_seconds": None,
+                "stop_event": self.stop_event,
+                "target_pids": self.tids,
+            }
+            if chosen_script is not None:
+                kwargs["script_path"] = chosen_script
             try:
-                self.result = run_collector(self.out.name, self.out / "sched_events.jsonl",
-                                            duration_seconds=None, stop_event=self.stop_event,
-                                            target_pids=self.tids)
+                self.result = cpu_scheduler.run_collector(self.out.name, self.out / "sched_events.jsonl", **kwargs)
                 self.error = self.result.error
                 if not self.stop_event.is_set() and not self.error:
                     self.error = "Collector exited before the experiment requested shutdown"

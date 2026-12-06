@@ -1,11 +1,12 @@
 """Linux monitoring UI and managed experiment API. Run one Uvicorn worker."""
 from contextlib import asynccontextmanager
+import asyncio
 import json
 import os
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, Query
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.jobs import ARTIFACTS, Jobs
@@ -87,9 +88,9 @@ def report_page():
 
 
 @app.get("/api/v1/reports/trend")
-def recent_reports_trend(limit: int = Query(10, ge=1, le=30)):
+def recent_reports_trend(limit: int = Query(10, ge=1, le=30), group_by: str | None = Query(None)):
     from app.decisions import build_recent_trend
-    return build_recent_trend(jobs.root, limit=limit)
+    return build_recent_trend(jobs.root, limit=limit, group_by=group_by)
 
 
 @app.get("/api/v1/launch-preset")
@@ -234,13 +235,55 @@ def get_history():
 @app.get("/api/v1/environment")
 def environment():
     root = Path(__file__).resolve().parents[1]
+    model_roots = jobs.model_roots()
+    models = jobs.models()
+    primary_root = str(model_roots[0]) if model_roots else "/opt/tracekv/models"
     return {
         "platform": os.uname().sysname if hasattr(os, "uname") else os.name,
-        "models": jobs.models(),
+        "models": models,
+        "model_root": primary_root,
+        "model_roots": [str(r) for r in model_roots],
+        "model_root_hint": None if models else f"未在 {primary_root} 检测到包含 config.json 的模型目录；可设置 TRACEKV_MODEL_ROOT 或放入本地 models/ 目录。",
         "workloads": [str(p.relative_to(root)) for p in sorted((root / "workloads").glob("*.jsonl"))],
         "metrics_url": os.environ.get("TRACEKV_VLLM_METRICS_URL", "http://127.0.0.1:8000/metrics"),
         "limitations": ["eBPF 自动采集取决于本机 bpftrace 与权限；能力检查不代表探针已挂载", "整卡 GPU / 整机内存指标", "单进程单实验运行"],
     }
+
+
+@app.get("/api/v1/events/stream")
+async def stream_events(
+    request: Request,
+    interval_ms: int = Query(1500, ge=300, le=10000),
+    max_events: int | None = Query(None, ge=1, le=200),
+):
+    async def event_gen():
+        sent = 0
+        while True:
+            if await request.is_disconnected():
+                break
+            samples = monitor.get_history()
+            runs_all = jobs.list()
+            comps_all = comparisons.list()
+            opts_all = list_tasks(jobs.root)
+            active_run = next((r for r in runs_all if r.get("status") == "running"), None)
+            active_comp = next((c for c in comps_all if c.get("status") == "running"), None)
+            active_opt = next((o for o in opts_all if o.get("status") == "running"), None)
+            payload = {
+                "type": "heartbeat",
+                "sample_count": len(samples),
+                "latest_sample": samples[-1] if samples else None,
+                "active_run_id": (active_run or {}).get("run_id"),
+                "active_run_phase": (active_run or {}).get("phase"),
+                "active_comparison_id": (active_comp or {}).get("comparison_id"),
+                "active_optimization_id": (active_opt or {}).get("optimization_id"),
+            }
+            yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            sent += 1
+            if max_events is not None and sent >= max_events:
+                break
+            await asyncio.sleep(interval_ms / 1000.0)
+
+    return StreamingResponse(event_gen(), media_type="text/event-stream")
 
 
 @app.post("/api/v1/policy/evaluate")
@@ -262,6 +305,18 @@ def get_optimization(task: str):
         return optimization_status(history_path(jobs.root, task))
     except (OSError, ValueError) as exc:
         raise HTTPException(404, str(exc)) from exc
+
+
+@app.get("/api/v1/optimizations/{task}/report-view")
+def optimization_report_view(task: str):
+    from app.decisions import build_optimization_report_view
+    try:
+        view = build_optimization_report_view(jobs.root, task)
+        if view is None:
+            raise FileNotFoundError("history.json")
+        return view
+    except (OSError, ValueError, FileNotFoundError) as exc:
+        raise HTTPException(404, "Optimization report view not found") from exc
 
 
 def schedule_optimization(config, options=None, task=None):
@@ -454,11 +509,20 @@ def run_decision(run_id: str):
 
 
 @app.get("/api/v1/runs/{run_id}/report-view")
-def run_report_view(run_id: str):
-    from app.decisions import build_run_report_view
+def run_report_view(
+    run_id: str,
+    compare_to: str | None = Query(None),
+    baseline_run_id: str | None = Query(None),
+):
+    from app.decisions import build_run_report_view, find_previous_completed_run
     try:
         out = jobs.resolve(run_id)
-        view = build_run_report_view(out)
+        baseline_out = None
+        if baseline_run_id:
+            baseline_out = jobs.resolve(baseline_run_id)
+        elif compare_to == "prev":
+            baseline_out = find_previous_completed_run(jobs.root, run_id)
+        view = build_run_report_view(out, baseline_folder=baseline_out)
         if view is None:
             raise FileNotFoundError("manifest.json")
         return view
