@@ -9,7 +9,9 @@ from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.jobs import ARTIFACTS, Jobs
-from tools.results import results_root
+from tools.results import history_path, results_root
+from app.optimization import Controller, Options, control, list_tasks, status as optimization_status
+from tools.run_experiment import validate_config
 from app.comparisons import Comparisons
 from app.provenance import DecisionInput, TraceProfile
 from app import integrations
@@ -23,6 +25,7 @@ STATIC = Path(__file__).parent / "static"
 monitor = Monitor(os.environ.get("TRACEKV_VLLM_METRICS_URL", "http://127.0.0.1:8000/metrics"))
 jobs = Jobs(results_root())
 comparisons = Comparisons(jobs)
+active_optimizer = None
 # Keep background host sampling out of every managed comparison profile.
 from app.runtime import port_busy
 monitor.paused_when = lambda: jobs.reservation is not None or port_busy(8000)
@@ -34,6 +37,12 @@ async def lifespan(app):
     try:
         yield
     finally:
+        if active_optimizer and active_optimizer.thread.is_alive():
+            try:
+                control(jobs.root, active_optimizer.path.parent.name, "pause")
+            except RuntimeError:
+                pass
+            active_optimizer.thread.join(timeout=10)
         comparisons.close()
         jobs.close()
         monitor.close()
@@ -213,6 +222,59 @@ def evaluate_policy(snapshot: dict):
     try:
         return recommend_policy(snapshot)
     except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.get("/api/v1/optimizations")
+def list_optimizations():
+    return {"optimizations": list_tasks(jobs.root)}
+
+
+@app.get("/api/v1/optimizations/{task}")
+def get_optimization(task: str):
+    try:
+        return optimization_status(history_path(jobs.root, task))
+    except (OSError, ValueError) as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+def schedule_optimization(config, options=None, task=None):
+    global active_optimizer
+    jobs.validate_paths(config)
+    with jobs.lock:
+        if jobs.reservation or any(run["status"] == "running" for run in jobs.list()):
+            raise RuntimeError("An experiment or comparison is already running")
+        controller = Controller(jobs.root)
+        if task:
+            path = controller.resume(task, background=True)
+        else:
+            path = controller.start(config, options, background=True)
+        active_optimizer = controller
+        return {"optimization_id": path.parent.name, "status": optimization_status(path)["status"]}
+
+
+@app.post("/api/v1/optimizations", status_code=202)
+def start_optimization(config: dict, options: Options | None = None):
+    try:
+        return schedule_optimization(validate_config(config), options or Options())
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (ValueError, OSError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/v1/optimizations/{task}/{action}", status_code=202)
+def control_optimization(task: str, action: str):
+    try:
+        if action == "resume":
+            state = get_optimization(task)
+            return schedule_optimization(validate_config(state["best_config"]), task=state["optimization_id"])
+        return control(jobs.root, task, action)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (ValueError, OSError) as exc:
         raise HTTPException(422, str(exc)) from exc
 
 

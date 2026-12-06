@@ -1,8 +1,19 @@
 """Exercise the complete adaptive loop with deterministic experiment artifacts."""
 import hashlib
+import io
+import os
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+from app.main import app
+from app.jobs import Jobs
+from app.optimization import Controller, Options, control
+from policy.optimization import monitors, propose, register_monitor, register_strategy, strategies
+from tools.cli import main
 
 from app.provenance import read_json
 from tools.optimize import optimize
@@ -75,3 +86,137 @@ class OptimizerTests(unittest.TestCase):
         state = read_json(path)
         self.assertEqual(state["rounds"][0]["outcome"], "inconclusive")
         self.assertEqual(state["best_config"]["policy"], "gpu_only")
+
+    def test_pause_resume_keeps_completed_roles_and_blocks_concurrent_start(self):
+        calls = []
+        def run(out):
+            calls.append(out.name)
+            self.fixture(out)
+            if len(calls) == 2:
+                with self.assertRaisesRegex(RuntimeError, "owns this queue"):
+                    optimize(self.config, self.root, runner=self.fixture)
+                control(self.root, "latest", "pause")
+        path = optimize(self.config, self.root, max_rounds=1, runner=run)
+        paused = read_json(path)
+        self.assertEqual(paused["status"], "paused")
+        first = paused["rounds"][0]["pairs"][0]
+        Controller(self.root, run).resume(path.parent.name)
+        final = read_json(path)
+        self.assertEqual(final["status"], "completed")
+        self.assertEqual(len(calls), 7)
+        self.assertEqual(final["rounds"][0]["pairs"][0]["order"], first["order"])
+        self.assertEqual(final["rounds"][0]["pairs"][0][first["order"][0]]["run_id"], calls[1])
+        with self.assertRaises(RuntimeError):
+            Controller(self.root, run).resume(path.parent.name)
+
+    def test_checkpoint_detects_changed_requests(self):
+        def pause(out):
+            self.fixture(out)
+            control(self.root, "latest", "pause")
+        path = optimize(self.config, self.root, runner=pause)
+        run_id = read_json(path)["initial"]["run_id"]
+        append_json(self.root / run_id / "requests.jsonl", {"success": False})
+        with self.assertRaisesRegex(ValueError, "evidence changed"):
+            Controller(self.root, self.fixture).resume(path.parent.name)
+
+    def test_damaged_history_does_not_hide_other_tasks(self):
+        path = optimize(self.config, self.root, runner=self.fixture, max_runs=1)
+        damaged = path.parent.parent / "opt-partial"
+        damaged.mkdir()
+        (damaged / "history.json").write_text("{", encoding="utf-8")
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(main(["optimize", "--results-dir", str(self.root), "--list"]), 0)
+        self.assertIn("unreadable", output.getvalue())
+        self.assertIn(path.parent.name, output.getvalue())
+
+    def test_cli_and_api_share_history_and_cancel(self):
+        jobs = Jobs(self.root)
+        with patch("app.main.jobs", jobs), patch.dict(os.environ, {"TRACEKV_RESULTS_DIR": str(self.root)}):
+            client = TestClient(app)
+            def pause(out):
+                self.fixture(out)
+                self.assertEqual(client.post("/api/v1/optimizations/latest/pause").status_code, 202)
+            path = optimize(self.config, self.root, runner=pause)
+            self.assertEqual(client.get("/api/v1/optimizations/latest").json()["status"], "paused")
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["optimize", "--cancel", path.parent.name]), 0)
+            self.assertEqual(client.get("/api/v1/optimizations").json()["optimizations"][0]["status"], "cancelled")
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["report", "--optimization-id", "latest"]), 0)
+            with redirect_stderr(io.StringIO()) as log:
+                self.assertEqual(main(["report", "--optimization-id", "opt-gone"]), 2)
+                self.assertIn("opt-gone", log.getvalue())
+                self.assertNotIn("Traceback", log.getvalue())
+            self.assertFalse((self.root / ".optimizations" / "opt-gone").exists())
+
+    def test_strategy_and_monitor_extension_points(self):
+        def choose(cfg, analysis, budgets):
+            self.assertTrue(analysis["monitor_results"]["sample"]["enabled"])
+            return {"policy": "cpu_lru", "cpu_kv_blocks": budgets[0]}, "custom"
+        def evaluate(pairs, threshold):
+            self.assertTrue(pairs[0]["candidate"]["monitor_results"]["sample"]["enabled"])
+            return "stop", "custom_stop", []
+        with patch.dict(monitors), patch.dict(strategies):
+            register_monitor("sample", lambda analysis: {"enabled": True})
+            register_strategy("custom", choose, evaluate)
+            path = optimize(self.config, self.root, runner=self.fixture, monitors=["sample"], strategy="custom")
+            self.assertEqual(read_json(path)["stop_reason"], "custom_stop")
+
+    def test_unified_cpu_decision_blocks_tuning(self):
+        result = propose({}, {"decision_record": {"final_decision": {"decision": "defer_for_cpu_contention"}},
+                              "kv_monitoring": {"next_detection": {"cache_config_patch": {}}}}, [72])
+        self.assertEqual(result, (None, "repeat_with_host_contention_controlled"))
+
+    def test_interrupted_finalized_member_is_reused(self):
+        def crash(out):
+            self.fixture(out)
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            optimize(self.config, self.root, runner=crash, max_runs=1)
+        path = Controller(self.root, self.fixture).resume("latest")
+        state = read_json(path)
+        self.assertEqual(state["stop_reason"], "experiment_budget_reached")
+        self.assertEqual(len(state["runs"]), 1)
+
+    def test_missing_member_report_and_explicit_missing_history(self):
+        path = optimize(self.config, self.root, runner=self.fixture, max_runs=1)
+        run_id = read_json(path)["initial"]["run_id"]
+        (self.root / run_id / "report.html").unlink()
+        html = render(path).read_text(encoding="utf-8")
+        self.assertIn("缺少单次运行报告", html)
+        self.assertNotIn(run_id + "/report.html", html)
+        with self.assertRaisesRegex(FileNotFoundError, "结果目录不存在"):
+            render(self.root / "removed" / "history.json")
+        with self.assertRaisesRegex(FileNotFoundError, "缺少优化记录"):
+            render(self.root / "history.json")
+
+    def test_web_launch_and_cli_status_use_same_checkpoint(self):
+        from app import main as api
+        import threading
+        release = threading.Event()
+        started = threading.Event()
+        def worker(controller, out):
+            started.set()
+            release.wait(timeout=5)
+            self.fixture(out)
+        jobs = Jobs(self.root)
+        with patch("app.main.jobs", jobs), patch("app.main.active_optimizer", None), \
+                patch.object(jobs, "models", return_value=[str(self.root)]), patch.object(Controller, "_launch", worker):
+            client = TestClient(app)
+            body = {"config": self.config, "options": {"max_runs": 1}}
+            response = client.post("/api/v1/optimizations", json=body)
+            self.assertEqual(response.status_code, 202, response.text)
+            task = response.json()["optimization_id"]
+            try:
+                self.assertTrue(started.wait(timeout=3))
+                with redirect_stdout(io.StringIO()) as log:
+                    self.assertEqual(main(["optimize", "--results-dir", str(self.root), "--status", task]), 0)
+                self.assertIn(task, log.getvalue())
+                self.assertEqual(client.post(f"/api/v1/optimizations/{task}/pause").status_code, 202)
+            finally:
+                release.set()
+                api.active_optimizer.thread.join(timeout=5)
+            self.assertEqual(client.get(f"/api/v1/optimizations/{task}").json()["status"], "paused")
+            self.assertEqual(client.post(f"/api/v1/optimizations/{task}/resume").status_code, 202)
+            api.active_optimizer.thread.join(timeout=5)
+            self.assertEqual(client.get(f"/api/v1/optimizations/{task}").json()["stop_reason"], "experiment_budget_reached")

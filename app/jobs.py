@@ -42,13 +42,16 @@ class Jobs:
         root = Path(os.environ.get("TRACEKV_MODEL_ROOT", "/opt/tracekv/models")).resolve()
         return [str(p) for p in sorted(root.iterdir()) if p.is_dir() and (p / "config.json").is_file()] if root.is_dir() else []
 
-    def start(self, config, comparison_id=None, reservation=None, recommendation=None, optimization_id=None):
-        cfg = validate_config(config)
+    def validate_paths(self, cfg):
         if str(Path(cfg["model_path"]).resolve()) not in self.models():
             raise ValueError("Select a model from the configured model root")
         workload_root = (ROOT / "workloads").resolve()
         if not Path(cfg["workload_path"]).is_relative_to(workload_root):
             raise ValueError("Workload must be inside the repository workloads directory")
+
+    def start(self, config, comparison_id=None, reservation=None, recommendation=None, optimization_id=None):
+        cfg = validate_config(config)
+        self.validate_paths(cfg)
         with self.lock:
             if self.reservation is not None and self.reservation != reservation:
                 raise RuntimeError("An automatic comparison owns the experiment queue")

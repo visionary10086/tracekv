@@ -46,6 +46,24 @@
 
 单次实验、多轮对照和优化任务均生成 `report.md` 和可离线查看的 `report.html`。可以用 `python -m tools.report <结果目录>` 从保存的数据重新生成两种报告。手工对照支持在 `PUT /api/v1/comparisons/{comparison_id}/decisions/{profile}` 提交 `{"outcome":"rollback","reason":"保留基线的原因"}`，也支持 `accept`。相同请求可重试。用同一路径的 GET 可读取当时的完整记录。
 
+### 优化任务控制与恢复
+
+在 WSL 中使用项目默认的 `results`，或用 `TRACEKV_RESULTS_DIR` 指定持久化目录。CLI 的 `--results-dir` 优先。需要长期保留的实验请放在持久化目录，WSL 清理临时文件后，旧的 `/tmp` 路径可能失效。
+
+    python -m tools.cli optimize --config configs/smoke-gpu-only.json --max-rounds 2 --max-runs 13 --max-seconds 3600
+    python -m tools.cli optimize --list
+    python -m tools.cli optimize --status latest
+    python -m tools.cli optimize --pause <任务ID>
+    python -m tools.cli optimize --resume <任务ID>
+    python -m tools.cli optimize --cancel <任务ID>
+    python -m tools.cli report --optimization-id latest --include-runs
+
+在另一个终端控制运行中的任务。暂停会等当前实验完成，取消会请求当前进程退出。恢复会验证已记录的实验身份和文件摘要，沿用已保存的重复顺序，跳过已完成的有效实验。已取消和已完成任务为终态。旧版历史支持查看和重建报告，恢复需要第 2 版检查点。`latest` 取最近写入的历史文件。指定 ID 时只查找该任务。
+
+Web 与 CLI 共用结果目录。用 `POST /api/v1/optimizations` 启动，正文示例为 `{"config":{"requests":3},"options":{"max_runs":1}}`。用 `GET /api/v1/optimizations` 列出任务，`GET /api/v1/optimizations/{id}` 读取详情。对该地址追加 `/pause`、`/resume` 或 `/cancel` 并发送 POST 可控制任务。
+
+扩展接口位于 `policy/optimization.py`。在运行控制器的 Python 进程中用 `register_monitor(name, analyze)` 注册监测函数，它接收分析记录，返回可序列化的字典。用 `register_strategy(name, propose, evaluate)` 注册策略。候选函数接收当前配置、含 `monitor_results` 的分析记录和 CPU 块预算列表，返回缓存配置变更与理由。评价函数接收成对实验及收益门槛，返回决定、理由和各轮改善百分比。决定支持 `accept`、`rollback`、`inconclusive` 和 `stop`。选择算法使用 `--strategy` 和 `--monitors`，恢复进程须注册同名实现。新替换算法还需匹配推理后端支持的配置。
+
 ## MVP v0.1 联调接口
 
 已提供统一快照、Linux `/proc` 可用内存采样、vLLM `/metrics` 的 KV 窗口指标适配、演示规则和 FastAPI 两个接口。当前可运行接口见 [MVP v0.1 接口文档](docs/interfaces.md)；下一轮三人联调的数据、目录、时间和验收约定见 [联调接口规范 v0.2](docs/联调接口规范_v0.2.md)（实施协议，部分接口尚未实现）。[模拟快照](contracts/sample_snapshot.json)只用于接口测试。

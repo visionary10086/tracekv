@@ -19,6 +19,7 @@ from policy.interface import evaluate as evaluate_strategy
 from tools.run_experiment import analyze, create_run, execute, load_jsonl, validate_config
 from tools.results import results_root
 from tools.report import report_arguments, report_command
+from tools.optimize import arguments as optimization_arguments
 
 
 def _emit(payload: dict | list, text: str, as_json: bool) -> None:
@@ -216,6 +217,7 @@ def build_parser() -> argparse.ArgumentParser:
     report = _add_common(sub.add_parser("report", help="离线重建报告"))
     report_arguments(report)
     report.set_defaults(func=report_command)
+    optimization_arguments(_add_common(sub.add_parser("optimize", help="启动、暂停、恢复、取消或查看优化任务")))
 
     p_runs = _add_common(sub.add_parser("runs", help="列出历史运行记录"))
     p_runs.add_argument("--status", default=None, help="按状态筛选 (running/completed/failed/interrupted/orphaned)")
@@ -270,6 +272,9 @@ def main(argv: list[str] | None = None) -> int:
         return args.func(args)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except KeyError as exc:
+        print(f"Error: 结果记录缺少字段 {exc}", file=sys.stderr)
         return 2
 
 

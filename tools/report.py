@@ -116,6 +116,8 @@ def optimization_report(folder, state):
 def render(folder, *, include_runs=False):
     folder = Path(folder)
     if folder.name == "history.json":
+        if folder.parent.is_dir() and not folder.is_file():
+            raise FileNotFoundError(f"缺少优化记录 {folder}，请核对结果根目录和任务 ID")
         folder = folder.parent
     if not folder.is_dir():
         raise FileNotFoundError(f"结果目录不存在：{folder}。WSL /tmp 中的实验可能已清理，请检查 --results-dir 和任务 ID")
@@ -124,8 +126,10 @@ def render(folder, *, include_runs=False):
         if not path.is_file():
             raise FileNotFoundError(f"缺少结果文件 {path}，请检查实验状态和结果目录")
         return json.loads(path.read_text(encoding="utf-8"))
-    if (folder / "history.json").is_file():
+    if (folder / "history.json").is_file() or folder.parent.name == ".optimizations":
         state = read("history.json")
+        if not isinstance(state, dict) or not {"optimization_id", "runs", "rounds", "best_config"} <= state.keys():
+            raise ValueError(f"优化记录不完整：{folder / 'history.json'}")
         if include_runs:
             root = folder.resolve().parent.parent
             for run in state["runs"]:
@@ -133,6 +137,9 @@ def render(folder, *, include_runs=False):
                 if member.is_symlink() or member.resolve().parent != root:
                     raise ValueError("Invalid member run path")
                 if (member / "analysis.json").is_file() and (member / "manifest.json").is_file():
+                    meta = json.loads((member / "manifest.json").read_text(encoding="utf-8"))
+                    if meta.get("run_id") != member.name or meta.get("optimization_id") != state["optimization_id"]:
+                        raise ValueError(f"实验不属于此优化任务：{member.name}")
                     render(member)
         optimization_report(folder, state)
     else:

@@ -268,6 +268,7 @@ def execute(out, cfg):
     server = None
     collector = None
     lease = PortLease(cfg["port"])
+    gpu_lease = PortLease("managed-gpu")
     sampling_enabled = cfg["trace_profile"] != "off"
 
     def cancel(*_):
@@ -302,6 +303,7 @@ def execute(out, cfg):
     log = None
     try:
         lease.acquire(out.name)
+        gpu_lease.acquire(out.name)
         if cfg["trace_profile"] == "ebpf" and not capability()["can_attempt"]:
             raise RuntimeError("eBPF required: " + capability()["reason"])
         if stop.is_set():
@@ -526,6 +528,7 @@ def execute(out, cfg):
         try:
             analyze(out)
         finally:
+            gpu_lease.release()
             lease.release()
     return 0 if manifest["status"] == "completed" else 2
 
