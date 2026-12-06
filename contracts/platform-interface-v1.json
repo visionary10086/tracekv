@@ -8,6 +8,9 @@
     "summary": "GET /api/v1/runs/{run_id}/telemetry",
     "batch": "GET /api/v1/runs/{run_id}/telemetry/{source}/batches/{batch_id}",
     "reanalyze": "POST /api/v1/runs/{run_id}/analyze",
+    "run_decision": "GET /api/v1/runs/{run_id}/decision",
+    "comparison_decision": "GET /api/v1/comparisons/{comparison_id}/decision",
+    "recommendation_detail": "GET /api/v1/recommendations/{recommendation_id}",
     "monitoring_strategies": "GET /api/v1/monitoring/strategies"
   },
   "guide_url": "/api/v1/interfaces/guide",
@@ -27,7 +30,12 @@
               "default": "gpu_only",
               "enum": [
                 "gpu_only",
-                "cpu_lru"
+                "cpu_lru",
+                "cpu_fifo",
+                "cpu_lfu",
+                "cpu_clock",
+                "cpu_sieve",
+                "cpu_random"
               ],
               "title": "Policy",
               "type": "string"
@@ -73,6 +81,19 @@
           "minimum": 1,
           "title": "Candidate Cpu Kv Blocks",
           "type": "integer"
+        },
+        "diagnosis": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Diagnosis"
         }
       },
       "required": [
@@ -663,7 +684,12 @@
               "default": "gpu_only",
               "enum": [
                 "gpu_only",
-                "cpu_lru"
+                "cpu_lru",
+                "cpu_fifo",
+                "cpu_lfu",
+                "cpu_clock",
+                "cpu_sieve",
+                "cpu_random"
               ],
               "title": "Policy",
               "type": "string"
@@ -710,7 +736,12 @@
         "strategy_id": {
           "enum": [
             "gpu_only",
-            "cpu_lru"
+            "cpu_lru",
+            "cpu_fifo",
+            "cpu_lfu",
+            "cpu_clock",
+            "cpu_sieve",
+            "cpu_random"
           ],
           "title": "Strategy Id",
           "type": "string"
@@ -948,6 +979,131 @@
           "title": "CustomRule",
           "type": "object"
         },
+        "DetectorRule": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "pattern": "^[a-z][a-z0-9_]{0,63}$",
+              "title": "Id",
+              "type": "string"
+            },
+            "name": {
+              "maxLength": 120,
+              "minLength": 1,
+              "title": "Name",
+              "type": "string"
+            },
+            "algorithm": {
+              "enum": [
+                "sma",
+                "ewma",
+                "mad",
+                "cusum",
+                "m_of_n"
+              ],
+              "title": "Algorithm",
+              "type": "string"
+            },
+            "series": {
+              "enum": [
+                "kv_usage",
+                "prefix_hit_ratio",
+                "waiting_requests",
+                "host_available_mb",
+                "ttft_ms",
+                "reload_ms"
+              ],
+              "title": "Series",
+              "type": "string"
+            },
+            "threshold": {
+              "exclusiveMinimum": 0,
+              "title": "Threshold",
+              "type": "number"
+            },
+            "direction": {
+              "default": "high",
+              "enum": [
+                "high",
+                "low"
+              ],
+              "title": "Direction",
+              "type": "string"
+            },
+            "window": {
+              "default": 8,
+              "maximum": 10000,
+              "minimum": 2,
+              "title": "Window",
+              "type": "integer"
+            },
+            "warmup": {
+              "default": 8,
+              "maximum": 10000,
+              "minimum": 2,
+              "title": "Warmup",
+              "type": "integer"
+            },
+            "alpha": {
+              "default": 0.3,
+              "exclusiveMinimum": 0,
+              "maximum": 1,
+              "title": "Alpha",
+              "type": "number"
+            },
+            "drift": {
+              "default": 0.01,
+              "minimum": 0,
+              "title": "Drift",
+              "type": "number"
+            },
+            "min_scale": {
+              "default": 1e-06,
+              "exclusiveMinimum": 0,
+              "title": "Min Scale",
+              "type": "number"
+            },
+            "breaches": {
+              "default": 3,
+              "minimum": 1,
+              "title": "Breaches",
+              "type": "integer"
+            },
+            "max_gap_ms": {
+              "anyOf": [
+                {
+                  "maximum": 3600000,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Max Gap Ms"
+            },
+            "next_action": {
+              "default": "observe",
+              "enum": [
+                "observe",
+                "compare_cpu_lru",
+                "compare_gpu_only"
+              ],
+              "title": "Next Action",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "algorithm",
+            "series",
+            "threshold"
+          ],
+          "title": "DetectorRule",
+          "type": "object"
+        },
         "Thresholds": {
           "additionalProperties": false,
           "properties": {
@@ -1047,6 +1203,14 @@
           "title": "Custom Rules",
           "type": "array"
         },
+        "detectors": {
+          "items": {
+            "$ref": "#/$defs/DetectorRule"
+          },
+          "maxItems": 20,
+          "title": "Detectors",
+          "type": "array"
+        },
         "combinations": {
           "items": {
             "$ref": "#/$defs/Combination"
@@ -1064,6 +1228,328 @@
         }
       },
       "title": "MonitoringProfile",
+      "type": "object"
+    },
+    "decision_record": {
+      "$defs": {
+        "ConfigDiffItem": {
+          "additionalProperties": false,
+          "properties": {
+            "field": {
+              "title": "Field",
+              "type": "string"
+            },
+            "label": {
+              "title": "Label",
+              "type": "string"
+            },
+            "baseline": {
+              "default": null,
+              "title": "Baseline"
+            },
+            "current": {
+              "default": null,
+              "title": "Current"
+            },
+            "changed": {
+              "title": "Changed",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "field",
+            "label",
+            "changed"
+          ],
+          "title": "ConfigDiffItem",
+          "type": "object"
+        },
+        "DecisionConclusion": {
+          "additionalProperties": false,
+          "properties": {
+            "decision": {
+              "title": "Decision",
+              "type": "string"
+            },
+            "label": {
+              "title": "Label",
+              "type": "string"
+            },
+            "summary": {
+              "title": "Summary",
+              "type": "string"
+            },
+            "next_action": {
+              "title": "Next Action",
+              "type": "string"
+            },
+            "apply_mode": {
+              "default": "next_run",
+              "enum": [
+                "next_run",
+                "none"
+              ],
+              "title": "Apply Mode",
+              "type": "string"
+            },
+            "recommended_next_config": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Recommended Next Config"
+            },
+            "requires_comparison": {
+              "default": true,
+              "title": "Requires Comparison",
+              "type": "boolean"
+            },
+            "causality_established": {
+              "const": false,
+              "default": false,
+              "title": "Causality Established",
+              "type": "boolean"
+            },
+            "comparability_ok": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Comparability Ok"
+            },
+            "reasons": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Reasons",
+              "type": "array"
+            }
+          },
+          "required": [
+            "decision",
+            "label",
+            "summary",
+            "next_action"
+          ],
+          "title": "DecisionConclusion",
+          "type": "object"
+        },
+        "MetricDeltaItem": {
+          "additionalProperties": false,
+          "properties": {
+            "metric": {
+              "title": "Metric",
+              "type": "string"
+            },
+            "label": {
+              "title": "Label",
+              "type": "string"
+            },
+            "unit": {
+              "title": "Unit",
+              "type": "string"
+            },
+            "baseline": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Baseline"
+            },
+            "current": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Current"
+            },
+            "delta": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Delta"
+            },
+            "relative_change_pct": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Relative Change Pct"
+            },
+            "better_direction": {
+              "default": "neutral",
+              "enum": [
+                "lower",
+                "higher",
+                "neutral"
+              ],
+              "title": "Better Direction",
+              "type": "string"
+            },
+            "scope": {
+              "default": "run",
+              "title": "Scope",
+              "type": "string"
+            }
+          },
+          "required": [
+            "metric",
+            "label",
+            "unit"
+          ],
+          "title": "MetricDeltaItem",
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": "1.0",
+          "default": "1.0",
+          "title": "Schema Version",
+          "type": "string"
+        },
+        "record_kind": {
+          "enum": [
+            "run",
+            "comparison",
+            "advice_preview"
+          ],
+          "title": "Record Kind",
+          "type": "string"
+        },
+        "record_id": {
+          "title": "Record Id",
+          "type": "string"
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Run Id"
+        },
+        "comparison_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Comparison Id"
+        },
+        "recommendation_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Recommendation Id"
+        },
+        "created_at_utc": {
+          "title": "Created At Utc",
+          "type": "string"
+        },
+        "strategy_id": {
+          "title": "Strategy Id",
+          "type": "string"
+        },
+        "strategy_name": {
+          "title": "Strategy Name",
+          "type": "string"
+        },
+        "effective_params": {
+          "additionalProperties": true,
+          "title": "Effective Params",
+          "type": "object"
+        },
+        "candidate_reasons": {
+          "additionalProperties": true,
+          "title": "Candidate Reasons",
+          "type": "object"
+        },
+        "config_diff": {
+          "items": {
+            "$ref": "#/$defs/ConfigDiffItem"
+          },
+          "title": "Config Diff",
+          "type": "array"
+        },
+        "next_config_diff": {
+          "items": {
+            "$ref": "#/$defs/ConfigDiffItem"
+          },
+          "title": "Next Config Diff",
+          "type": "array"
+        },
+        "metric_changes": {
+          "items": {
+            "$ref": "#/$defs/MetricDeltaItem"
+          },
+          "title": "Metric Changes",
+          "type": "array"
+        },
+        "final_decision": {
+          "$ref": "#/$defs/DecisionConclusion"
+        }
+      },
+      "required": [
+        "record_kind",
+        "record_id",
+        "created_at_utc",
+        "strategy_id",
+        "strategy_name",
+        "effective_params",
+        "candidate_reasons",
+        "config_diff",
+        "metric_changes",
+        "final_decision"
+      ],
+      "title": "DecisionRecord",
       "type": "object"
     }
   },

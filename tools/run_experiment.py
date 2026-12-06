@@ -23,6 +23,7 @@ from tools.slo import evaluate as evaluate_slo
 from collector.correlator import diagnose_system_bottlenecks
 from contracts.schema import utc_now
 from contracts.monitoring import MonitoringProfile
+from contracts.cache import CPU_POLICIES
 from tools.benchmark import get_resource, load_cases, request_one, summarize
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -86,10 +87,10 @@ def validate_config(config):
         value = cfg[key]
         if value is not None and (isinstance(value, bool) or not isinstance(value, (int,float)) or not math.isfinite(value) or value <= 0):
             raise ValueError(key + " must be a positive finite number or null")
-    if cfg["policy"] not in ("gpu_only", "cpu_lru"):
-        raise ValueError("policy must be gpu_only or cpu_lru")
+    if cfg["policy"] != "gpu_only" and cfg["policy"] not in CPU_POLICIES:
+        raise ValueError("Unknown cache policy")
     if (cfg["policy"] == "gpu_only") != (cfg["cpu_kv_blocks"] == 0):
-        raise ValueError("gpu_only requires zero CPU blocks; cpu_lru requires positive CPU blocks")
+        raise ValueError("gpu_only requires zero CPU blocks; CPU cache policies require positive CPU blocks")
     for key in ("served_name", "vllm_version", "model_path", "workload_path"):
         if not isinstance(cfg[key], str) or not cfg[key].strip():
             raise ValueError(key + " must be a nonempty string")
@@ -372,8 +373,10 @@ def execute(out, cfg):
                    "--max-model-len", str(cfg["max_model_len"]), "--max-num-seqs", str(cfg["max_num_seqs"]),
                    "--num-gpu-blocks-override", str(cfg["gpu_kv_blocks"]), "--enforce-eager",
                    "--out", str(out / "server")]
-        if cfg["policy"] == "cpu_lru":
-            command += ["--cpu-kv-blocks", str(cfg["cpu_kv_blocks"])]
+        if cfg["policy"] in CPU_POLICIES:
+            command += ["--cpu-kv-blocks", str(cfg["cpu_kv_blocks"]),
+                        "--cpu-eviction-policy", CPU_POLICIES[cfg["policy"]],
+                        "--cache-policy-seed", str(cfg["seed"])]
         manifest["server_command"] = command
         env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
                    VLLM_NO_USAGE_STATS="1", DO_NOT_TRACK="1", OMP_NUM_THREADS="4", TRACEKV_RUN_ID=out.name,

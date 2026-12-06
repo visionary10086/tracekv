@@ -8,6 +8,7 @@ import statistics
 import threading
 from uuid import uuid4
 from contracts.schema import utc_now
+from contracts.cache import CPU_POLICIES
 from app.runtime import identity, alive
 from app.collectors import capability
 from tools.run_experiment import validate_config, write_json, load_jsonl, analyze
@@ -20,7 +21,7 @@ def validate_request(data):
     base = validate_config(data.get("base_config",{}))
     policies = data.get("policies",["gpu_only","cpu_lru"])
     traces = data.get("trace_profiles",["off","sampling"])
-    for values, valid, name in ((policies,{"gpu_only","cpu_lru"},"policies"),(traces,{"off","sampling","ebpf"},"trace_profiles")):
+    for values, valid, name in ((policies,{"gpu_only", *CPU_POLICIES},"policies"),(traces,{"off","sampling","ebpf"},"trace_profiles")):
         if not isinstance(values,list) or not values or len(set(values))!=len(values) or any(v not in valid for v in values):
             raise ValueError("Invalid unique "+name)
     repetitions = data.get("repetitions",3)
@@ -94,7 +95,7 @@ def summarize_comparison(folder, result_root):
         cell["recorded_requests_in_completed_rounds"]=sum(s["requests"] for s in completed)
         cell["comparison_result"]="baseline" if cell["policy"]=="gpu_only" else "insufficient_data"
     for key,cell in cells.items():
-        if cell["policy"]=="cpu_lru":
+        if cell["policy"] in CPU_POLICIES:
             baseline=cells.get("gpu_only/"+cell["trace_profile"])
             consistency=[]
             for m in cell["members"]:
@@ -142,14 +143,14 @@ def summarize_comparison(folder, result_root):
              "limitations":["Results below the sample/round gate remain insufficient_data.",
                             "Per-round P95 values are compared descriptively, not averaged to claim a pooled request P95.",
                             "off disables platform sampling/eBPF; request logging and offload event hooks remain common instrumentation.",
-                            "CPU LRU uses additional CPU capacity; fixed GPU budget does not mean equal total memory resources.",
+                            "CPU cache policies use additional CPU capacity; fixed GPU budget does not mean equal total memory resources.",
                             "No significance test or causal attribution is implied.",
                             "SLO goodput and TTFT are reported separately; the decision label uses the declared E2E-P95 observation rule."]}
     from app.decisions import build_comparison_decision_record, write_decision_record, render_decision_markdown
     source_sets["clean_worktree"]={"consistent":bool(run_info) and all(m["identities"].get("git_worktree_dirty") is False for m in run_info)}
     if any(not check["consistent"] for check in source_sets.values()):
         for cell in cells.values():
-            if cell["policy"]=="cpu_lru":
+            if cell["policy"] in CPU_POLICIES:
                 cell["comparison_result"]="incomparable_or_unverified_identity"
     decision_record=build_comparison_decision_record(manifest,summary)
     summary["decision_record"]=decision_record
@@ -219,7 +220,7 @@ class Comparisons:
                 if self.stop_event.is_set():
                     break
                 cfg=dict(manifest["config"]["base_config"],policy=member["policy"],trace_profile=member["trace_profile"],
-                         cpu_kv_blocks=manifest["config"]["cpu_kv_blocks"] if member["policy"]=="cpu_lru" else 0)
+                         cpu_kv_blocks=manifest["config"]["cpu_kv_blocks"] if member["policy"] in CPU_POLICIES else 0)
                 try:
                     run=self.jobs.start(cfg,comparison_id=manifest["comparison_id"],reservation=manifest["comparison_id"])
                     member.update(run_id=run["run_id"],status="running")

@@ -77,7 +77,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8010
 
 | 方法与路径 | 输入 | 返回 |
 | --- | --- | --- |
-| GET /api/v1/strategies | 无 | 可执行策略 gpu_only、cpu_lru，及 apply_modes |
+| GET /api/v1/strategies | 无 | gpu_only 及 CPU LRU/FIFO/LFU/CLOCK/SIEVE/Random 策略，及 apply_modes |
 | GET /api/v1/monitoring/strategies | 无 | KV 监测规则、论文来源、默认配置与自定义条件 schema |
 | POST /api/v1/strategies/evaluate | interface_version、snapshot、current_config、candidate_cpu_kv_blocks | strategy_id、config_patch、reason_codes、evidence、limitations、apply_mode=next_run |
 | POST /api/v1/runs | 实验配置 | 新 run_id 与实际配置清单 |

@@ -1,0 +1,35 @@
+{
+  "base_config": {
+    "model_path": "/opt/tracekv/models/qwen2.5-0.5b-instruct",
+    "workload_path": "workloads/kv-reuse-pressure.jsonl",
+    "policy": "gpu_only",
+    "cpu_kv_blocks": 0,
+    "gpu_kv_blocks": 33,
+    "requests": 10,
+    "warmup": 0,
+    "concurrency": 1,
+    "max_tokens": 24,
+    "max_model_len": 512,
+    "max_num_seqs": 1,
+    "sample_interval_ms": 250,
+    "seed": 42,
+    "monitoring_profile": {
+      "detectors": [
+        {"id": "sma_usage", "name": "SMA 平滑占用", "algorithm": "sma", "series": "kv_usage", "threshold": 0.85, "window": 8, "warmup": 4},
+        {"id": "ewma_usage", "name": "EWMA 平滑占用", "algorithm": "ewma", "series": "kv_usage", "threshold": 0.85, "window": 8, "warmup": 4, "alpha": 0.3},
+        {"id": "mad_ttft", "name": "MAD 首 token 异常", "algorithm": "mad", "series": "ttft_ms", "threshold": 3.5, "window": 5, "warmup": 3},
+        {"id": "cusum_reload", "name": "CUSUM 回读变化", "algorithm": "cusum", "series": "reload_ms", "threshold": 10, "window": 8, "warmup": 3, "drift": 0.5},
+        {"id": "voting_usage", "name": "M-of-N 持续占用", "algorithm": "m_of_n", "series": "kv_usage", "threshold": 0.85, "window": 5, "warmup": 3, "breaches": 3}
+      ],
+      "combinations": [
+        {"id": "smoothed_pressure", "name": "双重平滑压力", "mode": "all", "rules": ["sma_usage", "ewma_usage"], "next_action": "compare_cpu_lru"},
+        {"id": "latency_change", "name": "延迟变化调查", "mode": "any", "rules": ["mad_ttft", "cusum_reload"], "next_action": "observe"}
+      ]
+    }
+  },
+  "policies": ["gpu_only", "cpu_fifo", "cpu_lru", "cpu_lfu", "cpu_clock", "cpu_sieve", "cpu_random"],
+  "trace_profiles": ["sampling"],
+  "repetitions": 1,
+  "cpu_kv_blocks": 72,
+  "order_seed": 42
+}

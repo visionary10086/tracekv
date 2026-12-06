@@ -1,10 +1,16 @@
 """Executable next-run recommendations, preserving GPU capacity and evidence."""
 from contracts.platform import StrategyRequest
 from contracts.schema import utc_now, validate_snapshot
+from contracts.cache import CPU_POLICIES
 
 STRATEGIES = [
     {"id": "gpu_only", "name": "GPU-only", "description": "KV 保留在 GPU；CPU 块预算为 0。", "available": True},
     {"id": "cpu_lru", "name": "CPU LRU", "description": "使用 vLLM 原生 CPU 卸载与 LRU；需要正 CPU 块预算。", "available": True},
+]
+STRATEGIES += [
+    {"id": policy, "name": "CPU " + algorithm.upper(),
+     "description": "固定 CPU 块预算，按 " + algorithm.upper() + " 替换可淘汰块。", "available": True}
+    for policy, algorithm in CPU_POLICIES.items() if policy != "cpu_lru"
 ]
 
 
@@ -26,7 +32,7 @@ def evaluate(request: StrategyRequest):
         }
     codes = ["KEEP_BASELINE"]
     reason = "当前观测不足以证明更换缓存策略有益，保留当前配置。"
-    if current["policy"] == "cpu_lru" and memory is not None and memory < 1024:
+    if current["policy"] in CPU_POLICIES and memory is not None and memory < 1024:
         candidate.update(policy="gpu_only", cpu_kv_blocks=0)
         codes = ["HOST_MEMORY_LOW", "COMPARE_WITHOUT_CPU_OFFLOAD"]
         reason = "整机可用内存低于 1024 MB，建议下一轮对照关闭 CPU 卸载；尚不能归因于 KV。"

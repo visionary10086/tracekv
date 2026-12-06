@@ -1,0 +1,68 @@
+# 缓存替换与时序检测算法
+
+本版缓存路径支持 FIFO、LRU、LFU、CLOCK、SIEVE 和固定种子 Random。检测支持 SMA、EWMA、MAD、CUSUM 和 M-of-N。缓存算法通过真实 vLLM 0.11.2 CPU 卸载执行，时序检测复用实验快照、请求和搬运事件。
+
+## 缓存算法
+
+| 配置 policy | 算法 | 语义 |
+| --- | --- | --- |
+| cpu_fifo | FIFO | 按进入 CPU 缓存的顺序选择可淘汰块 |
+| cpu_lru | LRU | 保留原生 vLLM LRU 语义，作为既有基线 |
+| cpu_lfu | LFU | 按完成 CPU 回读次数排序，同频按最近回读时间排序 |
+| cpu_clock | CLOCK | 环形槽位与访问位，插入置位，扫描时给一次机会 |
+| cpu_sieve | SIEVE | FIFO 队列与访问标记，插入未访问，命中只置位，淘汰时清位并扫描 |
+| cpu_random | Random | 在合法候选中均匀随机选择，种子沿用实验 seed |
+
+所有策略都跳过写入未完成或引用计数非零的块。候选不足时返回等待，保留现有缓存。块分配、读写引用保护和传输仍由原生管理器执行，写入失败后清理新增策略元数据。淘汰日志保存算法、淘汰数量及缓存键哈希。
+
+LFU、CLOCK 和 SIEVE 的访问事件在完成 CPU 回读时更新。框架的 touch 会在查询和写入准备时重复出现，因此独立计数以完成回读为准。原生 LRU 沿用其原有 touch 和前缀保护顺序。比较结果需要结合这项访问定义解释。
+
+Random 的实现与 Redis 随机淘汰采用相同的均匀选择思路。本项目 LFU 使用精确计数，Redis 则使用采样、概率计数和衰减。两者的参数与性能须分别评估。[Redis 官方淘汰策略](https://redis.io/docs/latest/develop/reference/eviction/)
+
+SIEVE 采用论文的访问标记、延迟提升与快速淘汰思路。论文对象是 Web 缓存，本项目将其用于 CPU KV 块，需要在长前缀、热点变化和扫描负载下验证收益。[NSDI 2024 论文与实现](https://www.usenix.org/conference/nsdi24/presentation/zhang-yazhuo)
+
+当前 Python 实现优先保证逻辑可核查。部分候选扫描、排序及队列删除为 O(n) 或 O(n log n)，大容量高并发场景需单独测量管理开销。
+
+## 检测算法
+
+| algorithm | 计算方式 | 主要参数与阈值单位 |
+| --- | --- | --- |
+| sma | 最近 window 个值的均值，样本数达到 warmup 后检测 | threshold 为原指标单位 |
+| ewma | 首样本初始化，alpha × 当前值 + (1-alpha) × 上次平滑值 | alpha、warmup，threshold 为原指标单位 |
+| mad | 使用之前窗口的中位数与 MAD，计算单侧稳健分数 | threshold 为分数，min_scale 是原指标单位的尺度下限 |
+| cusum | 用 warmup 个样本固定均值，累积 max(0, 上次累计值 + 单侧偏差 - drift) | drift、threshold 均为原指标单位 |
+| m_of_n | 最近 N=window 个有效值中，达到阈值的值至少 M=breaches 个 | threshold 为原指标单位，须完整 N 个样本 |
+
+SMA、EWMA 用于平滑后阈值检测，MAD 用于突变线索，CUSUM 用于持续均值变化。direction 支持 high / low。MAD 的尺度使用 max(min_scale, 1.4826×MAD)，恒定基线也能处理。CUSUM 在预热阶段不产生变化结论，随后保持基线，直到数据中断或范围变化触发重置。
+
+实现依据见 [NIST 移动均值](https://itl.nist.gov/div898/software/dataplot/refman1/auxillar/movecont.htm)、[NIST EWMA](https://www.itl.nist.gov/div898/handbook/pmc/section3/pmc314.htm)、[NIST 异常值检测](https://www.itl.nist.gov/div898/handbook/eda/section3/eda35h.htm) 和 [NIST CUSUM](https://www.itl.nist.gov/div898/handbook/pmc/section3/pmc313.htm)。
+
+M-of-N 是本版补充的工业告警方法，CloudWatch 用 DatapointsToAlarm 与 EvaluationPeriods 配置它。本实现采用完整有效窗口，缺失时重新预热。[CloudWatch M-of-N 说明](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/alarm-evaluation.html)
+
+## 配置和组合
+
+实验 monitoring_profile.detectors 可以单独配置任意检测器，并在 combinations 中引用其 id，继续使用 all / any。每个检测器支持独立窗口、阈值、预热、方向和下一轮动作。
+
+```json
+{
+  "detectors": [
+    {"id": "usage_ewma", "name": "占用平滑", "algorithm": "ewma", "series": "kv_usage", "threshold": 0.85, "window": 8, "warmup": 4, "alpha": 0.3}
+  ]
+}
+```
+
+series 可选 kv_usage、prefix_hit_ratio、waiting_requests、host_available_mb、ttft_ms、reload_ms。前三项取自单标签 vLLM 快照，内存为整机指标。TTFT 按请求结束时间排序，回读按完成观察时间排序，属于事件序列。采样序列默认超过三倍采样间隔则重置，事件序列可用 max_gap_ms 指定间断上限。
+
+缺失、NaN、标签变化和采样中断都会重新预热。正式测量外与显式 synthetic 数据被排除。结果保存窗口内触发次数、最后状态和最近 200 个点，完整输入仍在原始文件中。报告中的 status 表示本窗口是否出现过触发，final_status 表示末尾是否仍触发或缺少证据。组合表达同一测量窗口的联合线索。
+
+Web 工作台可以选择各 CPU 缓存算法，并多选自动对照的算法；检测器通过监测 JSON 配置。CLI 使用相同的契约、分析入口和统一决策记录。
+
+## 运行对照
+
+[configs/algorithm-comparison.json](../configs/algorithm-comparison.json) 包含 GPU-only、六种 CPU 缓存算法、五种检测器和两个组合。将 model_path 改为本地模型路径后运行。
+
+```bash
+python -m tools.cli compare --config configs/algorithm-comparison.json --json
+```
+
+默认每组一轮、每轮 10 次请求，用于验证请求、淘汰、回读与报告链路。性能评估应将 repetitions 设为至少 3、requests 设为至少 100，固定模型、GPU/CPU 块预算、工作负载和采样周期。小样本规则触发本身不能证明性能收益。

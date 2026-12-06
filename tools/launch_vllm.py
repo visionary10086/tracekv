@@ -10,13 +10,15 @@ import sys
 from datetime import datetime, timezone
 
 
-def cpu_lru_config(cpu_blocks, output):
+def cpu_lru_config(cpu_blocks, output, eviction_policy="lru", seed=0):
     return {
         "kv_connector": "OffloadingConnector",
         "kv_role": "kv_both",
         "kv_connector_extra_config": {
             "num_cpu_blocks": cpu_blocks,
             "eviction_policy": "lru",
+            "tracekv_eviction_policy": eviction_policy,
+            "tracekv_seed": seed,
             "spec_name": "TraceKVCPUOffloadingSpec",
             "spec_module_path": "tracekv_offload",
             "trace_dir": str(output.resolve()),
@@ -36,6 +38,8 @@ def main():
     parser.add_argument("--max-num-seqs", type=int, default=4)
     parser.add_argument("--num-gpu-blocks-override", type=int, help="Fix the GPU KV block budget for an experiment")
     parser.add_argument("--cpu-kv-blocks", type=int, help="Enable traced CPU KV offloading with this LRU block budget")
+    parser.add_argument("--cpu-eviction-policy", choices=("fifo", "lru", "lfu", "clock", "sieve", "random"), default="lru")
+    parser.add_argument("--cache-policy-seed", type=int, default=0)
     parser.add_argument("--enforce-eager", action="store_true", help="Avoid CUDA graph capture for initial low-memory checks")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
@@ -48,6 +52,10 @@ def main():
         parser.error("KV block budgets must be positive")
     if args.cpu_kv_blocks is not None and args.expected_version != "0.11.2":
         parser.error("Traced CPU LRU requires vLLM 0.11.2")
+    if args.cpu_kv_blocks is None and args.cpu_eviction_policy != "lru":
+        parser.error("--cpu-eviction-policy requires --cpu-kv-blocks")
+    if not 0 <= args.cache_policy_seed <= 2147483647:
+        parser.error("--cache-policy-seed must be a nonnegative 32-bit integer")
     if not Path(args.model).is_dir() and not args.revision:
         parser.error("Remote model requires --revision; alternatively provide a local model directory")
     version = importlib.metadata.version("vllm")
@@ -68,9 +76,9 @@ def main():
     env = None
     if args.cpu_kv_blocks is not None:
         command += ["--enable-prefix-caching", "--kv-transfer-config",
-                    json.dumps(cpu_lru_config(args.cpu_kv_blocks, args.out))]
+                    json.dumps(cpu_lru_config(args.cpu_kv_blocks, args.out, args.cpu_eviction_policy, args.cache_policy_seed))]
         env = os.environ.copy()
-        python_paths = [str(Path(__file__).resolve().parent)]
+        python_paths = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
         if env.get("PYTHONPATH"):
             python_paths.append(env["PYTHONPATH"])
         env["PYTHONPATH"] = os.pathsep.join(python_paths)

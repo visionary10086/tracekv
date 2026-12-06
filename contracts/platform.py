@@ -1,6 +1,7 @@
 """Versioned, strict contracts for cache-policy and collector integration."""
 from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, model_validator
+from contracts.cache import CachePolicy
 
 Count = Annotated[StrictInt, Field(ge=0)]
 Positive = Annotated[StrictInt, Field(gt=0)]
@@ -12,14 +13,14 @@ class Contract(BaseModel):
 
 
 class StrategyConfig(Contract):
-    policy: Literal["gpu_only", "cpu_lru"] = "gpu_only"
+    policy: CachePolicy = "gpu_only"
     gpu_kv_blocks: Annotated[StrictInt, Field(ge=1, le=100000)] = 64
     cpu_kv_blocks: Annotated[StrictInt, Field(ge=0, le=100000)] = 0
 
     @model_validator(mode="after")
     def budgets(self):
         if (self.policy == "gpu_only") != (self.cpu_kv_blocks == 0):
-            raise ValueError("gpu_only requires CPU blocks=0; cpu_lru requires CPU blocks>0")
+            raise ValueError("gpu_only requires CPU blocks=0; CPU policies require CPU blocks>0")
         return self
 
 
@@ -139,7 +140,7 @@ class StrategyAdvice(Contract):
     run_id: StrictStr
     created_at_utc: StrictStr
     apply_mode: Literal["next_run"]
-    strategy_id: Literal["gpu_only", "cpu_lru"]
+    strategy_id: CachePolicy
     config_patch: StrategyConfig
     reason: StrictStr
     reason_codes: list[StrictStr]

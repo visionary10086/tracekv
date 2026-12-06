@@ -1,0 +1,229 @@
+"""Known sequences, protected native blocks, and causal detector regression cases."""
+import importlib.util
+import json
+from pathlib import Path
+import unittest
+import tempfile
+
+from pydantic import ValidationError
+from contracts.monitoring import DetectorRule, MonitoringProfile
+from contracts.platform import StrategyConfig
+from contracts.cache import CPU_POLICIES
+from policy.replacement import ALGORITHMS, ReplacementPolicy
+from policy.detectors import Detector, evaluate_series
+from policy.monitoring import evaluate
+
+
+class ReplacementTests(unittest.TestCase):
+    def test_fifo_keeps_insertion_order_and_lru_tracks_hits(self):
+        for algorithm, expected in (("fifo", "A"), ("lru", "B"), ("lfu", "B")):
+            with self.subTest(algorithm=algorithm):
+                policy = ReplacementPolicy(algorithm)
+                policy.insert("A")
+                policy.insert("B")
+                policy.access(["A", "A"])
+                self.assertEqual(policy.victims({"A", "B"}, 1), [expected])
+
+    def test_clock_and_sieve_have_distinct_admission_bits(self):
+        clock, sieve = ReplacementPolicy("clock"), ReplacementPolicy("sieve")
+        for policy in (clock, sieve):
+            for key in "ABC":
+                policy.insert(key)
+            policy.access(["A"])
+        self.assertEqual(clock.victims(set("ABC"), 1), ["A"])
+        self.assertEqual(sieve.victims(set("ABC"), 1), ["B"])
+        for policy in (clock, sieve):
+            policy.remove("A")
+            policy.insert("D")
+            self.assertEqual(set(policy.entries), set("BCD"))
+
+    def test_protected_blocks_and_failed_selection_leave_metadata_intact(self):
+        for algorithm in ALGORITHMS:
+            with self.subTest(algorithm=algorithm):
+                policy = ReplacementPolicy(algorithm)
+                for key in "ABC":
+                    policy.insert(key)
+                before = (policy.hand, [entry.visited for entry in policy.entries.values()])
+                self.assertIsNone(policy.victims({"C"}, 2))
+                self.assertEqual(before, (policy.hand, [entry.visited for entry in policy.entries.values()]))
+                self.assertEqual(policy.victims({"C"}, 1), ["C"])
+                self.assertEqual(policy.victims(set(), 0), [])
+
+    def test_clock_batch_slots_and_sieve_hand_survive_removals(self):
+        for algorithm in ("clock", "sieve"):
+            policy = ReplacementPolicy(algorithm)
+            for key in range(4):
+                policy.insert(key)
+            victims = policy.victims(set(range(4)), 3)
+            for key in victims:
+                policy.remove(key)
+            for key in range(4, 7):
+                policy.insert(key)
+            selected = policy.victims(set(policy.entries), 4)
+            self.assertEqual(len(set(selected)), 4)
+            for key in selected:
+                policy.remove(key)
+            policy.insert(8)
+            self.assertEqual(policy.victims({8}, 1), [8])
+
+    def test_all_cache_ids_preserve_budget_validation(self):
+        for algorithm in ALGORITHMS:
+            policy = "cpu_" + algorithm
+            self.assertEqual(StrategyConfig(policy=policy, cpu_kv_blocks=72).policy, policy)
+            with self.assertRaises(ValidationError):
+                StrategyConfig(policy=policy, cpu_kv_blocks=0)
+
+    def test_random_is_seeded_and_only_selects_eligible_blocks(self):
+        policies = [ReplacementPolicy("random", seed=42) for _ in range(2)]
+        for policy in policies:
+            for key in range(20):
+                policy.insert(key)
+        self.assertEqual(policies[0].victims(set(range(20)), 5), policies[1].victims(set(range(20)), 5))
+        self.assertEqual(policies[0].victims({17}, 1), [17])
+
+    def test_lfu_batch_completion_ties_do_not_depend_on_set_iteration(self):
+        results = []
+        for keys in (["A", "B"], ["B", "A"]):
+            policy = ReplacementPolicy("lfu")
+            policy.insert("A")
+            policy.insert("B")
+            policy.access(keys)
+            results.append(policy.victims({"A", "B"}, 1))
+        self.assertEqual(results, [["A"], ["A"]])
+
+class DetectorTests(unittest.TestCase):
+    def rule(self, algorithm, **kwargs):
+        config = dict(id="test", name="检测", algorithm=algorithm, series="kv_usage",
+                      threshold=.5, window=4, warmup=3, breaches=2)
+        config.update(kwargs)
+        return DetectorRule(**config)
+
+    def test_sma_and_ewma_values_and_warmup(self):
+        sma = Detector(self.rule("sma", window=3, warmup=3))
+        self.assertEqual(sma.update(0)["status"], "insufficient_data")
+        sma.update(0)
+        self.assertAlmostEqual(sma.update(1)["score"], 1 / 3)
+        self.assertAlmostEqual(sma.update(1)["score"], 2 / 3)
+        ewma = Detector(self.rule("ewma", alpha=.5, warmup=2))
+        ewma.update(0)
+        self.assertEqual(ewma.update(1)["score"], .5)
+        self.assertEqual(ewma.update(1)["score"], .75)
+
+    def test_mad_uses_previous_baseline_and_handles_constant_values(self):
+        detector = Detector(self.rule("mad", threshold=3.5))
+        for value in (1, 1, 1):
+            self.assertEqual(detector.update(value)["status"], "insufficient_data")
+        self.assertEqual(detector.update(1)["status"], "clear")
+        result = detector.update(10)
+        self.assertEqual(result["baseline"], 1)
+        self.assertEqual(result["status"], "triggered")
+        low = Detector(self.rule("mad", threshold=3.5, direction="low"))
+        for value in (10, 10, 10):
+            low.update(value)
+        self.assertEqual(low.update(1)["status"], "triggered")
+
+    def test_cusum_detects_accumulated_shift_and_resets_after_missing(self):
+        detector = Detector(self.rule("cusum", threshold=.5, drift=.1))
+        for value in (1, 1, 1):
+            detector.update(value)
+        self.assertEqual(detector.update(1.3)["status"], "clear")
+        self.assertEqual(detector.update(1.3)["status"], "clear")
+        self.assertEqual(detector.update(1.3)["status"], "triggered")
+        self.assertEqual(detector.update(None)["status"], "insufficient_data")
+        self.assertEqual(detector.update(1)["status"], "insufficient_data")
+
+    def test_m_of_n_requires_complete_window_and_counts_recent_breaches(self):
+        detector = Detector(self.rule("m_of_n", threshold=.8, window=3, warmup=2, breaches=2))
+        self.assertEqual(detector.update(.9)["status"], "insufficient_data")
+        self.assertEqual(detector.update(.1)["status"], "insufficient_data")
+        self.assertEqual(detector.update(.9)["status"], "triggered")
+        self.assertEqual(detector.update(.1)["status"], "clear")
+        detector.update(float("nan"))
+        self.assertEqual(detector.update(.9)["status"], "insufficient_data")
+
+    def test_sampling_gaps_and_label_changes_restart_warmup(self):
+        rule = self.rule("ewma")
+        points = [{"timestamp": index, "value": .9, "scope": "a"} for index in range(3)]
+        points += [{"timestamp": 20, "value": .9, "scope": "a"},
+                   {"timestamp": 21, "value": .9, "scope": "b"}]
+        result = evaluate_series(rule, points, 3)
+        self.assertEqual(result["status"], "triggered")
+        self.assertEqual(result["final_status"], "insufficient_data")
+        self.assertEqual(result["state_resets"], 2)
+
+    def test_invalid_detector_profiles_and_reference_validation(self):
+        for changes in ({"alpha": 0}, {"warmup": 9}, {"threshold": float("inf")},
+                        {"algorithm": "m_of_n", "breaches": 5}, {"series": "arbitrary"}):
+            with self.subTest(changes=changes), self.assertRaises(ValidationError):
+                self.rule("sma", **changes) if "algorithm" not in changes else self.rule(**changes)
+        profile = MonitoringProfile.model_validate({
+            "enabled": ["capacity_pressure"],
+            "detectors": [self.rule("ewma").model_dump()],
+            "combinations": [{"id": "both", "name": "联合", "rules": ["capacity_pressure", "test"]}],
+        })
+        self.assertEqual(profile.model_dump()["detectors"][0]["algorithm"], "ewma")
+        self.assertNotIn("detectors", MonitoringProfile().model_dump())
+
+    def test_real_evidence_supports_five_detectors_and_combination(self):
+        root = Path(__file__).resolve().parents[1]
+        saved = json.loads((root / "evidence/20261204-kv-monitoring.json").read_text())
+        rules = [self.rule(algorithm, id=algorithm).model_dump() for algorithm in ("sma", "ewma", "mad", "cusum", "m_of_n")]
+        profile = {"enabled": [], "detectors": rules,
+                   "combinations": [{"id": "smooth", "name": "平滑", "mode": "any", "rules": ["sma", "ewma"]}]}
+        inputs = saved["replay_inputs"]
+        result = evaluate(saved["manifest"], inputs["snapshots"], inputs["transfers"], inputs["occupancy"], inputs["requests"], profile)
+        self.assertEqual(len(result["findings"]), 6)
+        for finding in result["findings"][:5]:
+            self.assertGreater(finding["evaluated_points"], 0)
+            self.assertIn(finding["status"], ("clear", "triggered"))
+
+
+class AlgorithmEntryPointTests(unittest.TestCase):
+    def test_catalog_schema_and_memory_guard_cover_every_cpu_policy(self):
+        from fastapi.testclient import TestClient
+        from app.main import app
+        from contracts.platform import StrategyRequest
+        from policy.interface import evaluate as recommend
+        root = Path(__file__).resolve().parents[1]
+        snapshot = json.loads((root / "contracts/sample_snapshot.json").read_text())
+        snapshot["system"]["mem_available_mb"] = 500
+        catalog = TestClient(app).get("/api/v1/strategies").json()
+        self.assertTrue(set(CPU_POLICIES).issubset({row["id"] for row in catalog["strategies"]}))
+        for policy in CPU_POLICIES:
+            advice = recommend(StrategyRequest(snapshot=snapshot, current_config={"policy": policy, "cpu_kv_blocks": 72}))
+            self.assertEqual(advice["config_patch"]["policy"], "gpu_only")
+
+    def test_comparison_entry_preserves_all_selected_algorithms(self):
+        from app.comparisons import validate_request, schedule
+        root = Path(__file__).resolve().parents[1]
+        config = json.loads((root / "configs/algorithm-comparison.json").read_text())
+        with tempfile.TemporaryDirectory() as model:
+            config["base_config"]["model_path"] = model
+            validated = validate_request(config)
+        self.assertEqual({row["policy"] for row in schedule(validated)}, {"gpu_only", *CPU_POLICIES})
+        self.assertEqual(len(validated["base_config"]["monitoring_profile"]["detectors"]), 5)
+
+
+@unittest.skipUnless(importlib.util.find_spec("vllm"), "Native manager tests require the pinned vLLM environment")
+class NativeReplacementTests(unittest.TestCase):
+    def test_pending_and_loading_blocks_are_protected_and_failed_store_rolls_back(self):
+        from tools.tracekv_offload import PolicyOffloadingManager
+        from vllm.v1.kv_offload.backends.cpu import CPUBackend
+        for algorithm in ("fifo", "lfu", "clock", "sieve", "random"):
+            with self.subTest(algorithm=algorithm):
+                manager = PolicyOffloadingManager(CPUBackend(block_size=16, num_blocks=2), algorithm)
+                manager.prepare_store([b"A", b"B"])
+                self.assertIsNone(manager.prepare_store([b"C"]))
+                manager.complete_store([b"A", b"B"])
+                manager.prepare_load([b"A"])
+                result = manager.prepare_store([b"C"])
+                self.assertEqual(result.block_hashes_evicted, [b"B"])
+                manager.complete_store([b"C"], success=False)
+                self.assertEqual(set(manager.blocks), {b"A"})
+                self.assertEqual(set(manager.replacement.entries), {b"A"})
+                manager.complete_load([b"A"])
+                self.assertEqual(manager.replacement.entries[b"A"].frequency, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
