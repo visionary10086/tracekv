@@ -1,6 +1,7 @@
 """Version-checked Linux vLLM launcher. Does not install or upgrade anything."""
 import argparse
 import importlib.metadata
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,17 @@ import platform
 import subprocess
 import sys
 from datetime import datetime, timezone
+
+
+def loopback_host():
+    value = os.environ.get("TRACEKV_LOOPBACK_HOST", "127.0.0.1")
+    try:
+        address = ipaddress.IPv4Address(value)
+    except ipaddress.AddressValueError as exc:
+        raise ValueError("TRACEKV_LOOPBACK_HOST must be an IPv4 loopback address") from exc
+    if not address.is_loopback:
+        raise ValueError("TRACEKV_LOOPBACK_HOST must be an IPv4 loopback address")
+    return str(address)
 
 
 def cpu_lru_config(cpu_blocks, output, eviction_policy="lru", seed=0):
@@ -43,6 +55,7 @@ def main():
     parser.add_argument("--enforce-eager", action="store_true", help="Avoid CUDA graph capture for initial low-memory checks")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
+    host = loopback_host()
     if platform.system() != "Linux":
         parser.error("Run the inference server in a verified Linux environment; Windows inventory alone is insufficient")
     if not 0 < args.gpu_memory_utilization < 1 or args.max_model_len <= 0 or args.max_num_seqs <= 0 or not 1 <= args.port <= 65535:
@@ -63,7 +76,7 @@ def main():
         parser.error(f"Installed vLLM {version} differs from requested {args.expected_version}")
     command = [sys.executable, "-m", "vllm.entrypoints.openai.api_server",
                "--model", args.model, "--served-model-name", args.served_name,
-               "--host", "127.0.0.1", "--port", str(args.port),
+               "--host", host, "--port", str(args.port),
                "--max-model-len", str(args.max_model_len),
                "--gpu-memory-utilization", str(args.gpu_memory_utilization),
                "--max-num-seqs", str(args.max_num_seqs)]
@@ -92,7 +105,7 @@ def main():
     (args.out / "requirements_actual.txt").write_text(freeze.stdout, encoding="utf-8")
     if freeze.returncode:
         (args.out / "requirements_error.txt").write_text(freeze.stderr, encoding="utf-8")
-    print("Starting foreground server on 127.0.0.1; logs:", args.out / "server.log", flush=True)
+    print(f"Starting foreground server on {host}; logs:", args.out / "server.log", flush=True)
     with (args.out / "server.log").open("w", encoding="utf-8") as log:
         result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, env=env)
     return result.returncode

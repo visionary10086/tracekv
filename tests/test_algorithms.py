@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import unittest
 import tempfile
+from unittest.mock import patch
 
 from pydantic import ValidationError
 from contracts.monitoring import DetectorRule, MonitoringProfile
@@ -179,6 +180,18 @@ class DetectorTests(unittest.TestCase):
 
 
 class AlgorithmEntryPointTests(unittest.TestCase):
+    def test_inference_endpoint_only_accepts_ipv4_loopback_addresses(self):
+        from tools.launch_vllm import loopback_host
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(loopback_host(), "127.0.0.1")
+        for value, valid in (("127.0.0.2", True), ("0.0.0.0", False), ("192.168.1.1", False), ("localhost", False), ("::1", False)):
+            with self.subTest(value=value), patch.dict("os.environ", {"TRACEKV_LOOPBACK_HOST": value}):
+                if valid:
+                    self.assertEqual(loopback_host(), value)
+                else:
+                    with self.assertRaises(ValueError):
+                        loopback_host()
+
     def test_catalog_schema_and_memory_guard_cover_every_cpu_policy(self):
         from fastapi.testclient import TestClient
         from app.main import app

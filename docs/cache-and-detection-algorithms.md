@@ -65,4 +65,6 @@ Web 工作台可以选择各 CPU 缓存算法，并多选自动对照的算法�
 python -m tools.cli compare --config configs/algorithm-comparison.json --json
 ```
 
+推理默认绑定 127.0.0.1。如 WSL 的该地址受主机转发影响，可设置 `TRACEKV_LOOPBACK_HOST=127.0.0.2`；仅接受 IPv4 回环地址，启动、请求、指标采集会使用同一地址，并保存在 manifest 的 loopback_host 中。缓存键哈希默认含 vLLM 的随机根，只适合追踪单轮淘汰；跨轮应比较命中、淘汰数量和回读事件。
+
 默认每组一轮、每轮 10 次请求，用于验证请求、淘汰、回读与报告链路。性能评估应将 repetitions 设为至少 3、requests 设为至少 100，固定模型、GPU/CPU 块预算、工作负载和采样周期。小样本规则触发本身不能证明性能收益。

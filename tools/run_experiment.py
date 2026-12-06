@@ -290,10 +290,13 @@ def analyze(out, monitoring_profile=None):
 
 
 def execute(out, cfg):
+    from tools.launch_vllm import loopback_host
+    host = loopback_host()
     proxy_exceptions = os.environ.get("no_proxy", os.environ.get("NO_PROXY", ""))
     if proxy_exceptions != "*":
-        os.environ["no_proxy"] = ",".join(filter(None, (proxy_exceptions, "127.0.0.1")))
+        os.environ["no_proxy"] = ",".join(filter(None, (proxy_exceptions, host)))
     manifest = json.loads((out / "manifest.json").read_text())
+    manifest["loopback_host"] = host
     stop = threading.Event()
     server = None
     collector = None
@@ -317,7 +320,7 @@ def execute(out, cfg):
         stop.set()
     sampling_thread = None
     sampler_stop = threading.Event()
-    monitor = Monitor(f"http://127.0.0.1:{cfg['port']}/metrics", cfg["sample_interval_ms"] / 1000)
+    monitor = Monitor(f"http://{host}:{cfg['port']}/metrics", cfg["sample_interval_ms"] / 1000)
     monitor.run_id = out.name
     records = []
     manifest.setdefault("sources", {})
@@ -339,7 +342,7 @@ def execute(out, cfg):
         if platform.system() != "Linux":
             raise RuntimeError("Managed inference experiments require Linux")
         with socket.socket() as probe:
-            if probe.connect_ex(("127.0.0.1", cfg["port"])) == 0:
+            if probe.connect_ex((host, cfg["port"])) == 0:
                 raise RuntimeError("vLLM port occupied; this runner will not stop an existing server")
         cases = load_cases(Path(cfg["workload_path"]))
         manifest["workload_sha256"] = hashlib.sha256(Path(cfg["workload_path"]).read_bytes()).hexdigest()
@@ -396,7 +399,7 @@ def execute(out, cfg):
         manifest["server_identity"] = identity(server.pid)
         manifest["phase"] = "starting_server"
         write_json(out / "manifest.json", manifest)
-        base = f"http://127.0.0.1:{cfg['port']}"
+        base = f"http://{host}:{cfg['port']}"
         deadline = time.monotonic() + cfg["startup_timeout"]
         while True:
             if stop.is_set():
