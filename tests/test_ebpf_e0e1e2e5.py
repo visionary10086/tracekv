@@ -47,6 +47,20 @@ class TestClockAnchor(unittest.TestCase):
         # Swapped key names should fail
         self.assertIsNone(self._parse("CLOCK|mono_ns=1234|wall_ns=1700"))
 
+    def test_parse_monotonic_only_clock(self):
+        anchor = self._parse("CLOCK|mono_ns=12345678901234")
+        self.assertIsNotNone(anchor)
+        self.assertGreater(anchor.wall_ns, 0)
+        self.assertEqual(anchor.monotonic_ns, 12_345_678_901_234)
+        self.assertIsNone(self._parse("CLOCK|mono_ns=0"))
+
+    def test_ebpf_scripts_avoid_nsecs_realtime(self):
+        from pathlib import Path
+        bt_dir = Path(__file__).resolve().parents[1] / "collector" / "ebpf"
+        for bt_file in sorted(bt_dir.glob("*.bt")):
+            text = bt_file.read_text(encoding="utf-8")
+            self.assertNotIn("nsecs(realtime)", text, f"{bt_file.name} still calls unsupported nsecs(realtime)")
+
     def test_to_wall_ns_identity(self):
         from collector.cpu_scheduler import ClockAnchor, to_wall_ns
         anchor = ClockAnchor(wall_ns=1_700_000_000_000_000_000,

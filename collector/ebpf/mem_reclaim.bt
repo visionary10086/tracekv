@@ -50,8 +50,8 @@
 BEGIN
 {
     /* E0: emit clock anchor for monotonic→wall conversion in userspace */
-    printf("CLOCK|wall_ns=%llu|mono_ns=%llu\n",
-           (uint64)nsecs(realtime), (uint64)nsecs(monotonic));
+    printf("CLOCK|mono_ns=%llu\n",
+           (uint64)nsecs(monotonic));
     printf("HEADER|end_ns|tid|duration_ns|nr_reclaimed\n");
     @reclaim_matched = 0;
     @unmatched_end = 0;

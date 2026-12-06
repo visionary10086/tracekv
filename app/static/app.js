@@ -20,6 +20,13 @@
     trendHoverIndex: -1,
     trendSelectedRunId: "",
     monitorTimer: null,
+    monitorTickInFlight: false,
+    lastRunsSig: "",
+    lastSamplesSig: "",
+    lastTrendSig: "",
+    lastReportViewSig: "",
+    lastRvData: null,
+    lastOutcomeLatch: null,
     reportKind: "run",
   };
 
@@ -475,7 +482,29 @@
     if (["running", "active", "in_progress"].includes(s)) return "state-running";
     if (["warning", "warn", "skipped", "insufficient_data", "insufficient", "defer", "off"].includes(s)) return "state-warn";
     if (["error", "failed", "alert", "regressed", "regression", "reject", "reject_candidate", "output_mismatch"].includes(s)) return "state-alert";
-    return "";
+    return "state-pending";
+  }
+
+  function stageProgressValue(stageEntry, nodeClass) {
+    if (stageEntry && typeof stageEntry.progress === "number" && Number.isFinite(stageEntry.progress)) {
+      return Math.max(0, Math.min(100, Math.round(stageEntry.progress)));
+    }
+    if (nodeClass === "state-ok" || nodeClass === "state-alert" || nodeClass === "state-warn") return 100;
+    if (nodeClass === "state-running") return 45;
+    return 0;
+  }
+
+  function formatOutcomeSummary(outcome) {
+    if (!outcome || !outcome.branch) return "";
+    const label = outcome.round_label ? `${outcome.round_label} ` : "";
+    const delta =
+      typeof outcome.delta_pct === "number" && Number.isFinite(outcome.delta_pct)
+        ? ` (${outcome.delta_pct > 0 ? "+" : ""}${outcome.delta_pct.toFixed(1)}%)`
+        : "";
+    if (outcome.branch === "accept") return `上轮收益采纳 · ${label}${delta}`.trim();
+    if (outcome.branch === "regression") return `上轮退化已回退 · ${label}${delta}`.trim();
+    if (outcome.branch === "insufficient") return `上轮样本不足 · ${label}`.trim();
+    return `上轮持平维持 · ${label}${delta}`.trim();
   }
 
   function bindLoopInteractions(getRunIdFn) {
@@ -548,100 +577,229 @@
     const decisionKind = classifyDecision(opts.decisionCode);
     const isRunning = Boolean(opts.isRunning);
     const isCompleted = Boolean(opts.isCompleted);
-    const activePhase = String(opts.activePhase || "").toLowerCase();
+    const activePhase = String(opts.activePhase || opts.liveProgress?.phase || "").toLowerCase();
 
+    const rawCtrl = loopStages.controller || { status: isRunning ? "running" : "pending", note: "闭环调度" };
+    const rawCollect = loopStages.collect || { status: isRunning ? "running" : "pending", note: "多源同步采集" };
     const stageMap = {
-      collect: loopStages.collect || { status: isRunning ? "running" : "idle", note: "遥测采集" },
-      diagnose: loopStages.diagnose || { status: "idle", note: "瓶颈识别" },
-      strategy: loopStages.strategy || { status: "idle", note: "候选推荐" },
-      controller: loopStages.controller || { status: isRunning ? "running" : "idle", note: "闭环调度" },
-      evaluate: loopStages.evaluate || { status: "idle", note: "量化对比" },
-      report: loopStages.report || { status: "idle", note: "结论输出" },
+      scheduler: loopStages.scheduler || {
+        status: rawCtrl.status || (isRunning ? "ok" : "pending"),
+        note: rawCtrl.note || "参数配置下发",
+        progress: rawCtrl.progress,
+      },
+      vllm_exp: loopStages.vllm_exp || {
+        status: rawCollect.status || (isRunning ? "running" : "pending"),
+        note: rawCollect.note || "推理负载执行",
+        progress: rawCollect.progress,
+      },
+      collect: rawCollect,
+      diagnose: loopStages.diagnose || { status: "pending", note: "瓶颈识别" },
+      strategy: loopStages.strategy || { status: "pending", note: "候选推荐" },
+      controller: rawCtrl,
+      evaluate: loopStages.evaluate || { status: "pending", note: "量化对比" },
+      report: loopStages.report || { status: "pending", note: "结论输出" },
     };
 
-    // Normalize completed baseline-kept runs cleanly to completed state instead of ambiguous gray pending
     if (isCompleted && !isRunning) {
       if (String(stageMap.evaluate?.status).toLowerCase() === "pending" && (decisionKind === "keep" || decisionKind === "accept")) {
-        stageMap.evaluate = { status: "ok", note: stageMap.evaluate?.note || "已完成评价" };
+        stageMap.evaluate = { status: "ok", note: stageMap.evaluate?.note || "已完成评价", progress: 100 };
       }
     }
 
-    if (isRunning) {
-      if (activePhase.includes("diagnos")) stageMap.diagnose = { status: "running", note: "跨层诊断中" };
-      else if (activePhase.includes("strateg") || activePhase.includes("advic")) stageMap.strategy = { status: "running", note: "策略生成中" };
-      else if (activePhase.includes("eval") || activePhase.includes("analy")) stageMap.evaluate = { status: "running", note: "量化评估中" };
-      else stageMap.collect = { status: "running", note: "正在采样运行" };
+    const hasExplicitRunning = Object.values(stageMap).some((s) => stageToNodeClass(s?.status) === "state-running");
+    if (isRunning && !hasExplicitRunning) {
+      if (activePhase.includes("queue") || activePhase.includes("start")) {
+        stageMap.scheduler = { status: "running", note: "初始化环境", progress: 45 };
+      } else if (activePhase.includes("diagnos")) {
+        stageMap.diagnose = { status: "running", note: "跨层诊断中", progress: 55 };
+      } else if (activePhase.includes("strateg") || activePhase.includes("advic")) {
+        stageMap.strategy = { status: "running", note: "策略生成中", progress: 65 };
+      } else if (activePhase.includes("eval") || activePhase.includes("analy")) {
+        stageMap.evaluate = { status: "running", note: "量化评估中", progress: 70 };
+      } else {
+        stageMap.vllm_exp = { status: "running", note: "正在推理负载", progress: 35 };
+        stageMap.collect = { status: "running", note: "正在同步采样", progress: 35 };
+      }
     }
 
-    const stageOrder = ["collect", "diagnose", "strategy", "controller", "evaluate", "report"];
+    if (opts.lastOutcome && opts.lastOutcome.branch) {
+      state.lastOutcomeLatch = {
+        ...opts.lastOutcome,
+        expiresAt: Date.now() + 8000,
+      };
+    } else if (!isRunning && decisionKind && isCompleted) {
+      state.lastOutcomeLatch = {
+        round_label: opts.liveProgress?.current_round ? `第 ${opts.liveProgress.current_round} 轮` : "最近轮次",
+        branch: decisionKind,
+        delta_pct: opts.lastOutcome?.delta_pct ?? null,
+        summary: "",
+        expiresAt: Date.now() + 8000,
+      };
+    }
+    const activeOutcome =
+      opts.lastOutcome ||
+      (state.lastOutcomeLatch && Date.now() < state.lastOutcomeLatch.expiresAt ? state.lastOutcomeLatch : null);
+    const activeOutcomeBranch = activeOutcome?.branch || (!isRunning ? decisionKind : "");
+
+    const latchEl = qs("#loop-last-round-latch");
+    if (latchEl) {
+      latchEl.classList.remove("is-hidden", "latch-accept", "latch-regression", "latch-insufficient", "latch-keep");
+      const latchText = formatOutcomeSummary(activeOutcome);
+      if (latchText) {
+        latchEl.textContent = latchText;
+        latchEl.classList.add(`latch-${activeOutcomeBranch || "keep"}`);
+      } else {
+        latchEl.textContent = "";
+        latchEl.classList.add("is-hidden");
+      }
+    }
+
+    const stepperKeys = ["scheduler", "vllm_exp", "collect", "diagnose", "evaluate", "report"];
+    let stepperSum = 0;
     let doneCount = 0;
     let runningCount = 0;
-    for (const key of stageOrder) {
-      const cls = stageToNodeClass(stageMap[key]?.status);
+    let runningStageTitle = "";
+    const stageLabels = {
+      scheduler: "调度配置",
+      vllm_exp: "推理负载",
+      collect: "多源采集",
+      diagnose: "跨层诊断",
+      evaluate: "量化裁决",
+      report: "闭环归档",
+    };
+
+    for (const key of stepperKeys) {
+      const st = stageMap[key] || {};
+      const cls = stageToNodeClass(st.status);
+      const prog = stageProgressValue(st, cls);
+      stepperSum += prog;
       if (cls === "state-ok" || cls === "state-warn" || cls === "state-alert") doneCount += 1;
-      if (cls === "state-running") runningCount += 1;
+      if (cls === "state-running") {
+        runningCount += 1;
+        if (!runningStageTitle) runningStageTitle = stageLabels[key] || key;
+      }
+
+      const card = qs(`#loop-stage-stepper .stage-card[data-step="${key}"]`);
+      if (card) {
+        card.classList.remove("is-pending", "is-running", "is-ok", "is-alert", "is-warn");
+        let cardCls = "is-pending";
+        let stateTxt = "待执行";
+        if (cls === "state-ok") {
+          cardCls = "is-ok";
+          stateTxt = "已完成";
+        } else if (cls === "state-running") {
+          cardCls = "is-running";
+          stateTxt = `进行中 ${prog}%`;
+        } else if (cls === "state-alert") {
+          cardCls = "is-alert";
+          stateTxt = "退化/异常";
+        } else if (cls === "state-warn") {
+          cardCls = "is-warn";
+          stateTxt = "待补充";
+        }
+        card.classList.add(cardCls);
+        const stateEl = qs(".stage-state", card);
+        if (stateEl) stateEl.textContent = stateTxt;
+        const noteEl = qs(".stage-note", card);
+        if (noteEl && st.note) noteEl.textContent = st.note;
+        const fillEl = qs(".stage-bar-fill", card);
+        if (fillEl) fillEl.style.width = `${prog}%`;
+      }
     }
 
-    const pct = isRunning
-      ? Math.max(18, Math.min(92, Math.round(((doneCount + 0.5) / stageOrder.length) * 100)))
-      : doneCount === 0
-      ? 0
-      : Math.round((doneCount / stageOrder.length) * 100);
-
+    const pct = Math.max(0, Math.min(100, Math.round(stepperSum / stepperKeys.length)));
     const bar = qs("#loop-progress-bar");
     if (bar) {
       bar.style.width = `${pct}%`;
       bar.classList.toggle("running", isRunning || runningCount > 0);
     }
-    setText("#loop-progress-pill", isRunning ? `运行中 · ${pct}%` : `${pct}% 完成`);
+    const reqInfo =
+      isRunning && opts.liveProgress?.planned_requests
+        ? ` · 请求 ${opts.liveProgress.recorded_requests || 0}/${opts.liveProgress.planned_requests}`
+        : "";
+    setText(
+      "#loop-progress-pill",
+      isRunning
+        ? `${runningStageTitle || "运行中"} · ${pct}%${reqInfo}`
+        : `${pct}% 完成`
+    );
 
     qsa(".loop-node", svg).forEach((node) => {
       const name = node.getAttribute("data-node");
       const stage = node.getAttribute("data-stage");
-      node.classList.remove("state-ok", "state-warn", "state-alert", "state-running", "state-muted");
+      node.classList.remove("state-ok", "state-warn", "state-alert", "state-running", "state-pending", "state-muted", "is-last-hit");
 
       const st = stageMap[stage] || {};
       let cls = stageToNodeClass(st.status);
       let note = st.note || "";
+      let nodePct = stageProgressValue(st, cls);
 
       if (name === "platform") {
-        cls = isRunning ? "state-running" : doneCount > 0 ? "state-ok" : "";
-        note = isRunning ? "平台执行中" : "已就绪";
+        cls = isRunning ? "state-running" : doneCount > 0 ? "state-ok" : "state-pending";
+        note = isRunning ? "平台实时同步中" : doneCount > 0 ? "已就绪" : "待命";
+        nodePct = cls === "state-ok" ? 100 : cls === "state-running" ? Math.max(25, pct) : 0;
       } else if (name === "accept") {
-        if (decisionKind === "accept") {
+        if (activeOutcomeBranch === "accept") {
           cls = "state-ok";
-          note = "已采纳更新";
-        } else if (decisionKind === "keep") {
-          cls = "state-muted";
-          note = "维持基线";
-        } else if (decisionKind) {
-          cls = "state-muted";
-          note = "未触发";
+          node.classList.add("is-last-hit");
+          note = isRunning ? `${activeOutcome?.round_label || "上轮"} 采纳` : "已采纳更新";
+          nodePct = 100;
+        } else if (activeOutcomeBranch === "keep") {
+          cls = "state-pending";
+          note = "上轮维持基线";
+          nodePct = 0;
+        } else {
+          cls = "state-pending";
+          note = activeOutcomeBranch ? "未触发" : "待验证收益";
+          nodePct = 0;
         }
       } else if (name === "regression") {
-        if (decisionKind === "regression") {
+        if (activeOutcomeBranch === "regression") {
           cls = "state-alert";
-          note = "已回退基线";
-        } else if (decisionKind) {
-          cls = "state-muted";
-          note = "未退化";
+          node.classList.add("is-last-hit");
+          note = isRunning ? `${activeOutcome?.round_label || "上轮"} 已回退` : "触发回退基线";
+          nodePct = 100;
+        } else {
+          cls = "state-pending";
+          note = activeOutcomeBranch ? "未退化" : "待检测退化";
+          nodePct = 0;
         }
       } else if (name === "insufficient") {
-        if (decisionKind === "insufficient") {
+        if (activeOutcomeBranch === "insufficient") {
           cls = "state-warn";
-          note = "待补充实验";
-        } else if (decisionKind) {
-          cls = "state-muted";
-          note = "样本充足";
+          node.classList.add("is-last-hit");
+          note = isRunning ? `${activeOutcome?.round_label || "上轮"} 样本不足` : "待补充实验";
+          nodePct = 100;
+        } else {
+          cls = "state-pending";
+          note = activeOutcomeBranch ? "样本充足" : "待检测样本";
+          nodePct = 0;
         }
       } else if (name === "continue") {
-        cls = isRunning ? "state-running" : doneCount >= 5 ? "state-ok" : cls;
-        note = isRunning ? "继续下一轮" : doneCount >= 5 ? "本轮结束" : "条件判定";
+        if (isRunning) {
+          cls = "state-running";
+          note = activeOutcome ? `上轮:${activeOutcome.branch === "regression" ? "退化回退" : activeOutcome.branch === "accept" ? "收益" : "持平"}→继续` : "执行轮次循环";
+          nodePct = Math.max(25, pct);
+        } else if (doneCount >= 5) {
+          cls = "state-ok";
+          note = "本轮闭环结束";
+          nodePct = 100;
+        } else {
+          cls = "state-pending";
+          nodePct = 0;
+        }
       }
 
       if (cls) node.classList.add(cls);
       const noteEl = qs(".loop-node-note", node);
       if (noteEl && note) noteEl.textContent = truncNote(note, 14);
+      const fillEl = qs(".node-prog-fill", node);
+      if (fillEl) {
+        const maxW = Number(fillEl.getAttribute("data-max-width") || 0);
+        if (maxW > 0) {
+          fillEl.setAttribute("width", String(Math.round((maxW * Math.max(0, Math.min(100, nodePct))) / 100)));
+        }
+      }
 
       if (name === "collect") {
         const chMap = st.channels || {};
@@ -656,8 +814,8 @@
           let chCls = "ch-muted";
           let chLabel = "待命";
           if (rawSt === "ok" || rawSt === "active" || rawSt === "ready") {
-            chCls = isRunning ? "ch-running" : "ch-ok";
-            chLabel = isRunning ? "采集中" : "已采集";
+            chCls = cls === "state-running" ? "ch-running" : "ch-ok";
+            chLabel = cls === "state-running" ? "采集中" : "已采集";
           } else if (rawSt === "running") {
             chCls = "ch-running";
             chLabel = "采集中";
@@ -679,32 +837,34 @@
       }
     });
 
-    const evalClass = stageToNodeClass(stageMap.evaluate?.status);
+    const schedClass = stageToNodeClass(stageMap.scheduler?.status);
+    const vllmClass = stageToNodeClass(stageMap.vllm_exp?.status);
     const collectClass = stageToNodeClass(stageMap.collect?.status);
     const diagClass = stageToNodeClass(stageMap.diagnose?.status);
     const stratClass = stageToNodeClass(stageMap.strategy?.status);
     const ctrlClass = stageToNodeClass(stageMap.controller?.status);
+    const evalClass = stageToNodeClass(stageMap.evaluate?.status);
     const rptClass = stageToNodeClass(stageMap.report?.status);
 
     const edgeState = {
-      "collect-diagnose": collectClass === "state-running" ? "active" : collectClass === "state-ok" ? "done" : "",
-      "diagnose-strategy": diagClass === "state-running" ? "active" : diagClass === "state-ok" ? "done" : "",
+      "platform-controller": schedClass === "state-running" ? "active" : ctrlClass === "state-ok" || doneCount > 0 ? "done" : "",
+      "controller-scheduler": schedClass === "state-running" ? "active" : schedClass === "state-ok" ? "done" : "",
+      "scheduler-vllm": vllmClass === "state-running" ? "active" : vllmClass === "state-ok" ? "done" : "",
+      "vllm-collect": collectClass === "state-running" || vllmClass === "state-running" ? "active" : collectClass === "state-ok" ? "done" : "",
+      "collect-diagnose": diagClass === "state-running" ? "active" : diagClass === "state-ok" ? "done" : "",
+      "diagnose-strategy": stratClass === "state-running" ? "active" : stratClass === "state-ok" ? "done" : "",
       "strategy-controller": stratClass === "state-running" ? "active" : stratClass === "state-ok" ? "done" : "",
-      "platform-controller": isRunning ? "active" : ctrlClass === "state-ok" ? "done" : "",
-      "continue-controller": isRunning ? "active" : "",
-      "continue-report": !isRunning && rptClass === "state-ok" ? "done" : "",
       "controller-compare": ctrlClass === "state-running" ? "active" : ctrlClass === "state-ok" ? "done" : "",
-      "controller-scheduler": ctrlClass === "state-running" ? "active" : ctrlClass === "state-ok" ? "done" : "",
-      "scheduler-vllm": collectClass === "state-running" ? "active" : collectClass === "state-ok" ? "done" : "",
-      "vllm-collect": collectClass === "state-running" ? "active" : collectClass === "state-ok" ? "done" : "",
       "compare-evalapi": evalClass === "state-running" ? "active" : evalClass === "state-ok" ? "done" : "",
       "evalapi-evaluate": evalClass === "state-running" ? "active" : evalClass === "state-ok" ? "done" : "",
-      "evaluate-accept": decisionKind === "accept" ? "done" : "",
-      "evaluate-regression": decisionKind === "regression" ? "alert" : "",
-      "evaluate-insufficient": decisionKind === "insufficient" ? "active" : "",
-      "accept-continue": decisionKind === "accept" ? "done" : "",
-      "regression-continue": decisionKind === "regression" ? "alert" : "",
-      "insufficient-report": decisionKind === "insufficient" ? "done" : "",
+      "continue-controller": isRunning ? "active" : "",
+      "continue-report": rptClass === "state-running" ? "active" : !isRunning && rptClass === "state-ok" ? "done" : "",
+      "evaluate-accept": activeOutcomeBranch === "accept" ? "done" : "",
+      "evaluate-regression": activeOutcomeBranch === "regression" ? "alert" : "",
+      "evaluate-insufficient": activeOutcomeBranch === "insufficient" ? "active" : "",
+      "accept-continue": activeOutcomeBranch === "accept" ? "done" : "",
+      "regression-continue": activeOutcomeBranch === "regression" ? "alert" : "",
+      "insufficient-report": activeOutcomeBranch === "insufficient" ? "done" : "",
     };
 
     qsa(".loop-edge", svg).forEach((edge) => {
@@ -1091,33 +1251,46 @@
       return { bestIdx, rect };
     }
 
+    let hoverRaf = 0;
+    let lastClientX = 0;
+    let lastClientY = 0;
     canvas.addEventListener("mousemove", (ev) => {
-      const { bestIdx, rect } = snapPoint(ev.clientX, ev.clientY);
-      if (bestIdx !== state.trendHoverIndex) {
-        state.trendHoverIndex = bestIdx;
-        drawTrendChart(state.trendData);
-      }
-      if (bestIdx < 0 || !state.trendPoints[bestIdx]) {
-        tooltip.classList.remove("visible");
-        return;
-      }
-      const p = state.trendPoints[bestIdx];
-      const item = p.item;
-      tooltip.replaceChildren(
-        el("div", { class: "tt-title", text: `${item.run_id} (${item.strategy_name || item.policy || "-"})` }),
-        el("div", { class: "tt-row" }, [el("span", { text: "综合得分" }), el("strong", { text: fmtNum(item.composite_score, 1) })]),
-        el("div", { class: "tt-row" }, [el("span", { text: "较上次" }), el("span", { text: fmtSignedPct(item.delta_vs_prev_pct) })]),
-        el("div", { class: "tt-row" }, [el("span", { text: "E2E / 吞吐" }), el("span", { text: `${fmtNum(item.e2e_p95_ms, 0, "ms")} · ${fmtNum(item.throughput_tok_s, 1)}` })]),
-        el("div", { class: "tt-hint", text: "点击节点查看详细调整与报告" })
-      );
-      const tx = p.x > rect.width * 0.65 ? Math.max(10, p.x - 236) : Math.min(Math.max(10, p.x + 14), Math.max(10, rect.width - 230));
-      const ty = Math.max(10, Math.min(p.y - 78, rect.height - 115));
-      tooltip.style.left = `${tx}px`;
-      tooltip.style.top = `${ty}px`;
-      tooltip.classList.add("visible");
+      lastClientX = ev.clientX;
+      lastClientY = ev.clientY;
+      if (hoverRaf) return;
+      hoverRaf = window.requestAnimationFrame(() => {
+        hoverRaf = 0;
+        const { bestIdx, rect } = snapPoint(lastClientX, lastClientY);
+        if (bestIdx !== state.trendHoverIndex) {
+          state.trendHoverIndex = bestIdx;
+          drawTrendChart(state.trendData);
+        }
+        if (bestIdx < 0 || !state.trendPoints[bestIdx]) {
+          tooltip.classList.remove("visible");
+          return;
+        }
+        const p = state.trendPoints[bestIdx];
+        const item = p.item;
+        tooltip.replaceChildren(
+          el("div", { class: "tt-title", text: `${item.run_id} (${item.strategy_name || item.policy || "-"})` }),
+          el("div", { class: "tt-row" }, [el("span", { text: "综合得分" }), el("strong", { text: fmtNum(item.composite_score, 1) })]),
+          el("div", { class: "tt-row" }, [el("span", { text: "较上次" }), el("span", { text: fmtSignedPct(item.delta_vs_prev_pct) })]),
+          el("div", { class: "tt-row" }, [el("span", { text: "E2E / 吞吐" }), el("span", { text: `${fmtNum(item.e2e_p95_ms, 0, "ms")} · ${fmtNum(item.throughput_tok_s, 1)}` })]),
+          el("div", { class: "tt-hint", text: "点击节点查看详细调整与报告" })
+        );
+        const tx = p.x > rect.width * 0.65 ? Math.max(10, p.x - 236) : Math.min(Math.max(10, p.x + 14), Math.max(10, rect.width - 230));
+        const ty = Math.max(10, Math.min(p.y - 78, rect.height - 115));
+        tooltip.style.left = `${tx}px`;
+        tooltip.style.top = `${ty}px`;
+        tooltip.classList.add("visible");
+      });
     });
 
     canvas.addEventListener("mouseleave", () => {
+      if (hoverRaf) {
+        window.cancelAnimationFrame(hoverRaf);
+        hoverRaf = 0;
+      }
       state.trendHoverIndex = -1;
       tooltip.classList.remove("visible");
       drawTrendChart(state.trendData);
@@ -1217,6 +1390,8 @@
   }
 
   async function refreshMonitorTick() {
+    if (state.monitorTickInFlight) return Boolean(state.activeJob);
+    state.monitorTickInFlight = true;
     try {
       const [runsPayload, compsPayload, optsPayload] = await Promise.all([
         apiJson("/api/v1/runs"),
@@ -1226,7 +1401,11 @@
       state.runs = runsPayload.runs || [];
       state.comparisons = compsPayload.comparisons || [];
       const optimizations = optsPayload.optimizations || [];
-      populateRunSelect(qs("#run-context"), state.runs, false);
+      const runsSig = state.runs.map((r) => `${r.run_id}:${r.status}`).join(",");
+      if (runsSig !== state.lastRunsSig) {
+        state.lastRunsSig = runsSig;
+        populateRunSelect(qs("#run-context"), state.runs, false);
+      }
 
       const runningOpt = optimizations.find((o) => o.status === "running");
       const resumableOpt = !runningOpt
@@ -1306,7 +1485,12 @@
         liveChartsDetails.open = true;
       }
       setText("#sample-meta-badge", isRunning ? `实时采集中 · ${samples.length} 点` : samples.length ? `已缓存 ${samples.length} 点` : "待命 · 自动展开");
-      drawCharts(samples);
+      const lastSampleTs = samples.length ? samples[samples.length - 1]?.timestamp || "" : "";
+      const samplesSig = `${ctxRunId}:${samples.length}:${lastSampleTs}`;
+      if (liveChartsDetails?.open && samplesSig !== state.lastSamplesSig) {
+        state.lastSamplesSig = samplesSig;
+        drawCharts(samples);
+      }
 
       const latestSample = samples[samples.length - 1];
       const m = extractSampleMetrics(latestSample);
@@ -1344,15 +1528,28 @@
       const targetRunId = ctxRunId || state.runs[0]?.run_id;
       const loopReportUrl = runningOpt
         ? `/api/v1/optimizations/${encodeURIComponent(runningOpt.optimization_id)}/report-view`
+        : runningComp
+        ? `/api/v1/comparisons/${encodeURIComponent(runningComp.comparison_id)}/report-view`
         : targetRunId
         ? `/api/v1/runs/${encodeURIComponent(targetRunId)}/report-view`
         : null;
+      const activePhaseStr = runningRun?.phase || runningComp?.phase || "";
+      const trendSig = `${runsSig}`;
+      const runReqCount = runningRun?.recorded_requests ?? "";
+      const compDoneCount = runningComp?.completed_runs ?? runningComp?.completed_cells ?? "";
+      const rvSig = isRunning
+        ? `live:${loopReportUrl || ""}:${runsSig}:${activePhaseStr}:${runningOpt?.rounds || ""}:${runReqCount}:${compDoneCount}:${Math.floor(Date.now() / 1000)}`
+        : `${loopReportUrl || ""}:${runsSig}:${activePhaseStr}`;
+      const needTrend = trendSig !== state.lastTrendSig;
+      const needRv = rvSig !== state.lastReportViewSig;
+
       const [trendRes, rvRes] = await Promise.allSettled([
-        apiJson("/api/v1/reports/trend?limit=10"),
-        loopReportUrl ? apiJson(loopReportUrl) : Promise.resolve(null),
+        needTrend ? apiJson("/api/v1/reports/trend?limit=10") : Promise.resolve(null),
+        needRv && loopReportUrl ? apiJson(loopReportUrl) : Promise.resolve(state.lastRvData),
       ]);
 
-      if (trendRes.status === "fulfilled") {
+      if (needTrend && trendRes.status === "fulfilled" && trendRes.value) {
+        state.lastTrendSig = trendSig;
         const trend = trendRes.value;
         renderHomeDeltaStrip(trend);
         const histCount = (trend.items || []).length;
@@ -1362,24 +1559,32 @@
 
       if (rvRes.status === "fulfilled" && rvRes.value) {
         const rv = rvRes.value;
-        const dec = rv.basic?.final_decision || {};
-        setText("#kpi-decision", dec.label || dec.decision || rv.basic?.status || "已完成");
-        setText("#kpi-decision-sub", dec.summary || "--");
-        if (m.kvPct == null && m.gpuMemPct == null && rv.basic?.e2e_p95_ms != null) {
-          setText("#kpi-kv", fmtNum(rv.basic.e2e_p95_ms, 1, "ms"));
-          setText("#kpi-kv-sub", `待命 · 最近 E2E P95 (TTFT ${fmtNum(rv.basic.ttft_p95_ms, 1, "ms")})`);
+        if (needRv) {
+          state.lastReportViewSig = rvSig;
+          state.lastRvData = rv;
+          const dec = rv.basic?.final_decision || {};
+          setText("#kpi-decision", dec.label || dec.decision || rv.basic?.status || "已完成");
+          setText("#kpi-decision-sub", dec.summary || "--");
+          if (m.kvPct == null && m.gpuMemPct == null && rv.basic?.e2e_p95_ms != null) {
+            setText("#kpi-kv", fmtNum(rv.basic.e2e_p95_ms, 1, "ms"));
+            setText("#kpi-kv-sub", `待命 · 最近 E2E P95 (TTFT ${fmtNum(rv.basic.ttft_p95_ms, 1, "ms")})`);
+          }
+          renderLoopStages(rv.loop_stages || {}, {
+            decisionCode: dec.decision,
+            isRunning,
+            isCompleted: String(rv.basic?.status).toLowerCase() === "completed",
+            activePhase: rv.live_progress?.phase || activePhaseStr,
+            liveSources: latestSample?.source_status || hist.source_status || null,
+            lastOutcome: rv.last_round_outcome || null,
+            liveProgress: rv.live_progress || null,
+          });
         }
-        renderLoopStages(rv.loop_stages || {}, {
-          decisionCode: dec.decision,
-          isRunning,
-          isCompleted: String(rv.basic?.status).toLowerCase() === "completed",
-          activePhase: runningRun?.phase || runningComp?.phase || "",
-          liveSources: latestSample?.source_status || hist.source_status || null,
-        });
-      } else {
+      } else if (needRv) {
+        state.lastReportViewSig = rvSig;
+        state.lastRvData = null;
         renderLoopStages({}, {
           isRunning,
-          activePhase: runningComp?.phase || "",
+          activePhase: activePhaseStr,
           liveSources: latestSample?.source_status || hist.source_status || null,
         });
       }
@@ -1387,6 +1592,8 @@
     } catch (err) {
       setText("#sidebar-live-text", `刷新异常：${err.message}`);
       return false;
+    } finally {
+      state.monitorTickInFlight = false;
     }
   }
 
@@ -1520,7 +1727,10 @@
     });
 
     qs("#live-charts-panel")?.addEventListener("toggle", () => {
-      if (qs("#live-charts-panel")?.open) refreshMonitorTick();
+      if (qs("#live-charts-panel")?.open) {
+        state.lastSamplesSig = "";
+        refreshMonitorTick();
+      }
     });
 
     qs("#timeline-panel")?.addEventListener("toggle", refreshHomeTimeline);
@@ -1529,7 +1739,7 @@
       if (document.hidden) return;
       const isRunning = await refreshMonitorTick();
       window.clearTimeout(state.monitorTimer);
-      state.monitorTimer = window.setTimeout(scheduleMonitorLoop, isRunning ? 1500 : 10000);
+      state.monitorTimer = window.setTimeout(scheduleMonitorLoop, isRunning ? 900 : 10000);
     }
 
     document.addEventListener("visibilitychange", () => {
@@ -1690,6 +1900,9 @@
       decisionCode: decision.decision,
       isRunning: String(basic.status).toLowerCase() === "running",
       isCompleted: String(basic.status).toLowerCase() === "completed",
+      activePhase: rv.live_progress?.phase || "",
+      lastOutcome: rv.last_round_outcome || null,
+      liveProgress: rv.live_progress || null,
     });
 
     const decUrl =

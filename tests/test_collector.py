@@ -655,16 +655,17 @@ class TestSubprocessHandling(unittest.TestCase):
     def test_find_kernel_headers(self):
         """Verify find_kernel_headers locates directory with include/linux/kconfig.h."""
         from collector.cpu_scheduler import find_kernel_headers
+        base_ver = os.uname().release.split("-")[0]
         with tempfile.TemporaryDirectory() as tmpdir:
             base = Path(tmpdir)
-            kconfig = base / "kernel-headers-6.18.54.1" / "include" / "linux" / "kconfig.h"
+            kconfig = base / f"kernel-headers-{base_ver}" / "include" / "linux" / "kconfig.h"
             kconfig.parent.mkdir(parents=True, exist_ok=True)
             kconfig.touch()
 
             with patch("pathlib.Path.home", return_value=base):
                 detected = find_kernel_headers()
                 self.assertIsNotNone(detected)
-                self.assertEqual(detected, base / "kernel-headers-6.18.54.1")
+                self.assertEqual(detected, base / f"kernel-headers-{base_ver}")
 
     def test_summary_includes_kernel_paths(self):
         """Summary dict includes kernel_source and kernel_build entries."""

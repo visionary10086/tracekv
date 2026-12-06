@@ -887,43 +887,102 @@ def build_run_report_view(
         is_running=(status == "running"),
     )
     if status == "running":
+        req_pct = round(recorded_reqs / max(1, planned_reqs) * 100) if planned_reqs else 0
+        is_starting = phase in ("queued", "starting_server")
+        is_warmup = phase == "warmup"
         is_measuring = phase == "measuring"
-        is_stopping = phase == "stopping"
+        is_analyzing = phase in ("stopping", "analyzing")
+        vllm_pct = 20 if phase == "queued" else (45 if phase == "starting_server" else (70 if is_warmup else (max(15, min(98, req_pct)) if is_measuring else 100)))
+        collect_pct = 0 if is_starting else (25 if is_warmup else (max(15, min(98, req_pct)) if is_measuring else 100))
+        diag_pct = 65 if is_analyzing else 0
+        eval_pct = 75 if is_analyzing else 0
+        rpt_pct = 45 if is_analyzing else 0
+        ctrl_pct = max(12, min(95, round(0.15 * 100 if is_starting else (0.30 * 100 if is_warmup else (0.35 + 0.45 * (req_pct / 100)) * 100 if is_measuring else 90))))
         loop_stages = {
-            "collect": {
-                "status": "off" if trace_profile == "off" else ("running" if is_measuring else "pending"),
-                "note": f"实时采集 ({trace_profile})" if is_measuring else f"等待测量 ({trace_profile})",
-                "channels": collect_channels,
+            "scheduler": {
+                "status": "running" if phase == "queued" else "ok",
+                "note": "排队下发中" if phase == "queued" else "已下发配置",
+                "progress": 45 if phase == "queued" else 100,
             },
-            "diagnose": {"status": "pending", "note": "实验结束后诊断"},
-            "strategy": {"status": "ok", "note": record.get("strategy_name")},
-            "controller": {"status": "running", "note": phase_labels.get(phase, phase)},
-            "evaluate": {"status": "pending", "note": "运行中待评价"},
-            "report": {"status": "running" if is_stopping else "pending", "note": "收尾生成中" if is_stopping else "等待结束"},
+            "vllm_exp": {
+                "status": "ok" if is_analyzing else "running",
+                "note": phase_labels.get(phase, phase),
+                "progress": vllm_pct,
+            },
+            "collect": {
+                "status": "off" if trace_profile == "off" else ("ok" if is_analyzing else ("running" if (is_warmup or is_measuring) else "pending")),
+                "note": f"实时采集 ({trace_profile})" if is_measuring else ("采样已完成" if is_analyzing else f"等待测量 ({trace_profile})"),
+                "channels": collect_channels,
+                "progress": 100 if trace_profile == "off" and is_analyzing else collect_pct,
+            },
+            "diagnose": {
+                "status": "running" if is_analyzing else "pending",
+                "note": "跨层瓶颈诊断中…" if is_analyzing else "待采样结束后诊断",
+                "progress": diag_pct,
+            },
+            "strategy": {
+                "status": "running" if is_analyzing else ("ok" if not is_starting else "pending"),
+                "note": "策略匹配中…" if is_analyzing else (record.get("strategy_name") or "待运行"),
+                "progress": 60 if is_analyzing else (100 if not is_starting else 0),
+            },
+            "controller": {
+                "status": "running",
+                "note": phase_labels.get(phase, phase),
+                "progress": ctrl_pct,
+            },
+            "evaluate": {
+                "status": "running" if is_analyzing else "pending",
+                "note": "量化对比计算中…" if is_analyzing else "等待数据采集完成",
+                "progress": eval_pct,
+            },
+            "report": {
+                "status": "running" if is_analyzing else "pending",
+                "note": "生成同源报告中…" if is_analyzing else "待评估后输出",
+                "progress": rpt_pct,
+            },
         }
         decision = dict(decision, label=f"实验运行中 · {phase_labels.get(phase, phase)}", next_action="wait_completion")
         process_trace = f"运行阶段({phase_labels.get(phase, phase)}) → 策略({record.get('strategy_name')}) → 等待完成后评价"
     else:
         loop_stages = {
+            "scheduler": {"status": "ok", "note": "配置已执行", "progress": 100},
+            "vllm_exp": {"status": "ok" if status == "completed" else "alert", "note": f"{summary.get('successful_requests', 0)}/{planned_reqs} 请求", "progress": 100},
             "collect": {
                 "status": "off" if trace_profile == "off" else ("ok" if collect_ok else "warning"),
                 "note": f"采集档位 {trace_profile}",
                 "channels": collect_channels,
+                "progress": 100,
             },
-            "diagnose": {"status": "alert" if diag_primary not in (None, "NO_RULE_TRIGGERED", "INSUFFICIENT_DATA") else ("insufficient" if diag_primary == "INSUFFICIENT_DATA" else "ok"), "note": diag_primary or "未运行诊断"},
-            "strategy": {"status": "defer" if decision.get("decision") == "defer_for_cpu_contention" else ("proposed" if active_diffs else "keep"), "note": record.get("strategy_name")},
-            "controller": {"status": status or "unknown", "note": f"{summary.get('successful_requests', 0)}/{planned_reqs} 请求"},
-            "evaluate": {"status": eval_branch, "note": decision.get("label")},
-            "report": {"status": "ready" if (out / "report.md").is_file() else "pending", "note": "已生成同源报告"},
+            "diagnose": {"status": "alert" if diag_primary not in (None, "NO_RULE_TRIGGERED", "INSUFFICIENT_DATA") else ("insufficient" if diag_primary == "INSUFFICIENT_DATA" else "ok"), "note": diag_primary or "未运行诊断", "progress": 100},
+            "strategy": {"status": "defer" if decision.get("decision") == "defer_for_cpu_contention" else ("proposed" if active_diffs else "keep"), "note": record.get("strategy_name"), "progress": 100},
+            "controller": {"status": status or "unknown", "note": f"{summary.get('successful_requests', 0)}/{planned_reqs} 请求", "progress": 100},
+            "evaluate": {"status": eval_branch, "note": decision.get("label"), "progress": 100},
+            "report": {"status": "ready" if (out / "report.md").is_file() else "pending", "note": "已生成同源报告", "progress": 100 if (out / "report.md").is_file() else 0},
         }
         diag_note = diag_primary if diag_primary and diag_primary != "NO_RULE_TRIGGERED" else "未见系统瓶颈"
         process_trace = (
             f"采集({trace_profile}) → 诊断({diag_note}) → 策略({record.get('strategy_name')}) → 结论({decision.get('label')})"
         )
 
+    last_round_outcome = None
+    if status != "running":
+        e2e_chg = next((m for m in metrics if m.get("metric") == "client_e2e_ms_p95" and m.get("relative_change_pct") is not None), None)
+        last_round_outcome = {
+            "round_label": f"{cfg.get('policy', 'run')} ({trace_profile})",
+            "branch": eval_branch,
+            "delta_pct": e2e_chg.get("relative_change_pct") if e2e_chg else None,
+            "summary": decision.get("label") or status,
+        }
+
     return {
         "kind": "run",
         "id": manifest["run_id"],
+        "live_progress": {
+            "phase": phase,
+            "recorded_requests": recorded_reqs,
+            "planned_requests": planned_reqs,
+        },
+        "last_round_outcome": last_round_outcome,
         "basic": {
             "id": manifest["run_id"],
             "status": status,
@@ -1009,30 +1068,148 @@ def build_comparison_report_view(comp_dir: Path | str) -> dict[str, Any] | None:
 
     eval_branch = _loop_eval_branch(decision.get("decision", ""))
     is_running = manifest.get("status") in ("running", "external_running")
-    running_member = next((m for m in manifest.get("members") or [] if m.get("status") == "running"), None)
+    members = manifest.get("members") or []
+    running_member = next((m for m in members if m.get("status") == "running"), None)
     comp_traces = (manifest.get("config") or {}).get("trace_profiles") or ["sampling"]
-    comp_channels = _build_collect_channels(trace_profiles=comp_traces, is_running=is_running)
-    loop_stages = {
-        "collect": {
-            "status": "running" if is_running else "ok",
-            "note": ", ".join(comp_traces),
-            "channels": comp_channels,
-        },
-        "diagnose": {
-            "status": "pending" if is_running and not issues else ("ok" if not issues else "alert"),
-            "note": f"{len(issues)} 项异常/提醒",
-        },
-        "strategy": {"status": "proposed", "note": record.get("strategy_name")},
-        "controller": {
-            "status": "running" if is_running else manifest.get("status"),
-            "note": (
-                f"第 {running_member.get('repeat')} 轮 {running_member.get('policy')} 运行中 ({completed_members}/{total_members})"
-                if running_member else f"{completed_members}/{total_members} 轮完成"
-            ),
-        },
-        "evaluate": {"status": eval_branch, "note": decision.get("label")},
-        "report": {"status": "ready" if (folder / "report.md").is_file() else "pending", "note": "已生成对照报告" if (folder / "report.md").is_file() else "等待汇总"},
-    }
+
+    results_root = folder.parents[1] if folder.parent.name == ".comparisons" else folder.parent
+    active_run_meta: dict[str, Any] = {}
+    if running_member and running_member.get("run_id"):
+        active_run_meta = _read_json(results_root / str(running_member["run_id"]) / "manifest.json") or {}
+    sub_phase = str(active_run_meta.get("phase") or ("measuring" if running_member else "queued"))
+    sub_cfg = active_run_meta.get("config") or (manifest.get("config") or {}).get("base_config") or {}
+    sub_rec = int(active_run_meta.get("recorded_requests") or 0)
+    sub_plan = int(sub_cfg.get("requests") or 0)
+    sub_sources = active_run_meta.get("sources") or {}
+    active_trace = (running_member or {}).get("trace_profile") or (comp_traces[0] if comp_traces else "sampling")
+    comp_channels = _build_collect_channels(
+        trace_profiles=[active_trace] if is_running and running_member else comp_traces,
+        sources=sub_sources if is_running and sub_sources else None,
+        is_running=is_running,
+    )
+
+    last_done_member = next((m for m in reversed(members) if m.get("status") in ("completed", "failed")), None)
+    last_round_outcome = None
+    if last_done_member and last_done_member.get("run_id"):
+        ld_dir = results_root / str(last_done_member["run_id"])
+        ld_sum = _read_json(ld_dir / "request_summary.json") or {}
+        ld_e2e = _finite_number(ld_sum.get("client_e2e_ms_p95"))
+        ld_ttft = _finite_number(ld_sum.get("client_ttft_ms_p95"))
+        ld_rep = last_done_member.get("repeat")
+        ld_pol = last_done_member.get("policy")
+        ld_tp = last_done_member.get("trace_profile")
+        if last_done_member.get("status") == "failed":
+            last_round_outcome = {
+                "round_label": f"第 {ld_rep} 轮 {ld_pol}/{ld_tp}",
+                "branch": "regression",
+                "delta_pct": None,
+                "summary": f"第 {ld_rep} 轮 {ld_pol}/{ld_tp} 失败：{last_done_member.get('error') or '异常终止'}",
+            }
+        elif ld_pol != "gpu_only":
+            base_m = next(
+                (m for m in members if m.get("repeat") == ld_rep and m.get("policy") == "gpu_only" and m.get("trace_profile") == ld_tp and m.get("status") == "completed" and m.get("run_id")),
+                None,
+            ) or next(
+                (m for m in reversed(members) if m.get("policy") == "gpu_only" and m.get("trace_profile") == ld_tp and m.get("status") == "completed" and m.get("run_id")),
+                None,
+            )
+            base_e2e = _finite_number((_read_json(results_root / str(base_m["run_id"]) / "request_summary.json") or {}).get("client_e2e_ms_p95")) if base_m else None
+            if ld_e2e is not None and base_e2e is not None and base_e2e > 0:
+                delta_pct = round((ld_e2e - base_e2e) / base_e2e * 100.0, 1)
+                if delta_pct <= -2.0:
+                    br, desc = "accept", f"第 {ld_rep} 轮 {ld_pol} 对比基线 E2E {delta_pct:+.1f}%（延迟下降）"
+                elif delta_pct >= 2.0:
+                    br, desc = "regression", f"第 {ld_rep} 轮 {ld_pol} 退化：E2E {delta_pct:+.1f}%（高于基线）"
+                else:
+                    br, desc = "keep", f"第 {ld_rep} 轮 {ld_pol} 持平基线（E2E {delta_pct:+.1f}%）"
+                last_round_outcome = {"round_label": f"第 {ld_rep} 轮 {ld_pol}/{ld_tp}", "branch": br, "delta_pct": delta_pct, "summary": desc}
+            else:
+                last_round_outcome = {"round_label": f"第 {ld_rep} 轮 {ld_pol}/{ld_tp}", "branch": "keep", "delta_pct": None, "summary": f"第 {ld_rep} 轮 {ld_pol} 已测 (E2E {_fmt_val(ld_e2e)}ms)"}
+        else:
+            last_round_outcome = {"round_label": f"第 {ld_rep} 轮 {ld_pol}/{ld_tp}", "branch": "keep", "delta_pct": None, "summary": f"第 {ld_rep} 轮基线完成 (E2E {_fmt_val(ld_e2e)}ms · TTFT {_fmt_val(ld_ttft)}ms)"}
+    elif not is_running:
+        last_round_outcome = {"round_label": f"全部 {completed_members}/{total_members} 轮", "branch": eval_branch, "delta_pct": None, "summary": decision.get("label")}
+
+    if is_running:
+        batch_pct = round(completed_members / max(1, total_members) * 100)
+        req_pct = round(sub_rec / max(1, sub_plan) * 100) if sub_plan else 0
+        is_analyzing = sub_phase in ("stopping", "analyzing")
+        is_measuring = sub_phase == "measuring"
+        is_warmup = sub_phase == "warmup"
+        is_starting = sub_phase in ("queued", "starting_server")
+        vllm_pct = 25 if sub_phase == "queued" else (45 if sub_phase == "starting_server" else (70 if is_warmup else (max(15, min(98, req_pct)) if is_measuring else 100)))
+        collect_pct = 0 if is_starting else (25 if is_warmup else (max(15, min(98, req_pct)) if is_measuring else 100))
+        sub_note = f"{sub_rec}/{sub_plan} 请求" if (is_measuring and sub_plan) else ("加载模型…" if sub_phase == "starting_server" else ("预热…" if is_warmup else ("分析汇总…" if is_analyzing else "准备中")))
+        loop_stages = {
+            "scheduler": {
+                "status": "running" if sub_phase == "queued" else "ok",
+                "note": f"第 {completed_members + 1}/{total_members} 轮下发",
+                "progress": 50 if sub_phase == "queued" else 100,
+            },
+            "vllm_exp": {
+                "status": "ok" if is_analyzing else "running",
+                "note": f"{(running_member or {}).get('policy', '-')} · {sub_note}",
+                "progress": vllm_pct,
+            },
+            "collect": {
+                "status": "off" if active_trace == "off" else ("ok" if is_analyzing else ("running" if (is_warmup or is_measuring) else "pending")),
+                "note": f"{active_trace} · {sub_note}",
+                "channels": comp_channels,
+                "progress": 100 if active_trace == "off" and is_analyzing else collect_pct,
+            },
+            "diagnose": {
+                "status": "running" if is_analyzing else ("alert" if issues else ("ok" if last_done_member else "pending")),
+                "note": "本轮跨层诊断中…" if is_analyzing else (f"{len(issues)} 项异常/提醒" if issues else "待当前子实验结束"),
+                "progress": 65 if is_analyzing else (100 if last_done_member else 0),
+            },
+            "strategy": {
+                "status": "proposed",
+                "note": record.get("strategy_name") or (running_member or {}).get("policy"),
+                "progress": 100,
+            },
+            "controller": {
+                "status": "running",
+                "note": (
+                    f"第 {running_member.get('repeat')} 轮 {running_member.get('policy')} ({completed_members}/{total_members})"
+                    if running_member else f"执行中 ({completed_members}/{total_members})"
+                ),
+                "progress": max(8, min(96, batch_pct + round((vllm_pct / 100) * (100 / max(1, total_members))))),
+            },
+            "evaluate": {
+                "status": "running" if is_analyzing else (last_round_outcome["branch"] if last_round_outcome else "pending"),
+                "note": "本轮指标对比中…" if is_analyzing else (last_round_outcome["summary"] if last_round_outcome else "等待首轮对比"),
+                "progress": 75 if is_analyzing else batch_pct,
+            },
+            "report": {
+                "status": "running" if is_analyzing else "pending",
+                "note": "增量更新汇总…" if is_analyzing else f"已完成 {completed_members}/{total_members} 轮",
+                "progress": batch_pct,
+            },
+        }
+    else:
+        loop_stages = {
+            "scheduler": {"status": "ok", "note": f"已调度 {total_members} 轮", "progress": 100},
+            "vllm_exp": {"status": "ok" if completed_members == total_members else "warn", "note": f"{completed_members}/{total_members} 轮结束", "progress": 100},
+            "collect": {
+                "status": "ok",
+                "note": ", ".join(comp_traces),
+                "channels": comp_channels,
+                "progress": 100,
+            },
+            "diagnose": {
+                "status": "alert" if issues else "ok",
+                "note": f"{len(issues)} 项异常/提醒",
+                "progress": 100,
+            },
+            "strategy": {"status": "proposed", "note": record.get("strategy_name"), "progress": 100},
+            "controller": {
+                "status": manifest.get("status"),
+                "note": f"{completed_members}/{total_members} 轮完成",
+                "progress": 100,
+            },
+            "evaluate": {"status": eval_branch, "note": decision.get("label"), "progress": 100},
+            "report": {"status": "ready" if (folder / "report.md").is_file() else "pending", "note": "已生成对照报告" if (folder / "report.md").is_file() else "等待汇总", "progress": 100 if (folder / "report.md").is_file() else 0},
+        }
 
     process_trace = (
         f"多轮对照({completed_members}/{total_members} 轮) → 候选({record.get('strategy_name')}) → 结论({decision.get('label')})"
@@ -1041,6 +1218,14 @@ def build_comparison_report_view(comp_dir: Path | str) -> dict[str, Any] | None:
     return {
         "kind": "comparison",
         "id": cid,
+        "live_progress": {
+            "phase": sub_phase if is_running else "finished",
+            "recorded_requests": sub_rec,
+            "planned_requests": sub_plan,
+            "completed_rounds": completed_members,
+            "total_rounds": total_members,
+        },
+        "last_round_outcome": last_round_outcome,
         "basic": {
             "id": cid,
             "status": manifest.get("status"),
@@ -1093,32 +1278,77 @@ def build_optimization_report_view(results_root: Path | str, task_id: str) -> di
     last_outcome = (last_round or {}).get("outcome") or ""
 
     opt_trace_profile = (state.get("best_config") or {}).get("trace_profile", "sampling")
-    opt_channels = _build_collect_channels(trace_profiles=[opt_trace_profile], is_running=is_running)
+    active_sub_run = next((r for r in reversed(runs) if r.get("status") == "running"), None)
+    active_sub_meta = _read_json(Path(results_root) / str(active_sub_run["run_id"]) / "manifest.json") if (active_sub_run and active_sub_run.get("run_id")) else {}
+    sub_phase = str((active_sub_meta or {}).get("phase") or ("measuring" if active_sub_run else "queued"))
+    sub_rec = int((active_sub_meta or {}).get("recorded_requests") or 0)
+    sub_plan = int(((active_sub_meta or {}).get("config") or state.get("best_config") or {}).get("requests") or 0)
+    opt_channels = _build_collect_channels(
+        trace_profiles=[opt_trace_profile],
+        sources=(active_sub_meta or {}).get("sources"),
+        is_running=is_running,
+    )
+
+    prev_finished_round = next((r for r in reversed(rounds) if r.get("outcome") in ("accept", "rollback", "inconclusive", "stop")), None)
+    last_round_outcome = None
+    if prev_finished_round:
+        po = prev_finished_round.get("outcome")
+        raw_gains = prev_finished_round.get("paired_ttft_p95_gain_pct")
+        if isinstance(raw_gains, (int, float)) and not isinstance(raw_gains, bool):
+            avg_gain = round(float(raw_gains), 1)
+        elif isinstance(raw_gains, (list, tuple)):
+            vals = [float(x) for x in raw_gains if isinstance(x, (int, float)) and not isinstance(x, bool)]
+            avg_gain = round(sum(vals) / len(vals), 1) if vals else None
+        else:
+            avg_gain = None
+        br = "accept" if po == "accept" else ("regression" if po == "rollback" else "insufficient")
+        lbl = "已采纳更新" if po == "accept" else ("退化/未达标，已回退基线" if po == "rollback" else "样本不足")
+        last_round_outcome = {
+            "round_label": f"第 {prev_finished_round.get('round')} 轮",
+            "branch": br,
+            "delta_pct": avg_gain,
+            "summary": f"第 {prev_finished_round.get('round')} 轮：{lbl}" + (f" (TTFT 改善 {avg_gain:+.1f}%)" if avg_gain is not None else ""),
+        }
+
     if is_running:
+        req_pct = round(sub_rec / max(1, sub_plan) * 100) if sub_plan else 0
+        is_analyzing = sub_phase in ("stopping", "analyzing")
+        is_measuring = sub_phase == "measuring"
+        is_warmup = sub_phase == "warmup"
+        is_starting = sub_phase in ("queued", "starting_server")
+        vllm_pct = 25 if sub_phase == "queued" else (45 if sub_phase == "starting_server" else (70 if is_warmup else (max(15, min(98, req_pct)) if is_measuring else 100)))
+        collect_pct = 0 if is_starting else (25 if is_warmup else (max(15, min(98, req_pct)) if is_measuring else 100))
+        sub_note = f"{sub_rec}/{sub_plan} 请求" if (is_measuring and sub_plan) else ("加载模型…" if sub_phase == "starting_server" else ("预热…" if is_warmup else ("分析汇总…" if is_analyzing else "准备中")))
         if last_round and last_outcome == "running":
             pairs = last_round.get("pairs") or []
             completed_slots = sum(1 for p in pairs for role in p.get("order", []) if role in p)
             total_slots = sum(len(p.get("order", [])) for p in pairs)
+            round_pct = round((completed_slots / max(1, total_slots)) * 100)
             loop_stages = {
+                "scheduler": {"status": "running" if sub_phase == "queued" else "ok", "note": f"第 {current_round}/{max_rounds} 轮 ({completed_slots}/{total_slots})", "progress": 50 if sub_phase == "queued" else 100},
+                "vllm_exp": {"status": "ok" if is_analyzing else "running", "note": f"{(active_sub_run or {}).get('policy', '-')} · {sub_note}", "progress": vllm_pct},
                 "collect": {
-                    "status": "running",
-                    "note": f"第 {current_round}/{max_rounds} 轮对照 ({completed_slots}/{total_slots})",
+                    "status": "ok" if is_analyzing else ("running" if (is_warmup or is_measuring) else "pending"),
+                    "note": f"第 {current_round}/{max_rounds} 轮 ({completed_slots}/{total_slots})",
                     "channels": opt_channels,
+                    "progress": collect_pct,
                 },
-                "diagnose": {"status": "ok", "note": "已触发闭环推荐"},
-                "strategy": {"status": "ok", "note": (last_round.get("candidate_reason") or "自适应候选")},
-                "controller": {"status": "running", "note": f"第 {current_round}/{max_rounds} 轮执行中"},
-                "evaluate": {"status": "pending", "note": "等待本轮成对结束"},
-                "report": {"status": "pending", "note": "运行中"},
+                "diagnose": {"status": "running" if is_analyzing else "ok", "note": "分析本轮子实验…" if is_analyzing else "已触发闭环推荐", "progress": 65 if is_analyzing else 100},
+                "strategy": {"status": "ok", "note": (last_round.get("candidate_reason") or "自适应候选"), "progress": 100},
+                "controller": {"status": "running", "note": f"第 {current_round}/{max_rounds} 轮 ({completed_slots}/{total_slots})", "progress": max(10, round_pct)},
+                "evaluate": {"status": "running" if is_analyzing else (last_round_outcome["branch"] if last_round_outcome else "pending"), "note": (last_round_outcome["summary"] if last_round_outcome else "等待本轮成对结束"), "progress": 75 if is_analyzing else round_pct},
+                "report": {"status": "running" if is_analyzing else "pending", "note": "运行中", "progress": round_pct},
             }
         else:
             loop_stages = {
-                "collect": {"status": "running", "note": "基线测量中", "channels": opt_channels},
-                "diagnose": {"status": "pending", "note": "等待基线采样"},
-                "strategy": {"status": "ok", "note": (state.get("options") or {}).get("strategy") or "adaptive_lru"},
-                "controller": {"status": "running", "note": f"准备第 1/{max_rounds} 轮"},
-                "evaluate": {"status": "pending", "note": "等待对照结果"},
-                "report": {"status": "pending", "note": "运行中"},
+                "scheduler": {"status": "running" if sub_phase == "queued" else "ok", "note": "基线初始化", "progress": 50 if sub_phase == "queued" else 100},
+                "vllm_exp": {"status": "ok" if is_analyzing else "running", "note": f"基线 · {sub_note}", "progress": vllm_pct},
+                "collect": {"status": "ok" if is_analyzing else ("running" if (is_warmup or is_measuring) else "pending"), "note": f"基线测量 · {sub_note}", "channels": opt_channels, "progress": collect_pct},
+                "diagnose": {"status": "running" if is_analyzing else "pending", "note": "诊断基线中…" if is_analyzing else "等待基线采样", "progress": 60 if is_analyzing else 0},
+                "strategy": {"status": "ok", "note": (state.get("options") or {}).get("strategy") or "adaptive_lru", "progress": 100},
+                "controller": {"status": "running", "note": f"准备第 1/{max_rounds} 轮", "progress": max(12, round(vllm_pct * 0.4))},
+                "evaluate": {"status": "pending", "note": "等待对照结果", "progress": 0},
+                "report": {"status": "pending", "note": "运行中", "progress": 0},
             }
         decision = {
             "decision": "running",
@@ -1146,12 +1376,14 @@ def build_optimization_report_view(results_root: Path | str, task_id: str) -> di
 
         report_file = hist_file.parent / "report.md"
         loop_stages = {
-            "collect": {"status": "ok" if runs else "warning", "note": f"共 {len(runs)} 次子实验", "channels": opt_channels},
-            "diagnose": {"status": "ok" if rounds else "warning", "note": f"完成 {current_round} 轮闭环"},
-            "strategy": {"status": "proposed" if rounds else "keep", "note": (state.get("options") or {}).get("strategy") or "adaptive_lru"},
-            "controller": {"status": opt_status_str, "note": state.get("stop_reason") or f"{current_round}/{max_rounds} 轮"},
-            "evaluate": {"status": eval_st, "note": dec_label},
-            "report": {"status": "ready" if report_file.is_file() else "pending", "note": "闭环报告已归档" if report_file.is_file() else "等待报告"},
+            "scheduler": {"status": "ok", "note": f"共 {len(runs)} 次子实验", "progress": 100},
+            "vllm_exp": {"status": "ok" if opt_status_str == "completed" else "warn", "note": f"{len([r for r in runs if r.get('status') == 'completed'])}/{len(runs)} 完成", "progress": 100},
+            "collect": {"status": "ok" if runs else "warning", "note": f"共 {len(runs)} 次子实验", "channels": opt_channels, "progress": 100},
+            "diagnose": {"status": "ok" if rounds else "warning", "note": f"完成 {current_round} 轮闭环", "progress": 100},
+            "strategy": {"status": "proposed" if rounds else "keep", "note": (state.get("options") or {}).get("strategy") or "adaptive_lru", "progress": 100},
+            "controller": {"status": opt_status_str, "note": state.get("stop_reason") or f"{current_round}/{max_rounds} 轮", "progress": 100},
+            "evaluate": {"status": eval_st, "note": dec_label, "progress": 100},
+            "report": {"status": "ready" if report_file.is_file() else "pending", "note": "闭环报告已归档" if report_file.is_file() else "等待报告", "progress": 100 if report_file.is_file() else 0},
         }
         decision = {
             "decision": dec_code,
@@ -1184,6 +1416,12 @@ def build_optimization_report_view(results_root: Path | str, task_id: str) -> di
             "paired_ttft_p95_gain_pct": (last_round or {}).get("paired_ttft_p95_gain_pct"),
         },
         "loop_stages": loop_stages,
+        "last_round_outcome": last_round_outcome,
+        "live_progress": {
+            "phase": sub_phase if is_running else "finished",
+            "recorded_requests": sub_rec,
+            "planned_requests": sub_plan,
+        },
         "rounds": rounds,
         "best_config": best_cfg,
     }

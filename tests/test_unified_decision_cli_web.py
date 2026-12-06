@@ -582,6 +582,114 @@ class UnifiedDecisionCliWebTests(unittest.TestCase):
         aligned_rows = [json.loads(line) for line in (out / "aligned_snapshots.jsonl").read_text().splitlines()]
         self.assertTrue(any(r.get("synchronization", {}).get("blocked_stall_ms", 0) >= 40.0 for r in aligned_rows))
 
+    def test_wsl_nspid_namespace_mapping_matches_kernel_tids(self):
+        from app.collectors import tree_tids
+        from collector.cpu_scheduler import ThreadTracker
+
+        proc_mock = self.root / "proc_mock"
+        task_dir = proc_mock / "885" / "task" / "885"
+        task_dir.mkdir(parents=True)
+        (proc_mock / "885" / "stat").write_text("885 (python3) S 1 885 885\n", encoding="utf-8")
+        (proc_mock / "885" / "status").write_text("Tgid:\t885\nPid:\t885\nNStgid:\t1458\t885\nNSpid:\t1458\t885\n", encoding="utf-8")
+        (task_dir / "status").write_text("Tgid:\t885\nPid:\t885\nNStgid:\t1458\t885\nNSpid:\t1458\t885\n", encoding="utf-8")
+        worker_task = proc_mock / "885" / "task" / "886"
+        worker_task.mkdir(parents=True)
+        (worker_task / "status").write_text("Tgid:\t885\nPid:\t886\nNStgid:\t1458\t885\nNSpid:\t1459\t886\n", encoding="utf-8")
+
+        tids = tree_tids(885, proc_root=proc_mock)
+        self.assertEqual(tids, [885, 886, 1458, 1459])
+
+        tracker = ThreadTracker(target_pids=[885], proc_root=proc_mock)
+        self.assertTrue(tracker.matches(1458, "python3"))
+        self.assertTrue(tracker.matches(1459, "python3"))
+        self.assertEqual(tracker.resolve_tgid(1458), 885)
+        self.assertEqual(tracker.resolve_tgid(1459), 885)
+
+    def test_live_loop_stages_and_last_round_outcome(self):
+        # 1) Running single run with measuring phase + partial requests
+        run_dir = self.root / "run-live-measuring"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        cfg = validate_config({
+            "model_path": str(self.root),
+            "workload_path": str(ROOT / "workloads/smoke.jsonl"),
+            "policy": "cpu_lru",
+            "cpu_kv_blocks": 64,
+            "gpu_kv_blocks": 32,
+            "requests": 10,
+            "sample_interval_ms": 500,
+        })
+        write_json(run_dir / "manifest.json", {
+            "schema_version": 1,
+            "run_id": "run-live-measuring",
+            "status": "running",
+            "phase": "measuring",
+            "config": cfg,
+            "recorded_requests": 4,
+            "artifacts": {"vllm": {"server_pid": None}},
+        })
+        res = self.client.get("/api/v1/runs/run-live-measuring/report-view")
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["live_progress"]["phase"], "measuring")
+        self.assertEqual(body["live_progress"]["recorded_requests"], 4)
+        self.assertEqual(body["live_progress"]["planned_requests"], 10)
+        for key in ("scheduler", "vllm_exp", "collect", "diagnose", "strategy", "controller", "evaluate", "report"):
+            self.assertIn(key, body["loop_stages"])
+            self.assertIn("progress", body["loop_stages"][key])
+        self.assertEqual(body["loop_stages"]["scheduler"]["status"], "ok")
+        self.assertEqual(body["loop_stages"]["vllm_exp"]["status"], "running")
+        self.assertGreater(body["loop_stages"]["vllm_exp"]["progress"], 30)
+        self.assertEqual(body["loop_stages"]["evaluate"]["status"], "pending")
+
+        # 2) Comparison batch while round 2 is running after round 1 regressed
+        base_dir = self._make_run("cmp-r1-base", policy="gpu_only", cpu_blocks=0, e2e_ms=100.0)
+        r2_reg = self._make_run("cmp-r2-reg", policy="cpu_lru", cpu_blocks=64, e2e_ms=120.0)
+        r3_dir = self.root / "cmp-r3-live"
+        r3_dir.mkdir(parents=True, exist_ok=True)
+        write_json(r3_dir / "manifest.json", {
+            "schema_version": 1,
+            "run_id": "cmp-r3-live",
+            "status": "running",
+            "phase": "analyzing",
+            "config": cfg,
+            "recorded_requests": 10,
+            "artifacts": {},
+        })
+        comp_dir = self.root / ".comparisons" / "cmp-live-001"
+        comp_dir.mkdir(parents=True, exist_ok=True)
+        write_json(comp_dir / "manifest.json", {
+            "schema_version": 1,
+            "comparison_id": "cmp-live-001",
+            "status": "running",
+            "phase": "running",
+            "created_at_utc": "2026-12-06T00:05:00Z",
+            "config": {"base_config": cfg, "policies": ["gpu_only", "cpu_lru"], "trace_profiles": ["ebpf"], "repetitions": 2},
+            "completed_runs": 2,
+            "planned_runs": 4,
+            "members": [
+                {"repeat": 1, "policy": "gpu_only", "trace_profile": "ebpf", "run_id": base_dir.name, "status": "completed"},
+                {"repeat": 1, "policy": "cpu_lru", "trace_profile": "ebpf", "run_id": r2_reg.name, "status": "completed"},
+                {"repeat": 2, "policy": "cpu_lru", "trace_profile": "ebpf", "run_id": "cmp-r3-live", "status": "running"},
+                {"repeat": 2, "policy": "gpu_only", "trace_profile": "ebpf", "run_id": None, "status": "pending"},
+            ],
+        })
+        comp_res = self.client.get("/api/v1/comparisons/cmp-live-001/report-view")
+        self.assertEqual(comp_res.status_code, 200)
+        comp_body = comp_res.json()
+        self.assertEqual(comp_body["live_progress"]["phase"], "analyzing")
+        self.assertEqual(comp_body["loop_stages"]["evaluate"]["status"], "running")
+        self.assertIsNotNone(comp_body["last_round_outcome"])
+        self.assertEqual(comp_body["last_round_outcome"]["branch"], "regression")
+        self.assertGreater(comp_body["last_round_outcome"]["delta_pct"], 10.0)
+
+        # 3) HTML UI controls are served cleanly with v=5 assets
+        for page in ("/monitor", "/report"):
+            html = self.client.get(page).text
+            self.assertIn("id=\"loop-stage-stepper\"", html)
+            self.assertIn("id=\"loop-last-round-latch\"", html)
+            self.assertIn("node-prog-fill", html)
+            self.assertIn("app.js?v=5", html)
+
 
 if __name__ == "__main__":
     unittest.main()

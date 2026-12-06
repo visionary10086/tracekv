@@ -31,8 +31,8 @@
 
 BEGIN
 {
-    printf("CLOCK|wall_ns=%llu|mono_ns=%llu\n",
-           (uint64)nsecs(realtime), (uint64)nsecs(monotonic));
+    printf("CLOCK|mono_ns=%llu\n",
+           (uint64)nsecs(monotonic));
     printf("HEADER|type|data\n");
     @matched = 0;
     @runwait_matched = 0;
@@ -46,6 +46,40 @@ BEGIN
     @dup_wakeup = 0;
     @exit_cleanup = 0;
     @map_overflow = 0;
+    @bt_ns_level = (uint64)curtask->thread_pid->level;
+}
+
+/* Record root-namespace TID -> caller-namespace TID mapping when running in a child PID namespace (e.g. WSL2/containers). */
+rawtracepoint:sched_wakeup
+{
+    if (@bt_ns_level > 0) {
+        $p = (struct task_struct *)arg0;
+        if ((uint64)$p->thread_pid->level >= @bt_ns_level) {
+            if (@bt_ns_level == 1) {
+                @ns_tid[$p->pid] = (uint64)$p->thread_pid->numbers[1].nr;
+            } else if (@bt_ns_level == 2) {
+                @ns_tid[$p->pid] = (uint64)$p->thread_pid->numbers[2].nr;
+            } else if (@bt_ns_level == 3) {
+                @ns_tid[$p->pid] = (uint64)$p->thread_pid->numbers[3].nr;
+            }
+        }
+    }
+}
+
+rawtracepoint:sched_switch
+{
+    if (@bt_ns_level > 0) {
+        $next = (struct task_struct *)arg2;
+        if ((uint64)$next->thread_pid->level >= @bt_ns_level) {
+            if (@bt_ns_level == 1) {
+                @ns_tid[$next->pid] = (uint64)$next->thread_pid->numbers[1].nr;
+            } else if (@bt_ns_level == 2) {
+                @ns_tid[$next->pid] = (uint64)$next->thread_pid->numbers[2].nr;
+            } else if (@bt_ns_level == 3) {
+                @ns_tid[$next->pid] = (uint64)$next->thread_pid->numbers[3].nr;
+            }
+        }
+    }
 }
 
 /* ---------------- 1. Scheduler Wakeup Probes ---------------- */
@@ -85,7 +119,25 @@ tracepoint:sched:sched_switch
         return;
     }
 
-    $match_outgoing = (TARGET_TGID == 0) || (curtask->tgid == TARGET_TGID);
+    $prev_out_tid = (uint64)args.prev_pid;
+    $cur_tgid = (uint64)curtask->tgid;
+    if (@bt_ns_level > 0 && (uint64)curtask->thread_pid->level >= @bt_ns_level) {
+        if (@bt_ns_level == 1) {
+            $prev_out_tid = (uint64)curtask->thread_pid->numbers[1].nr;
+            $cur_tgid = (uint64)curtask->group_leader->thread_pid->numbers[1].nr;
+        } else if (@bt_ns_level == 2) {
+            $prev_out_tid = (uint64)curtask->thread_pid->numbers[2].nr;
+            $cur_tgid = (uint64)curtask->group_leader->thread_pid->numbers[2].nr;
+        } else if (@bt_ns_level == 3) {
+            $prev_out_tid = (uint64)curtask->thread_pid->numbers[3].nr;
+            $cur_tgid = (uint64)curtask->group_leader->thread_pid->numbers[3].nr;
+        }
+        if (args.prev_pid != 0 && $prev_out_tid != 0) {
+            @ns_tid[args.prev_pid] = $prev_out_tid;
+        }
+    }
+
+    $match_outgoing = (TARGET_TGID == 0) || ($cur_tgid == (uint64)TARGET_TGID);
     if ($match_outgoing) {
         /* Preempt-to-run record */
         if (args.prev_state == 0 && args.prev_pid != 0) {
@@ -98,8 +150,8 @@ tracepoint:sched:sched_switch
         if ($in_ts != 0) {
             $end_ts = nsecs(monotonic);
             $dur = $end_ts - $in_ts;
-            printf("ONCPU|%llu|%d|%d|%llu|%s\n",
-                   $end_ts, args.prev_pid, cpu, $dur, args.prev_comm);
+            printf("ONCPU|%llu|%llu|%d|%llu|%s\n",
+                   $end_ts, $prev_out_tid, cpu, $dur, args.prev_comm);
             delete(@on_cpu_start[args.prev_pid]);
             @oncpu_matched++;
         }
@@ -109,13 +161,18 @@ tracepoint:sched:sched_switch
         @on_cpu_start[args.next_pid] = nsecs(monotonic);
     }
 
+    $next_out_tid = (uint64)args.next_pid;
+    if (@bt_ns_level > 0 && @ns_tid[args.next_pid] != 0) {
+        $next_out_tid = @ns_tid[args.next_pid];
+    }
+
     /* Wakeup-to-run */
     $wakeup_ts = @enqueue_ts[args.next_pid];
     if ($wakeup_ts != 0) {
         $switch_ts = nsecs(monotonic);
         $latency = $switch_ts - $wakeup_ts;
-        printf("SCHED|%llu|%llu|%d|%d|%llu|%s\n",
-               $switch_ts, $wakeup_ts, args.next_pid, cpu, $latency, args.next_comm);
+        printf("SCHED|%llu|%llu|%llu|%d|%llu|%s\n",
+               $switch_ts, $wakeup_ts, $next_out_tid, cpu, $latency, args.next_comm);
         delete(@enqueue_ts[args.next_pid]);
         delete(@preempt_ts[args.next_pid]);
         @matched++;
@@ -125,8 +182,8 @@ tracepoint:sched:sched_switch
         if ($preempt_ts != 0) {
             $switch_ts = nsecs(monotonic);
             $wait = $switch_ts - $preempt_ts;
-            printf("RUNWAIT|%llu|%llu|%d|%d|%llu|%s\n",
-                   $switch_ts, $preempt_ts, args.next_pid, cpu, $wait, args.next_comm);
+            printf("RUNWAIT|%llu|%llu|%llu|%d|%llu|%s\n",
+                   $switch_ts, $preempt_ts, $next_out_tid, cpu, $wait, args.next_comm);
             delete(@preempt_ts[args.next_pid]);
             @runwait_matched++;
         } else {
@@ -144,10 +201,24 @@ tracepoint:exceptions:page_fault_user
     if (comm == "bpftrace") {
         return;
     }
-    if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
+    $out_tid = (uint64)tid;
+    $out_tgid = (uint64)curtask->tgid;
+    if (@bt_ns_level > 0 && (uint64)curtask->thread_pid->level >= @bt_ns_level) {
+        if (@bt_ns_level == 1) {
+            $out_tid = (uint64)curtask->thread_pid->numbers[1].nr;
+            $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[1].nr;
+        } else if (@bt_ns_level == 2) {
+            $out_tid = (uint64)curtask->thread_pid->numbers[2].nr;
+            $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[2].nr;
+        } else if (@bt_ns_level == 3) {
+            $out_tid = (uint64)curtask->thread_pid->numbers[3].nr;
+            $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[3].nr;
+        }
+    }
+    if (TARGET_TGID == 0 || $out_tgid == (uint64)TARGET_TGID) {
         $now = nsecs(monotonic);
-        printf("FAULT|%llu|%d|0x%lx|0x%lx|%lu|%s|user_page_fault\n",
-               $now, tid, args.address, args.ip, args.error_code, comm);
+        printf("FAULT|%llu|%llu|0x%lx|0x%lx|%lu|%s|user_page_fault\n",
+               $now, $out_tid, args.address, args.ip, args.error_code, comm);
         @user_faults++;
     }
 }
@@ -157,10 +228,24 @@ tracepoint:exceptions:page_fault_kernel
     if (comm == "bpftrace") {
         return;
     }
-    if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
+    $out_tid = (uint64)tid;
+    $out_tgid = (uint64)curtask->tgid;
+    if (@bt_ns_level > 0 && (uint64)curtask->thread_pid->level >= @bt_ns_level) {
+        if (@bt_ns_level == 1) {
+            $out_tid = (uint64)curtask->thread_pid->numbers[1].nr;
+            $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[1].nr;
+        } else if (@bt_ns_level == 2) {
+            $out_tid = (uint64)curtask->thread_pid->numbers[2].nr;
+            $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[2].nr;
+        } else if (@bt_ns_level == 3) {
+            $out_tid = (uint64)curtask->thread_pid->numbers[3].nr;
+            $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[3].nr;
+        }
+    }
+    if (TARGET_TGID == 0 || $out_tgid == (uint64)TARGET_TGID) {
         $now = nsecs(monotonic);
-        printf("FAULT|%llu|%d|0x%lx|0x%lx|%lu|%s|kernel_page_fault\n",
-               $now, tid, args.address, args.ip, args.error_code, comm);
+        printf("FAULT|%llu|%llu|0x%lx|0x%lx|%lu|%s|kernel_page_fault\n",
+               $now, $out_tid, args.address, args.ip, args.error_code, comm);
         @kernel_faults++;
     }
 }
@@ -172,7 +257,13 @@ tracepoint:vmscan:mm_vmscan_direct_reclaim_begin
     if (comm == "bpftrace") {
         return;
     }
-    if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
+    $out_tgid = (uint64)curtask->tgid;
+    if (@bt_ns_level > 0 && (uint64)curtask->group_leader->thread_pid->level >= @bt_ns_level) {
+        if (@bt_ns_level == 1) { $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[1].nr; }
+        else if (@bt_ns_level == 2) { $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[2].nr; }
+        else if (@bt_ns_level == 3) { $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[3].nr; }
+    }
+    if (TARGET_TGID == 0 || $out_tgid == (uint64)TARGET_TGID) {
         @reclaim_start[tid] = nsecs(monotonic);
     }
 }
@@ -182,13 +273,27 @@ tracepoint:vmscan:mm_vmscan_direct_reclaim_end
     if (comm == "bpftrace") {
         return;
     }
-    if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
+    $out_tid = (uint64)tid;
+    $out_tgid = (uint64)curtask->tgid;
+    if (@bt_ns_level > 0 && (uint64)curtask->thread_pid->level >= @bt_ns_level) {
+        if (@bt_ns_level == 1) {
+            $out_tid = (uint64)curtask->thread_pid->numbers[1].nr;
+            $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[1].nr;
+        } else if (@bt_ns_level == 2) {
+            $out_tid = (uint64)curtask->thread_pid->numbers[2].nr;
+            $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[2].nr;
+        } else if (@bt_ns_level == 3) {
+            $out_tid = (uint64)curtask->thread_pid->numbers[3].nr;
+            $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[3].nr;
+        }
+    }
+    if (TARGET_TGID == 0 || $out_tgid == (uint64)TARGET_TGID) {
         $start = @reclaim_start[tid];
         if ($start != 0) {
             $end_ts = nsecs(monotonic);
             $dur = $end_ts - $start;
-            printf("RECLAIM|%llu|%d|%llu|%d\n",
-                   $end_ts, tid, $dur, args.nr_reclaimed);
+            printf("RECLAIM|%llu|%llu|%llu|%d\n",
+                   $end_ts, $out_tid, $dur, args.nr_reclaimed);
             delete(@reclaim_start[tid]);
             @reclaim_matched++;
         }
@@ -200,7 +305,13 @@ tracepoint:compaction:mm_compaction_begin
     if (comm == "bpftrace") {
         return;
     }
-    if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
+    $out_tgid = (uint64)curtask->tgid;
+    if (@bt_ns_level > 0 && (uint64)curtask->group_leader->thread_pid->level >= @bt_ns_level) {
+        if (@bt_ns_level == 1) { $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[1].nr; }
+        else if (@bt_ns_level == 2) { $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[2].nr; }
+        else if (@bt_ns_level == 3) { $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[3].nr; }
+    }
+    if (TARGET_TGID == 0 || $out_tgid == (uint64)TARGET_TGID) {
         @compact_start[tid] = nsecs(monotonic);
     }
 }
@@ -210,13 +321,27 @@ tracepoint:compaction:mm_compaction_end
     if (comm == "bpftrace") {
         return;
     }
-    if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
+    $out_tid = (uint64)tid;
+    $out_tgid = (uint64)curtask->tgid;
+    if (@bt_ns_level > 0 && (uint64)curtask->thread_pid->level >= @bt_ns_level) {
+        if (@bt_ns_level == 1) {
+            $out_tid = (uint64)curtask->thread_pid->numbers[1].nr;
+            $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[1].nr;
+        } else if (@bt_ns_level == 2) {
+            $out_tid = (uint64)curtask->thread_pid->numbers[2].nr;
+            $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[2].nr;
+        } else if (@bt_ns_level == 3) {
+            $out_tid = (uint64)curtask->thread_pid->numbers[3].nr;
+            $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[3].nr;
+        }
+    }
+    if (TARGET_TGID == 0 || $out_tgid == (uint64)TARGET_TGID) {
         $start = @compact_start[tid];
         if ($start != 0) {
             $end_ts = nsecs(monotonic);
             $dur = $end_ts - $start;
-            printf("COMPACT|%llu|%d|%llu|%d\n",
-                   $end_ts, tid, $dur, args.status);
+            printf("COMPACT|%llu|%llu|%llu|%d\n",
+                   $end_ts, $out_tid, $dur, args.status);
             delete(@compact_start[tid]);
             @compact_matched++;
         }
@@ -230,7 +355,13 @@ tracepoint:syscalls:sys_enter_futex
     if (comm == "bpftrace") {
         return;
     }
-    if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
+    $out_tgid = (uint64)curtask->tgid;
+    if (@bt_ns_level > 0 && (uint64)curtask->group_leader->thread_pid->level >= @bt_ns_level) {
+        if (@bt_ns_level == 1) { $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[1].nr; }
+        else if (@bt_ns_level == 2) { $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[2].nr; }
+        else if (@bt_ns_level == 3) { $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[3].nr; }
+    }
+    if (TARGET_TGID == 0 || $out_tgid == (uint64)TARGET_TGID) {
         @futex_start[tid] = nsecs(monotonic);
     }
 }
@@ -240,13 +371,27 @@ tracepoint:syscalls:sys_exit_futex
     if (comm == "bpftrace") {
         return;
     }
-    if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
+    $out_tid = (uint64)tid;
+    $out_tgid = (uint64)curtask->tgid;
+    if (@bt_ns_level > 0 && (uint64)curtask->thread_pid->level >= @bt_ns_level) {
+        if (@bt_ns_level == 1) {
+            $out_tid = (uint64)curtask->thread_pid->numbers[1].nr;
+            $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[1].nr;
+        } else if (@bt_ns_level == 2) {
+            $out_tid = (uint64)curtask->thread_pid->numbers[2].nr;
+            $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[2].nr;
+        } else if (@bt_ns_level == 3) {
+            $out_tid = (uint64)curtask->thread_pid->numbers[3].nr;
+            $out_tgid = (uint64)curtask->group_leader->thread_pid->numbers[3].nr;
+        }
+    }
+    if (TARGET_TGID == 0 || $out_tgid == (uint64)TARGET_TGID) {
         $start = @futex_start[tid];
         if ($start != 0) {
             $end_ts = nsecs(monotonic);
             $dur = $end_ts - $start;
-            printf("FUTEX|%llu|%d|%llu|%ld|%s\n",
-                   $end_ts, tid, $dur, args.ret, comm);
+            printf("FUTEX|%llu|%llu|%llu|%ld|%s\n",
+                   $end_ts, $out_tid, $dur, args.ret, comm);
             delete(@futex_start[tid]);
             @futex_matched++;
         }
@@ -281,6 +426,9 @@ tracepoint:sched:sched_process_exit
         delete(@futex_start[args.pid]);
         @exit_cleanup++;
     }
+    if (@ns_tid[args.pid] != 0) {
+        delete(@ns_tid[args.pid]);
+    }
 }
 
 END
@@ -304,6 +452,8 @@ END
     clear(@reclaim_start);
     clear(@compact_start);
     clear(@futex_start);
+    clear(@ns_tid);
+    clear(@bt_ns_level);
     clear(@matched);
     clear(@runwait_matched);
     clear(@oncpu_matched);

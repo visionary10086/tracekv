@@ -51,14 +51,14 @@ class TestAnomalyRobustness(unittest.TestCase):
             "STAT|unknown_counter|999",                     # Unknown stat counter
             "STAT|not_an_int",                              # Malformed stat
             "SCHED|400|100|10|0|50000|comm_with|pipe|char", # Comm with pipe characters
-            "SCHED|500|200|10|0|30000|vllm",                # Valid event
-            "FAULT|550|10|0x1000|0x2000|0|vllm|minor_fault",# Valid fault
+            "SCHED|500|200|999999999|0|30000|vllm",                # Valid event
+            "FAULT|550|999999999|0x1000|0x2000|0|vllm|minor_fault",# Valid fault
             "STAT|matched|1",
             "STAT|map_overflow|2",
         ]
         stream = io.StringIO("\n".join(corrupted_lines) + "\n")
         output = io.StringIO()
-        res = process_stream(stream, run_id="anomaly-test", output=output, target_pids=[10])
+        res = process_stream(stream, run_id="anomaly-test", output=output, target_pids=[999999999])
 
         # Verify that parser survived corrupted input without raising exceptions
         self.assertIsNotNone(res)

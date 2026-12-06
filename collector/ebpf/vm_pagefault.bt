@@ -34,8 +34,8 @@
 
 BEGIN
 {
-    printf("CLOCK|wall_ns=%llu|mono_ns=%llu\n",
-           (uint64)nsecs(realtime), (uint64)nsecs(monotonic));
+    printf("CLOCK|mono_ns=%llu\n",
+           (uint64)nsecs(monotonic));
     printf("HEADER|ts_ns|tid|address|ip|error_code|comm|fault_type\n");
     @user_faults = 0;
     @kernel_faults = 0;

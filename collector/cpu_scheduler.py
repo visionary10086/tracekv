@@ -232,35 +232,40 @@ def parse_stat(line: str) -> tuple[str, int] | None:
 
 
 def parse_clock(line: str) -> ClockAnchor | None:
-    """Parse a ``CLOCK|wall_ns=<n>|mono_ns=<n>`` line emitted by bpftrace BEGIN.
+    """Parse a ``CLOCK|wall_ns=<n>|mono_ns=<n>`` or ``CLOCK|mono_ns=<n>`` line emitted by bpftrace BEGIN.
 
     Returns a :class:`ClockAnchor` on success, ``None`` on malformed input.
 
-    Example input::
-
-        CLOCK|wall_ns=1700000000000000000|mono_ns=12345678901234
-
-    The two timestamps are captured by the kernel at the same instant,
-    providing an anchor for converting subsequent CLOCK_MONOTONIC event
-    timestamps to UTC wall-clock nanoseconds via :func:`to_wall_ns`.
+    Supports both legacy dual-clock output (``CLOCK|wall_ns=...|mono_ns=...``)
+    and monotonic-only output (``CLOCK|mono_ns=...``, compatible with
+    bpftrace 0.20.x where ``nsecs(realtime)`` is rejected), capturing userspace
+    ``time.time_ns()`` as the paired wall clock when ``wall_ns`` is omitted.
     """
     if not line.startswith("CLOCK|"):
         return None
     parts = line.split("|")
-    if len(parts) != 3:
-        return None
     try:
-        wall_part = parts[1]   # "wall_ns=<n>"
-        mono_part = parts[2]   # "mono_ns=<n>"
-        if not wall_part.startswith("wall_ns=") or not mono_part.startswith("mono_ns="):
-            return None
-        wall_ns = int(wall_part[len("wall_ns="):])
-        mono_ns = int(mono_part[len("mono_ns="):])
+        if len(parts) == 2:
+            mono_part = parts[1]
+            if not mono_part.startswith("mono_ns="):
+                return None
+            mono_ns = int(mono_part[len("mono_ns="):])
+            if mono_ns <= 0:
+                return None
+            return ClockAnchor(wall_ns=time.time_ns(), monotonic_ns=mono_ns)
+        if len(parts) == 3:
+            wall_part = parts[1]   # "wall_ns=<n>"
+            mono_part = parts[2]   # "mono_ns=<n>"
+            if not wall_part.startswith("wall_ns=") or not mono_part.startswith("mono_ns="):
+                return None
+            wall_ns = int(wall_part[len("wall_ns="):])
+            mono_ns = int(mono_part[len("mono_ns="):])
+            if wall_ns <= 0 or mono_ns <= 0:
+                return None
+            return ClockAnchor(wall_ns=wall_ns, monotonic_ns=mono_ns)
     except (ValueError, IndexError):
         return None
-    if wall_ns <= 0 or mono_ns <= 0:
-        return None
-    return ClockAnchor(wall_ns=wall_ns, monotonic_ns=mono_ns)
+    return None
 
 
 def to_wall_ns(mono_ns: int, anchor: ClockAnchor) -> int:
@@ -533,28 +538,50 @@ class ThreadTracker:
         target_pids: list[int] | set[int] | None = None,
         target_comm: str | None = None,
         auto_expand: bool = True,
+        proc_root: Path | str = "/proc",
     ):
         self.target_pids: list[int] | None = list(target_pids) if target_pids is not None else None
         self.target_comm: str | None = target_comm
         self.auto_expand: bool = auto_expand
+        self.proc_root: Path = Path(proc_root)
         self._target_tids: set[int] = set(self.target_pids) if self.target_pids else set()
         self._tid_to_tgid: dict[int, int] = {}
+        self._last_refresh_ns: int = 0
         if self.target_pids and self.auto_expand:
             self.refresh()
 
+    @staticmethod
+    def _read_nspids(status_path: Path) -> list[int]:
+        """Parse NSpid integers (root/host namespace TID ... current namespace TID) from /proc/<tid>/status."""
+        try:
+            for line in status_path.read_text(encoding="utf-8").splitlines():
+                if line.startswith("NSpid:"):
+                    return [int(tok) for tok in line.split(":", 1)[1].split() if tok.isdigit()]
+        except (OSError, ValueError):
+            pass
+        return []
+
     def refresh(self) -> None:
-        """Scan /proc/<pid>/task for all target PIDs to update active TIDs and TGID map."""
+        """Scan /proc/<pid>/task (including NSpid host-namespace TIDs) to update active TIDs and TGID map."""
         if not self.target_pids:
             return
+        self._last_refresh_ns = time.monotonic_ns()
         for pid in self.target_pids:
+            root_pids = self._read_nspids(self.proc_root / str(pid) / "status")
+            for rp in root_pids:
+                self._target_tids.add(rp)
+                self._tid_to_tgid[rp] = pid
             try:
-                task_dir = Path(f"/proc/{pid}/task")
+                task_dir = self.proc_root / str(pid) / "task"
                 if task_dir.is_dir():
                     for entry in task_dir.iterdir():
                         if entry.name.isdigit():
                             tid = int(entry.name)
                             self._target_tids.add(tid)
                             self._tid_to_tgid[tid] = pid
+                            for ns_tid in self._read_nspids(entry / "status"):
+                                self._target_tids.add(ns_tid)
+                                self._tid_to_tgid[ns_tid] = pid
             except (OSError, PermissionError):
                 pass
 
@@ -571,13 +598,18 @@ class ThreadTracker:
             if tid in self._target_tids:
                 pid_match = True
             elif self.auto_expand:
-                tgid = self.resolve_tgid_from_proc(tid)
+                tgid = self.resolve_tgid_from_proc(tid, proc_root=self.proc_root)
                 if tgid is not None and tgid in self.target_pids:
                     self._target_tids.add(tid)
                     self._tid_to_tgid[tid] = tgid
+                    for ns_tid in self._read_nspids(self.proc_root / str(tid) / "status"):
+                        self._target_tids.add(ns_tid)
+                        self._tid_to_tgid[ns_tid] = tgid
                     pid_match = True
                 else:
-                    pid_match = False
+                    if time.monotonic_ns() - self._last_refresh_ns >= 250_000_000:
+                        self.refresh()
+                    pid_match = tid in self._target_tids
             else:
                 pid_match = False
 
@@ -592,10 +624,10 @@ class ThreadTracker:
         return self._tid_to_tgid.get(tid)
 
     @staticmethod
-    def resolve_tgid_from_proc(tid: int) -> int | None:
+    def resolve_tgid_from_proc(tid: int, proc_root: Path = Path("/proc")) -> int | None:
         """Inspect /proc/<tid>/status to read the Tgid field."""
         try:
-            status_path = Path(f"/proc/{tid}/status")
+            status_path = proc_root / str(tid) / "status"
             if not status_path.exists():
                 return None
             for line in status_path.read_text(encoding="utf-8").splitlines():
@@ -742,6 +774,11 @@ def stats_to_dict(result: CollectorResult) -> dict:
             "mean_ns": round(s.mean_ns, 2) if s.mean_ns is not None else None,
             "top_comms": s.top_comms,
         }
+    if result.kernel_clock_anchor is not None:
+        d["kernel_clock_anchor"] = {
+            "wall_ns": result.kernel_clock_anchor.wall_ns,
+            "monotonic_ns": result.kernel_clock_anchor.monotonic_ns,
+        }
     if result.end_anchor is not None:
         d["end_wall_ns"] = result.end_anchor.wall_ns
         d["end_monotonic_ns"] = result.end_anchor.monotonic_ns
@@ -875,6 +912,7 @@ def process_stream(
                     "tid": rw.tid,
                     "cpu": rw.cpu,
                     "comm": rw.comm,
+                    "unit": "ns",
                     "is_target": rw_is_target,
                 }
                 output.write(json.dumps(rw_record) + "\n")
@@ -910,6 +948,7 @@ def process_stream(
                                 "tid": oncpu_tid,
                                 "cpu": oncpu_cpu,
                                 "comm": oncpu_comm,
+                                "unit": "ns",
                                 "is_target": oncpu_is_tgt,
                             }
                             output.write(json.dumps(oncpu_record) + "\n")
@@ -947,16 +986,18 @@ def process_stream(
                             else None
                         )
                         f_is_tgt = tracker.matches(f_tid, f_comm)
+                        f_tgid = tracker.resolve_tgid(f_tid) if f_is_tgt else None
                         f_record = {
                             "metric": f_type,
                             "run_id": run_id,
                             "timestamp_ns": f_ts_ns,
                             "timestamp_wall_ns": f_wall_ns,
                             "value": 0,
-                            "pid": None,
+                            "pid": f_tgid,
                             "tid": f_tid,
                             "cpu": None,
                             "comm": f_comm,
+                            "unit": "ns",
                             "is_target": f_is_tgt,
                         }
                         output.write(json.dumps(f_record) + "\n")
@@ -981,16 +1022,18 @@ def process_stream(
                             else None
                         )
                         r_is_tgt = tracker.matches(r_tid, "")
+                        r_tgid = tracker.resolve_tgid(r_tid) if r_is_tgt else None
                         r_record = {
                             "metric": "direct_reclaim",
                             "run_id": run_id,
                             "timestamp_ns": r_end_ns,
                             "timestamp_wall_ns": r_wall_ns,
                             "value": r_dur_ns,
-                            "pid": None,
+                            "pid": r_tgid,
                             "tid": r_tid,
                             "cpu": None,
                             "comm": "",
+                            "unit": "ns",
                             "is_target": r_is_tgt,
                         }
                         output.write(json.dumps(r_record) + "\n")
@@ -1015,16 +1058,18 @@ def process_stream(
                             else None
                         )
                         c_is_tgt = tracker.matches(c_tid, "")
+                        c_tgid = tracker.resolve_tgid(c_tid) if c_is_tgt else None
                         c_record = {
                             "metric": "compaction",
                             "run_id": run_id,
                             "timestamp_ns": c_end_ns,
                             "timestamp_wall_ns": c_wall_ns,
                             "value": c_dur_ns,
-                            "pid": None,
+                            "pid": c_tgid,
                             "tid": c_tid,
                             "cpu": None,
                             "comm": "",
+                            "unit": "ns",
                             "is_target": c_is_tgt,
                         }
                         output.write(json.dumps(c_record) + "\n")
@@ -1050,16 +1095,18 @@ def process_stream(
                             else None
                         )
                         fu_is_tgt = tracker.matches(fu_tid, fu_comm)
+                        fu_tgid = tracker.resolve_tgid(fu_tid) if fu_is_tgt else None
                         fu_record = {
                             "metric": "blocked",
                             "run_id": run_id,
                             "timestamp_ns": fu_end_ns,
                             "timestamp_wall_ns": fu_wall_ns,
                             "value": fu_dur_ns,
-                            "pid": None,
+                            "pid": fu_tgid,
                             "tid": fu_tid,
                             "cpu": None,
                             "comm": fu_comm,
+                            "unit": "ns",
                             "is_target": fu_is_tgt,
                         }
                         output.write(json.dumps(fu_record) + "\n")
@@ -1208,7 +1255,7 @@ def find_kernel_headers() -> Path | None:
                 return cand
 
     # Fallback: wildcard glob for any kernel-headers* directory with kconfig.h
-    for pat in ["/home/dager/kernel-headers*", "/tmp/kernel-headers*", str(Path.home() / "kernel-headers*")]:
+    for pat in [str(Path.home() / "kernel-headers*"), "/home/dager/kernel-headers*", "/tmp/kernel-headers*"]:
         for p in sorted(glob.glob(pat)):
             cand = Path(p)
             if (cand / "include" / "linux" / "kconfig.h").exists():
@@ -1433,7 +1480,9 @@ def run_collector(
         result.target_stats = stream_result.target_stats
         result.scope = stream_result.scope
         result.target_pids = stream_result.target_pids
+        result.target_tids = stream_result.target_tids
         result.target_comm = stream_result.target_comm
+        result.kernel_clock_anchor = stream_result.kernel_clock_anchor
         result.end_anchor = stream_result.end_anchor
 
         try:

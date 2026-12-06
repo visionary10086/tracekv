@@ -302,7 +302,14 @@ class Comparisons:
         found = []
         for path in sorted(self.root.iterdir(), reverse=True):
             if path.is_dir() and not path.is_symlink():
-                manifest = self.get(path.name)["manifest"]
+                try:
+                    manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if manifest.get("status") == "running" and not (
+                    path.name == self.active_id and self.thread and self.thread.is_alive()
+                ):
+                    manifest["status"] = "external_running" if alive(manifest.get("owner_identity")) else "interrupted"
                 if optimization_id is None or manifest.get("optimization_id", path.name) == optimization_id:
                     found.append(manifest)
                     if len(found) == 100:

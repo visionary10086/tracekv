@@ -31,8 +31,8 @@
 
 BEGIN
 {
-    printf("CLOCK|wall_ns=%llu|mono_ns=%llu\n",
-           (uint64)nsecs(realtime), (uint64)nsecs(monotonic));
+    printf("CLOCK|mono_ns=%llu\n",
+           (uint64)nsecs(monotonic));
     printf("HEADER|end_ns|tid|duration_ns|ret|comm\n");
     @futex_matched = 0;
     @unmatched_exit = 0;

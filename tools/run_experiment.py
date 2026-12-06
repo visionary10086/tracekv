@@ -586,11 +586,13 @@ def execute(out, cfg):
                     manifest["status"]="failed"
         manifest["recorded_requests"] = len(records)
         manifest["finished_at_utc"] = utc_now()
-        manifest["phase"] = "finished"
+        manifest["phase"] = "analyzing"
         write_json(out / "manifest.json", manifest)
         try:
             analyze(out)
         finally:
+            manifest["phase"] = "finished"
+            write_json(out / "manifest.json", manifest)
             gpu_lease.release()
             lease.release()
     return 0 if manifest["status"] == "completed" else 2

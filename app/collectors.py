@@ -16,19 +16,32 @@ def capability():
         permitted |= bool(bits & (1 << 21)) or bool(bits & (1 << 38) and bits & (1 << 39))
     except (OSError, StopIteration, ValueError):
         pass
+    tracefs_ok = False
+    for p in ("/sys/kernel/tracing", "/sys/kernel/debug/tracing"):
+        try:
+            if Path(p).is_dir() and os.access(p, os.R_OK):
+                tracefs_ok = True
+                break
+        except OSError:
+            continue
     missing = []
     if not binary:
         missing.append("bpftrace_binary")
     if not permitted:
         missing.extend(["CAP_BPF", "CAP_PERFMON"])
+    if not tracefs_ok:
+        missing.append("tracefs_read")
     reason = None if binary and permitted else (
-        "bpftrace is not installed" if not binary else "Collector needs root or appropriate BPF/perf capabilities")
+        "bpftrace is not installed" if not binary
+        else "Collector needs root (sudo) because bpftrace requires euid=0 and readable tracefs"
+    )
     suggested = None
     if not binary:
         suggested = "sudo apt-get update && sudo apt-get install -y bpftrace"
     elif not permitted:
-        suggested = f"sudo setcap cap_bpf,cap_perfmon,cap_sys_resource=ep {binary}"
+        suggested = "sudo TRACEKV_MODEL_ROOT=~/tracekv-models ~/tracekv-venv/bin/python -m tools.serve_platform --port 8010"
     return {"bpftrace_found": bool(binary), "privilege_available": permitted,
+            "tracefs_readable": tracefs_ok,
             "can_attempt": bool(binary and permitted), "reason": reason,
             "attachment_verified": False,
             "missing_capabilities": missing,
@@ -36,9 +49,10 @@ def capability():
             "fallback_profile": "sampling"}
 
 
-def tree_tids(root_pid):
+def tree_tids(root_pid, proc_root=Path("/proc")):
+    proc = Path(proc_root)
     children = {}
-    for entry in Path("/proc").iterdir():
+    for entry in proc.iterdir():
         if not entry.name.isdigit():
             continue
         try:
@@ -56,7 +70,16 @@ def tree_tids(root_pid):
     tids = set()
     for pid in seen:
         try:
-            tids.update(int(p.name) for p in Path(f"/proc/{pid}/task").iterdir())
+            for p in (proc / str(pid) / "task").iterdir():
+                if p.name.isdigit():
+                    tids.add(int(p.name))
+                try:
+                    for line in (p / "status").read_text(encoding="utf-8").splitlines():
+                        if line.startswith("NSpid:"):
+                            tids.update(int(tok) for tok in line.split(":", 1)[1].split() if tok.isdigit())
+                            break
+                except (OSError, ValueError):
+                    pass
         except OSError:
             pass
     return sorted(tids)
@@ -133,7 +156,10 @@ class SchedulerSession:
                 try:
                     raw = json.loads(line)
                     if raw.get("is_target") and anchor["monotonic_ns"] <= raw["timestamp_ns"] < end:
-                        events.append({key: raw.get(key) for key in ("metric", "timestamp_ns", "tid", "pid", "comm", "cpu", "request_id", "value", "unit")})
+                        ev = {key: raw.get(key) for key in ("metric", "timestamp_ns", "tid", "pid", "comm", "cpu", "request_id", "value", "unit")}
+                        if not ev.get("unit"):
+                            ev["unit"] = "ns"
+                        events.append(ev)
                 except (ValueError, KeyError):
                     continue
         # Disjoint event-time windows avoid overlapping batches for one collector.
@@ -149,11 +175,12 @@ class SchedulerSession:
         if any(len(rows)>2000 for rows in chunks):
             raise RuntimeError("More than 2000 events share a timestamp; raw events retained, batch publication refused")
         left = anchor["monotonic_ns"]
+        declared_tids = sorted(set(self.tids) | set(summary.get("target_tids") or []))
         for index, rows in enumerate(chunks):
             right = chunks[index+1][0]["timestamp_ns"] if index+1 < len(chunks) else max(end, left+1)
             packet = EbpfBatch(run_id=self.out.name, batch_id=f"managed-{index:06d}",
                 collector_id="managed-scheduler-v1", clock=anchor, scope="target_threads",
-                target_tids=self.tids, window_start_ns=left, window_end_ns=right,
+                target_tids=declared_tids, window_start_ns=left, window_end_ns=right,
                 dropped_events=summary.get("dropped_events_count") if index == 0 else 0,
                 status="ok" if rows or not self.error else "failed", error=self.error, events=rows)
             accept(self.out, "ebpf", packet)

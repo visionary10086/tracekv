@@ -20,7 +20,7 @@
 BEGIN
 {
     printf("OK|bpftrace_alive\n");
-    printf("OK|wall_ns=%llu|mono_ns=%llu\n",
-           (uint64)nsecs(realtime), (uint64)nsecs(monotonic));
+    printf("OK|mono_ns=%llu\n",
+           (uint64)nsecs(monotonic));
     exit();
 }
