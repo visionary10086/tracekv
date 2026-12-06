@@ -265,6 +265,69 @@ class UnifiedDecisionCliWebTests(unittest.TestCase):
     def test_web_pages_include_decision_containers(self):
         self.assertIn('id="decision-panel"', self.client.get("/runs").text)
         self.assertIn('id="advice-preview"', self.client.get("/experiments").text)
+        report_html = self.client.get("/report").text
+        self.assertIn('id="loop-flow"', report_html)
+        self.assertIn('id="rpt-issues"', report_html)
+        self.assertIn('id="report-chart"', report_html)
+
+    def test_report_view_filters_only_issues_and_basic_data(self):
+        self._make_run("run-clean", policy="gpu_only", cpu_blocks=0, e2e_ms=90.0, ttft_ms=15.0, tok_s=55.0, cpu_psi=1.0)
+        clean_view = self.client.get("/api/v1/runs/run-clean/report-view")
+        self.assertEqual(clean_view.status_code, 200)
+        c_data = clean_view.json()
+        self.assertEqual(c_data["basic"]["strategy_name"], "GPU-only")
+        self.assertEqual(c_data["basic"]["e2e_p95_ms"], 90.0)
+        # Normal / clear KV rules and NO_RULE_TRIGGERED diagnosis must not clutter issues
+        issue_sources = [item["source"] for item in c_data["issues"]]
+        self.assertNotIn("diagnosis", issue_sources)
+        self.assertTrue(all("clear" not in item["title"] for item in c_data["issues"]))
+        self.assertEqual(c_data["loop_stages"]["report"]["status"], "ready")
+
+        # High CPU PSI + failed request must appear in issues
+        bad_dir = self._make_run("run-bad", policy="gpu_only", cpu_blocks=0, e2e_ms=150.0, cpu_psi=45.0)
+        req_sum = json.loads((bad_dir / "request_summary.json").read_text(encoding="utf-8"))
+        req_sum["failed_requests"] = 2
+        write_json(bad_dir / "request_summary.json", req_sum)
+        bad_view = self.client.get("/api/v1/runs/run-bad/report-view").json()
+        bad_sources = {item["source"] for item in bad_view["issues"]}
+        self.assertIn("requests", bad_sources)
+        self.assertIn("diagnosis", bad_sources)
+        self.assertEqual(bad_view["loop_stages"]["diagnose"]["status"], "alert")
+        self.assertEqual(bad_view["loop_stages"]["evaluate"]["status"], "insufficient_data")
+
+    def test_comparison_report_view_endpoint(self):
+        cmp_dir = self.root / ".comparisons" / "cmp-view"
+        cmp_dir.mkdir(parents=True)
+        members = []
+        for policy, cpu_blocks, e2e in (("gpu_only", 0, 100.0), ("cpu_lru", 72, 70.0)):
+            for rep in range(1, 4):
+                rid = f"v-{policy}-r{rep}"
+                self._make_run(rid, policy=policy, cpu_blocks=cpu_blocks, e2e_ms=e2e, requests=100)
+                members.append({"repeat": rep, "policy": policy, "trace_profile": "sampling", "status": "completed", "run_id": rid})
+        write_json(cmp_dir / "manifest.json", {
+            "comparison_id": "cmp-view",
+            "status": "completed",
+            "created_at_utc": "2026-12-06T00:00:00Z",
+            "finished_at_utc": "2026-12-06T00:05:00Z",
+            "config": {
+                "base_config": {"gpu_kv_blocks": 64, "requests": 100, "concurrency": 1},
+                "policies": ["gpu_only", "cpu_lru"],
+                "trace_profiles": ["sampling"],
+                "repetitions": 3,
+                "cpu_kv_blocks": 72,
+                "order_seed": 42,
+                "effect_threshold_pct": 5,
+            },
+            "members": members,
+        })
+        summarize_comparison(cmp_dir, self.root)
+        resp = self.client.get("/api/v1/comparisons/cmp-view/report-view")
+        self.assertEqual(resp.status_code, 200)
+        view = resp.json()
+        self.assertEqual(view["kind"], "comparison")
+        self.assertEqual(view["basic"]["strategy_name"], "CPU LRU")
+        self.assertEqual(view["loop_stages"]["evaluate"]["status"], "accept")
+        self.assertEqual(view["issues"], [])
 
 
 if __name__ == "__main__":

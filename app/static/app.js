@@ -1,7 +1,7 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const page = document.body.dataset.page;
-let contextId=null, contextVersion=0, timelineCursor=null, timelineData=null, timelineFilters={}, comparisonId=null, comparisonsList=[], appliedAdvice=null;
+let contextId=null, contextVersion=0, timelineCursor=null, timelineData=null, timelineFilters={}, comparisonId=null, reportComparisonId=null, comparisonsList=[], appliedAdvice=null, lastReportView=null;
 try{const q=new URLSearchParams(location.search);contextId=q.has("run_id")?q.get("run_id"):sessionStorage.getItem("tracekv-run-context");if(contextId==="host")contextId=null;}catch(_){}
 let samples=[], selected=null, current=null, allRuns=[], launchPending=false, advice=null;
 let detectionConfig={}, detectionPlan=null;
@@ -361,6 +361,11 @@ async function init(){
    $("ebpf-bridge").textContent=integrations.ebpf.message+(integrations.ebpf.bpftrace_found?" 本机已找到 bpftrace。":" 本机尚未找到 bpftrace。");
    window.addEventListener("resize",()=>{drawCharts();drawEvents();});initTimelineControls();
   }
+  if(page==="report"){
+   if($("report-comparison"))$("report-comparison").onchange=()=>{reportComparisonId=$("report-comparison").value||null;refreshReport().catch(e=>showError(e.message));};
+   if($("rpt-md-details"))$("rpt-md-details").ontoggle=()=>{if($("rpt-md-details").open&&lastReportView?.urls?.report_md)loadReportMarkdown(lastReportView.urls.report_md);};
+   window.addEventListener("resize",()=>{if(lastReportView)drawReportChart(lastReportView.metric_changes||[]);});
+  }
   if(page==="runs"){
    $("run-search").oninput=renderArchive;$("run-status-filter").onchange=renderArchive;
    $("close-detail").onclick=()=>{$("detail").hidden=true;selected=null;setContext(null,false);};
@@ -379,12 +384,13 @@ function updateContextLinks(){
  const query=new URLSearchParams(location.search);query.set("run_id",contextId||"host");window.history.replaceState(null,"",location.pathname+"?"+query);
 }
 function setContext(id,refresh=true){
- contextId=id;contextVersion++;timelineCursor=null;timelineData=null;timelineFilters={};advice=null;detectionPlan=null;if($("monitoring-apply"))$("monitoring-apply").disabled=true;if($("apply-advice"))$("apply-advice").disabled=true;if($("advice-preview"))$("advice-preview").hidden=true;if(page==="monitor"){$("timeline-start").value="";$("timeline-end").value="";}
+ contextId=id;contextVersion++;timelineCursor=null;timelineData=null;timelineFilters={};advice=null;detectionPlan=null;if(id)reportComparisonId=null;if($("report-comparison")&&id)$("report-comparison").value="";if($("monitoring-apply"))$("monitoring-apply").disabled=true;if($("apply-advice"))$("apply-advice").disabled=true;if($("advice-preview"))$("advice-preview").hidden=true;if(page==="monitor"){$("timeline-start").value="";$("timeline-end").value="";}
  try{sessionStorage.setItem("tracekv-run-context",id||"host");}catch(_){}
  updateContextLinks();renderContexts();
  if(page==="runs"){selected=id;if(!id)$("detail").hidden=true;}
  if(refresh&&page==="monitor"){samples=[];renderLive();refreshMonitor().catch(e=>showError(e.message));}
  if(refresh&&page==="runs"&&id)inspect(id,false);
+ if(refresh&&page==="report")refreshReport().catch(e=>showError(e.message));
  if(page==="experiments")renderCurrent();
 }
 function renderContexts(){
@@ -393,7 +399,7 @@ function renderContexts(){
  for(const run of allRuns)options.push(Object.assign(document.createElement("option"),{value:run.run_id,textContent:run.run_id+" · "+(stateNames[run.status]||run.status)+" · "+run.config.policy+" / "+(run.config.trace_profile||"sampling")}));
  if(contextId&&!allRuns.some(r=>r.run_id===contextId))options.push(Object.assign(document.createElement("option"),{value:contextId,textContent:contextId+" · 正在核对"}));
  if([...el.options].map(o=>o.value+"|"+o.textContent).join("\n")!==options.map(o=>o.value+"|"+o.textContent).join("\n"))el.replaceChildren(...options);el.value=value;
- $("context-note").textContent=contextId?"三页共同查看 "+contextId+"；GPU 为整卡、系统指标为整机范围。":"整机视图；自动实验期间后台整机采样暂停，历史值会标注过期。";
+ $("context-note").textContent=contextId?"跨页共同查看 "+contextId+"；GPU 为整卡、系统指标为整机范围。":"整机视图；自动实验期间后台整机采样暂停，历史值会标注过期。";
 }
 function fillRow(tbody,values){
  const tr=document.createElement("tr");
@@ -507,10 +513,135 @@ async function refreshComparisons(){
   if(member.run_id){const a=document.createElement("a");a.textContent=member.run_id;a.href="/runs?run_id="+encodeURIComponent(member.run_id);p.append(a);}details.append(p);
  }box.append(details);
 }
+async function loadReportMarkdown(url){
+ try{
+  const resp=await fetch(url);
+  $("rpt-md-text").textContent=resp.ok?await resp.text():"暂无报告原文。";
+ }catch(_){$("rpt-md-text").textContent="读取报告原文失败。";}
+}
+function renderLoopStages(stages){
+ for(const node of document.querySelectorAll("#loop-flow .loop-node[data-stage]")){
+  const key=node.dataset.stage,info=stages?.[key]||{};
+  node.classList.remove("state-ok","state-alert","state-active","state-muted");
+  if(["ok","ready","keep"].includes(info.status))node.classList.add("state-ok");
+  else if(["alert","defer","failed","interrupted","orphaned"].includes(info.status))node.classList.add("state-alert");
+  else if(["running","proposed"].includes(info.status))node.classList.add("state-active");
+  else if(info.status==="off"||info.status==="pending")node.classList.add("state-muted");
+  const noteEl=$("stage-note-"+key);if(noteEl)noteEl.textContent=info.note||info.status||"—";
+ }
+ const branch=(stages?.evaluate||{}).status;
+ for(const node of document.querySelectorAll("#loop-flow .loop-node[data-branch]")){
+  node.classList.remove("state-ok","state-alert","state-active","state-muted");
+  const target=node.dataset.branch;
+  if(branch===target){
+   node.classList.add(target==="accept"?"state-ok":target==="regression"?"state-alert":"state-active");
+  }else{
+   node.classList.add("state-muted");
+  }
+ }
+}
+function drawReportChart(metrics){
+ const canvas=$("report-chart");if(!canvas)return;
+ const box=canvas.getBoundingClientRect(),ratio=devicePixelRatio||1;if(!box.width||!box.height)return;
+ canvas.width=box.width*ratio;canvas.height=box.height*ratio;
+ const ctx=canvas.getContext("2d");ctx.scale(ratio,ratio);
+ const w=box.width,h=box.height;ctx.clearRect(0,0,w,h);ctx.font="12px Segoe UI";
+ const rows=(metrics||[]).filter(m=>m.current!==null||m.baseline!==null).slice(0,5);
+ if(!rows.length){ctx.fillStyle="#8b9eb0";ctx.fillText("暂无可绘制的指标对比数据",18,h/2);return;}
+ const rowH=(h-28)/rows.length,padL=145,padR=78,barW=Math.max(40,w-padL-padR);
+ rows.forEach((m,idx)=>{
+  const y=14+idx*rowH,maxV=Math.max(1e-6,m.baseline??0,m.current??0);
+  ctx.fillStyle="#c9d7e4";ctx.fillText(m.label,8,y+14);
+  if(m.baseline!==null){
+   const bw=barW*(m.baseline/maxV);
+   ctx.fillStyle="#476078";ctx.fillRect(padL,y+2,Math.max(3,bw),9);
+  }
+  if(m.current!==null){
+   const cw=barW*(m.current/maxV);
+   const pct=m.relative_change_pct;
+   const good=pct!==null&&((m.better_direction==="lower"&&pct<0)||(m.better_direction==="higher"&&pct>0));
+   const bad=pct!==null&&((m.better_direction==="lower"&&pct>5)||(m.better_direction==="higher"&&pct<-5));
+   ctx.fillStyle=good?"#63e6be":bad?"#fc8181":"#74b9ff";
+   ctx.fillRect(padL,y+14,Math.max(3,cw),9);
+  }
+  const tag=m.relative_change_pct!==null?(m.relative_change_pct>0?"+":"")+m.relative_change_pct.toFixed(1)+"%":numeric(m.current,2)+" "+m.unit;
+  ctx.fillStyle="#9bb0c4";ctx.fillText(tag,padL+barW+8,y+18);
+ });
+}
+async function refreshReport(){
+ if(page!=="report")return;
+ comparisonsList=(await api("/api/v1/comparisons")).comparisons;
+ const cmpSel=$("report-comparison");
+ if(cmpSel){
+  const opts=[Object.assign(document.createElement("option"),{value:"",textContent:"优先查看上方实验"})];
+  for(const c of comparisonsList)opts.push(Object.assign(document.createElement("option"),{value:c.comparison_id,textContent:c.comparison_id+" · "+(stateNames[c.status]||c.status)}));
+  if([...cmpSel.options].map(o=>o.value+"|"+o.textContent).join("\n")!==opts.map(o=>o.value+"|"+o.textContent).join("\n"))cmpSel.replaceChildren(...opts);
+  cmpSel.value=reportComparisonId||"";
+ }
+ let targetRun=contextId;
+ if(!targetRun&&!reportComparisonId){
+  const preferred=allRuns.find(r=>r.status==="completed")||allRuns[0];
+  if(preferred)targetRun=preferred.run_id;
+  else if(comparisonsList[0])reportComparisonId=comparisonsList[0].comparison_id;
+ }
+ if(!targetRun&&!reportComparisonId){$("report-empty").hidden=false;$("report-body").hidden=true;return;}
+ const url=reportComparisonId?"/api/v1/comparisons/"+encodeURIComponent(reportComparisonId)+"/report-view":"/api/v1/runs/"+encodeURIComponent(targetRun)+"/report-view";
+ const view=await api(url);
+ lastReportView=view;
+ $("report-empty").hidden=true;$("report-body").hidden=false;
+ const b=view.basic||{},dec=b.final_decision||{};
+ $("report-subtitle").textContent=(view.kind==="comparison"?"多轮对照批次 ":"单轮实验 ")+b.id;
+ $("report-open-md").hidden=!view.urls?.report_md;$("report-open-md").href=view.urls?.report_md||"#";
+ $("report-open-json").hidden=!view.urls?.decision_json;$("report-open-json").href=view.urls?.decision_json||"#";
+ $("rpt-strategy").textContent=b.strategy_name||b.strategy_id||"—";
+ $("rpt-status").textContent="状态："+(stateNames[b.status]||b.status)+" · 采集 "+(b.trace_profile||"—");
+ $("rpt-requests").textContent=(b.successful_requests??"—")+" / "+(b.planned_requests??"—");
+ $("rpt-budget").textContent="GPU "+(b.gpu_kv_blocks??"—")+" 块 · CPU "+(b.cpu_kv_blocks??"—")+" 块";
+ $("rpt-ttft").replaceChildren(document.createTextNode(numeric(b.ttft_p95_ms,1)),Object.assign(document.createElement("small"),{textContent:"ms"}));
+ $("rpt-slo").textContent=b.slo_configured?("SLO 达标 "+(b.slo_passed??0)+" / "+(b.slo_planned??0)):"未配置 SLO";
+ $("rpt-e2e").replaceChildren(document.createTextNode(numeric(b.e2e_p95_ms,1)),Object.assign(document.createElement("small"),{textContent:"ms"}));
+ $("rpt-tps").textContent="输出吞吐 "+numeric(b.throughput_tok_s,2)+" tok/s";
+ $("rpt-decision-label").textContent=dec.label||dec.decision||"—";
+ const pillEl=$("rpt-decision-pill");pillEl.className="pill "+(dec.decision==="adopt_candidate"?"completed":dec.decision==="reject_candidate"||dec.decision==="output_mismatch"?"failed":"");
+ pillEl.textContent=dec.next_action||dec.decision||"—";
+ $("rpt-decision-summary").textContent=dec.summary||"—";
+ renderLoopStages(view.loop_stages);
+ const issues=view.issues||[];
+ $("rpt-issue-count").textContent=issues.length+" 项";
+ $("rpt-issue-count").className="pill "+(issues.some(i=>i.severity==="critical")?"failed":issues.length?"":"completed");
+ const issueBox=$("rpt-issues");issueBox.replaceChildren();
+ if(!issues.length){
+  const item=document.createElement("div");item.className="issue-item sev-ok";
+  const st=document.createElement("strong");st.textContent="未发现异常指标或阻塞告警";
+  const p=document.createElement("p");p.textContent="基础请求、采样源与监测规则均无异常触发。";
+  item.append(st,p);issueBox.append(item);
+ }else{
+  for(const iss of issues){
+   const item=document.createElement("div");item.className="issue-item sev-"+(iss.severity||"info");
+   const st=document.createElement("strong");st.textContent=iss.title;
+   const p=document.createElement("p");p.textContent=iss.detail;
+   item.append(st,p);issueBox.append(item);
+  }
+ }
+ const diffBox=$("rpt-diff-box");diffBox.replaceChildren();
+ const diffs=view.config_diff||[];
+ if(diffs.length){
+  const scroll=document.createElement("div");scroll.className="table-scroll";
+  const table=document.createElement("table"),thead=document.createElement("thead"),tbody=document.createElement("tbody");
+  fillRow(thead,["变更参数","参考/基线","当前/候选"]);
+  for(const d of diffs)fillRow(tbody,[d.label+" ("+d.field+")",String(d.baseline??"—"),String(d.current??"—")]);
+  table.append(thead,tbody);scroll.append(table);diffBox.append(scroll);
+ }else{
+  const p=document.createElement("p");p.textContent="无配置字段变化。";diffBox.append(p);
+ }
+ drawReportChart(view.metric_changes||[]);
+ if($("rpt-md-details")?.open&&view.urls?.report_md)await loadReportMarkdown(view.urls.report_md);
+}
 async function poll(){
  try{
   allRuns=(await api("/api/v1/runs")).runs;renderContexts();
   if(page==="monitor")await refreshMonitor();
+  else if(page==="report"){$("connection").textContent="平台已连接 · 每 2 秒更新";await refreshReport();}
   else{
    $("connection").textContent="平台已连接 · 每 2 秒更新";
    await refreshComparisons();

@@ -663,3 +663,232 @@ def format_decision_text(record: dict[str, Any]) -> str:
     else:
         lines.append("指标变化: 暂无可比较数值")
     return "\n".join(lines)
+
+
+def _loop_eval_branch(decision_code: str) -> str:
+    if decision_code in ("adopt_candidate",):
+        return "accept"
+    if decision_code in ("reject_candidate", "output_mismatch"):
+        return "regression"
+    if decision_code in ("insufficient_data", "incomparable", "requires_repeated_comparison", "defer_for_cpu_contention"):
+        return "insufficient_data"
+    return "pending"
+
+
+def _issue(severity: str, source: str, title: str, detail: str, value: Any = None) -> dict[str, Any]:
+    return {"severity": severity, "source": source, "title": title, "detail": detail, "value": value}
+
+
+def build_run_report_view(folder: Path | str) -> dict[str, Any] | None:
+    """Build a focused view containing only basic metrics, loop stage status, and potential issues."""
+    out = Path(folder)
+    manifest = _read_json(out / "manifest.json")
+    if manifest is None or "config" not in manifest:
+        return None
+    analysis = _read_json(out / "analysis.json") or {}
+    summary = _read_json(out / "request_summary.json") or analysis.get("summary") or {}
+    diagnosis = _read_json(out / "bottleneck_diagnosis.json") or analysis.get("diagnosis") or {}
+    monitoring = _read_json(out / "kv_monitoring.json") or analysis.get("kv_monitoring") or {}
+    telemetry = _read_json(out / "telemetry_summary.json") or analysis.get("telemetry") or {}
+    record = load_run_decision_record(out)
+    if record is None:
+        return None
+
+    cfg = manifest.get("config") or {}
+    slo = summary.get("slo") or {}
+    decision = record.get("final_decision") or {}
+    trace_profile = cfg.get("trace_profile", "sampling")
+
+    issues: list[dict[str, Any]] = []
+    status = manifest.get("status")
+    if status != "completed":
+        issues.append(_issue(
+            "critical" if status in ("failed", "orphaned") else "warning",
+            "experiment",
+            f"实验状态异常：{status}",
+            manifest.get("error") or "实验未完整结束，结果仅供排查。",
+            status,
+        ))
+    failed_reqs = summary.get("failed_requests") or 0
+    if failed_reqs > 0:
+        issues.append(_issue("critical", "requests", f"存在 {failed_reqs} 条失败请求", "部分推理请求未成功完成，需排查服务日志。", failed_reqs))
+    unrecorded = slo.get("unrecorded_planned_requests") or 0
+    if unrecorded > 0:
+        issues.append(_issue("warning", "requests", f"有 {unrecorded} 条计划请求未记录", "实际记录请求数少于计划数量。", unrecorded))
+    if slo.get("configured"):
+        if (slo.get("violation") or 0) > 0:
+            issues.append(_issue("warning", "slo", f"SLO 违约 {slo['violation']} 条", f"共达标 {slo.get('passed', 0)} / {slo.get('planned_requests', 0)}。", slo["violation"]))
+        if (slo.get("unknown") or 0) > 0:
+            issues.append(_issue("info", "slo", f"SLO 未知 {slo['unknown']} 条", "缺少延迟或 token usage 统计。", slo["unknown"]))
+
+    sources = manifest.get("sources") or {}
+    for src_name, src_state in sources.items():
+        s_status = (src_state or {}).get("status")
+        if s_status == "failed":
+            issues.append(_issue("warning", f"source:{src_name}", f"采集源 {src_name} 失败", src_state.get("error") or "采样过程中断。", s_status))
+        elif s_status == "unavailable" and trace_profile != "off":
+            if src_name != "sched" or trace_profile == "ebpf":
+                issues.append(_issue("info", f"source:{src_name}", f"采集源 {src_name} 不可用", src_state.get("error") or "未获取到有效样本。", s_status))
+
+    for ext_name, ext_state in (telemetry.get("sources") or {}).items():
+        if ext_state.get("errors"):
+            issues.append(_issue("warning", f"telemetry:{ext_name}", f"外部 {ext_name} 采集报错", "；".join(ext_state["errors"]), len(ext_state["errors"])))
+        for grp in ext_state.get("groups") or []:
+            if (grp.get("dropped_events") or 0) > 0:
+                issues.append(_issue("warning", f"telemetry:{ext_name}", f"外部 {ext_name} 存在丢事件", f"采集器 {grp.get('collector_id')} 丢失 {grp['dropped_events']} 条。", grp["dropped_events"]))
+
+    diag_primary = diagnosis.get("primary_bottleneck")
+    if diag_primary and diag_primary != "NO_RULE_TRIGGERED":
+        sev = "critical" if diagnosis.get("severity") == "CRITICAL" else ("info" if diag_primary == "INSUFFICIENT_DATA" else "warning")
+        issues.append(_issue(sev, "diagnosis", f"诊断提示：{diag_primary}", diagnosis.get("summary") or "检测到待调查指标特征。", diag_primary))
+
+    for finding in monitoring.get("findings") or []:
+        f_status = finding.get("status")
+        if f_status == "triggered":
+            issues.append(_issue("warning", "kv_monitoring", f"KV 规则触发：{finding.get('name')}", finding.get("next_check") or "触发监测阈值。", finding.get("id")))
+        elif f_status == "insufficient_data":
+            issues.append(_issue("info", "kv_monitoring", f"KV 规则证据不足：{finding.get('name')}", "有效采样或 token 增量不足以判断。", finding.get("id")))
+
+    assessment = analysis.get("recommendation_assessment") or {}
+    if assessment.get("status") == "incomparable_configuration":
+        issues.append(_issue("warning", "comparability", "配置或环境不可比", "与来源基线在模型、负载、预算或代码状态上存在不一致。", assessment.get("status")))
+
+    for m in record.get("metric_changes") or []:
+        pct = m.get("relative_change_pct")
+        if pct is None:
+            continue
+        regressed = (m.get("better_direction") == "lower" and pct > 5.0) or (m.get("better_direction") == "higher" and pct < -5.0)
+        if regressed:
+            issues.append(_issue("warning", "metrics", f"{m['label']} 出现退化 ({pct:+.2f}%)", f"基线 {_fmt_val(m.get('baseline'))} → 当前 {_fmt_val(m.get('current'))} {m['unit']}。", pct))
+
+    diff_mode, active_diffs, metrics = _select_diffs_and_metrics(record)
+    eval_branch = _loop_eval_branch(decision.get("decision", ""))
+    collect_ok = trace_profile == "off" or any((v or {}).get("status") == "ok" for v in sources.values())
+    loop_stages = {
+        "collect": {"status": "off" if trace_profile == "off" else ("ok" if collect_ok else "warning"), "note": f"采集档位 {trace_profile}"},
+        "diagnose": {"status": "alert" if diag_primary not in (None, "NO_RULE_TRIGGERED", "INSUFFICIENT_DATA") else ("insufficient" if diag_primary == "INSUFFICIENT_DATA" else "ok"), "note": diag_primary or "未运行诊断"},
+        "strategy": {"status": "defer" if decision.get("decision") == "defer_for_cpu_contention" else ("proposed" if active_diffs else "keep"), "note": record.get("strategy_name")},
+        "controller": {"status": status or "unknown", "note": f"{summary.get('successful_requests', 0)}/{cfg.get('requests', 0)} 请求"},
+        "evaluate": {"status": eval_branch, "note": decision.get("label")},
+        "report": {"status": "ready" if (out / "report.md").is_file() else "pending", "note": "已生成同源报告"},
+    }
+
+    return {
+        "kind": "run",
+        "id": manifest["run_id"],
+        "basic": {
+            "id": manifest["run_id"],
+            "status": status,
+            "strategy_id": record.get("strategy_id"),
+            "strategy_name": record.get("strategy_name"),
+            "trace_profile": trace_profile,
+            "gpu_kv_blocks": cfg.get("gpu_kv_blocks"),
+            "cpu_kv_blocks": cfg.get("cpu_kv_blocks"),
+            "successful_requests": summary.get("successful_requests"),
+            "planned_requests": cfg.get("requests"),
+            "failed_requests": failed_reqs,
+            "ttft_p95_ms": _finite_number(summary.get("client_ttft_ms_p95")),
+            "e2e_p95_ms": _finite_number(summary.get("client_e2e_ms_p95")),
+            "tpot_p95_ms": _finite_number(summary.get("client_tpot_estimate_ms_p95")),
+            "throughput_tok_s": _finite_number(summary.get("successful_output_tokens_per_second")),
+            "slo_configured": bool(slo.get("configured")),
+            "slo_passed": slo.get("passed"),
+            "slo_planned": slo.get("planned_requests"),
+            "slo_goodput": _finite_number(slo.get("goodput_requests_per_second")),
+            "final_decision": decision,
+        },
+        "issues": issues,
+        "loop_stages": loop_stages,
+        "diff_mode": diff_mode,
+        "config_diff": active_diffs,
+        "metric_changes": metrics,
+        "urls": {
+            "report_md": f"/api/v1/runs/{manifest['run_id']}/files/report.md",
+            "decision_json": f"/api/v1/runs/{manifest['run_id']}/decision",
+        },
+    }
+
+
+def build_comparison_report_view(comp_dir: Path | str) -> dict[str, Any] | None:
+    """Build a focused view for a multi-round comparison batch."""
+    folder = Path(comp_dir)
+    manifest = _read_json(folder / "manifest.json")
+    summary = _read_json(folder / "summary.json")
+    if manifest is None or summary is None:
+        return None
+    record = load_comparison_decision_record(folder)
+    if record is None:
+        return None
+
+    cid = manifest["comparison_id"]
+    cells = summary.get("cells") or {}
+    decision = record.get("final_decision") or {}
+    issues: list[dict[str, Any]] = []
+    if manifest.get("status") not in ("completed", "running"):
+        issues.append(_issue("critical", "comparison", f"对照批次状态：{manifest.get('status')}", manifest.get("error") or "批次未完整完成。", manifest.get("status")))
+
+    for m in manifest.get("members") or []:
+        if m.get("status") not in ("completed", "pending", "running"):
+            issues.append(_issue("warning", "member", f"第 {m.get('repeat')} 轮 {m.get('policy')}/{m.get('trace_profile')} 异常", m.get("error") or f"状态为 {m.get('status')}", m.get("run_id")))
+
+    for key, cell in cells.items():
+        res = cell.get("comparison_result")
+        if res in ("observed_regression", "output_mismatch", "incomparable_or_unverified_identity"):
+            issues.append(_issue("critical", f"cell:{key}", f"组合 {key} 结论：{res}", f"完成 {cell.get('completed')} 轮，输出一致={cell.get('output_consistency')}", res))
+        elif res == "insufficient_data":
+            issues.append(_issue("info", f"cell:{key}", f"组合 {key} 样本或轮次不足", f"当前完成 {cell.get('completed')} 轮，成功请求 {cell.get('successful_requests')}。", res))
+
+    for check_name, check in (summary.get("identity_checks") or {}).items():
+        if not check.get("consistent"):
+            issues.append(_issue("warning", "identity", f"可比性校验未通过：{check_name}", "不同轮次间存在版本、权重、配置或脏工作区差异。", check_name))
+
+    total_members = len(manifest.get("members") or [])
+    completed_members = sum(1 for m in manifest.get("members") or [] if m.get("status") == "completed")
+    total_succ = sum(c.get("successful_requests") or 0 for c in cells.values())
+    diff_mode, active_diffs, metrics = _select_diffs_and_metrics(record)
+    primary_cell = next((c for k, c in cells.items() if c.get("policy") == record.get("strategy_id")), None)
+    stats = (primary_cell or {}).get("descriptive_statistics") or {}
+
+    eval_branch = _loop_eval_branch(decision.get("decision", ""))
+    loop_stages = {
+        "collect": {"status": "ok", "note": ", ".join((manifest.get("config") or {}).get("trace_profiles") or [])},
+        "diagnose": {"status": "ok" if not issues else "alert", "note": f"{len(issues)} 项异常/提醒"},
+        "strategy": {"status": "proposed", "note": record.get("strategy_name")},
+        "controller": {"status": manifest.get("status"), "note": f"{completed_members}/{total_members} 轮完成"},
+        "evaluate": {"status": eval_branch, "note": decision.get("label")},
+        "report": {"status": "ready" if (folder / "report.md").is_file() else "pending", "note": "已生成对照报告"},
+    }
+
+    return {
+        "kind": "comparison",
+        "id": cid,
+        "basic": {
+            "id": cid,
+            "status": manifest.get("status"),
+            "strategy_id": record.get("strategy_id"),
+            "strategy_name": record.get("strategy_name"),
+            "trace_profile": ", ".join((manifest.get("config") or {}).get("trace_profiles") or []),
+            "gpu_kv_blocks": ((manifest.get("config") or {}).get("base_config") or {}).get("gpu_kv_blocks"),
+            "cpu_kv_blocks": (manifest.get("config") or {}).get("cpu_kv_blocks"),
+            "successful_requests": total_succ,
+            "planned_requests": total_members,
+            "completed_rounds": completed_members,
+            "total_rounds": total_members,
+            "ttft_p95_ms": _finite_number((stats.get("client_ttft_ms_p95") or {}).get("mean")),
+            "e2e_p95_ms": _finite_number((stats.get("client_e2e_ms_p95") or {}).get("mean")),
+            "tpot_p95_ms": _finite_number((stats.get("client_tpot_estimate_ms_p95") or {}).get("mean")),
+            "throughput_tok_s": _finite_number((stats.get("successful_output_tokens_per_second") or {}).get("mean")),
+            "slo_configured": False,
+            "slo_goodput": _finite_number((primary_cell or {}).get("slo_goodput_mean")),
+            "final_decision": decision,
+        },
+        "issues": issues,
+        "loop_stages": loop_stages,
+        "diff_mode": diff_mode,
+        "config_diff": active_diffs,
+        "metric_changes": metrics,
+        "urls": {
+            "report_md": f"/api/v1/comparisons/{cid}/files/report.md",
+            "decision_json": f"/api/v1/comparisons/{cid}/decision",
+        },
+    }
