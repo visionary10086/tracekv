@@ -180,6 +180,37 @@ class DetectorTests(unittest.TestCase):
 
 
 class AlgorithmEntryPointTests(unittest.TestCase):
+    def test_recorded_comparison_replays_detectors_and_preserves_native_lru_mismatch(self):
+        root = Path(__file__).resolve().parents[1]
+        saved = json.loads((root / "evidence/20261206-algorithms.json").read_text())
+        arms = {arm["policy"]: arm for arm in saved["arms"]}
+        self.assertEqual(set(arms), {"gpu_only", *CPU_POLICIES})
+        self.assertEqual(saved["verification"]["successful_requests"], 70)
+        baseline = {(row["request_id"], row["case_id"]): row["output_sha256"] for row in arms["gpu_only"]["requests"]}
+        for arm in arms.values():
+            with self.subTest(policy=arm["policy"]):
+                self.assertFalse(arm["git_worktree_dirty"])
+                self.assertEqual(arm["request_summary"]["successful_requests"], 10)
+                self.assertLessEqual(arm["peak_cpu_occupied_blocks"], 72)
+                actual = {(row["request_id"], row["case_id"]): row["output_sha256"] for row in arm["requests"]}
+                self.assertEqual(actual == baseline, arm["outputs_match_gpu_only"])
+                for replay in arm["detector_replays"]:
+                    result = evaluate_series(DetectorRule.model_validate(replay["config"]), replay["points"], replay["max_gap_seconds"])
+                    result.pop("recent_points")
+                    self.assertEqual(result, replay["result"])
+        self.assertEqual(arms["cpu_lru"]["comparison_result"], "output_mismatch")
+        self.assertEqual(len(arms["cpu_lru"]["output_mismatches"]), 1)
+        self.assertEqual(saved["comparison_decision"]["next_action"], "inspect_mismatch")
+        self.assertFalse(saved["lru_follow_up"]["output_consistency"])
+        follow_up = {arm["policy"]: {(row["request_id"], row["case_id"]): row["output_sha256"] for row in arm["requests"]} for arm in saved["lru_follow_up"]["arms"]}
+        self.assertNotEqual(follow_up["cpu_lru"], follow_up["gpu_only"])
+        customized = saved["customization_check"]
+        original = next(replay for replay in arms[customized["source_policy"]]["detector_replays"] if replay["config"]["id"] == customized["source_detector_id"])
+        result = evaluate_series(DetectorRule.model_validate(customized["config"]), original["points"], original["max_gap_seconds"])
+        result.pop("recent_points")
+        self.assertEqual(result, customized["result"])
+        self.assertEqual((original["result"]["status"], result["status"]), ("clear", "triggered"))
+
     def test_inference_endpoint_only_accepts_ipv4_loopback_addresses(self):
         from tools.launch_vllm import loopback_host
         with patch.dict("os.environ", {}, clear=True):

@@ -68,3 +68,31 @@ python -m tools.cli compare --config configs/algorithm-comparison.json --json
 推理默认绑定 127.0.0.1。如 WSL 的该地址受主机转发影响，可设置 `TRACEKV_LOOPBACK_HOST=127.0.0.2`；仅接受 IPv4 回环地址，启动、请求、指标采集会使用同一地址，并保存在 manifest 的 loopback_host 中。缓存键哈希默认含 vLLM 的随机根，只适合追踪单轮淘汰；跨轮应比较命中、淘汰数量和回读事件。
 
 默认每组一轮、每轮 10 次请求，用于验证请求、淘汰、回读与报告链路。性能评估应将 repetitions 设为至少 3、requests 设为至少 100，固定模型、GPU/CPU 块预算、工作负载和采样周期。小样本规则触发本身不能证明性能收益。
+
+## 2026-12-06 真实请求验证
+
+代码版本 `57140c1`，vLLM 0.11.2，Qwen2.5-0.5B-Instruct，RTX 4060 Laptop。GPU 预算 33 块，各 CPU 策略预算 72 块，seed=42。主批次 `cmp-20261206T043125-e2789246` 的七组共 70 次请求全部完成，模型、工作负载和干净代码版本身份检查一致。
+
+| 策略 | 外部命中 token | CPU 淘汰块 | 回读任务 | 回读耗时 P95（ms） | 输出与 GPU 基线一致 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| GPU-only | 0 | 不适用 | 不适用 | 不适用 | 基线 |
+| FIFO | 1072 | 28 | 1 | 24.16 | 是 |
+| LRU | 1040 | 29 | 3 | 24.56 | 否，1 个请求不同 |
+| LFU | 960 | 30 | 2 | 35.63 | 是 |
+| CLOCK | 960 | 29 | 1 | 16.77 | 是 |
+| SIEVE | 960 | 35 | 2 | 19.84 | 是 |
+| Random | 192 | 15 | 1 | 10.20 | 是 |
+
+表中命中是有效采样区间的计数器增量，迁移与淘汰是正式测量窗口内的事件，不能当作未经区间过滤的全程总数。原始搬运事件、淘汰键、占用峰值、输入文件 SHA256 和 35 组检测器输入保存在 [实验依据](../evidence/20261206-algorithms.json)。所有 CPU 策略的占用峰值均未超过 72 块。记录显示这些策略已进入真实 CPU KV 缓存路径，存在命中、淘汰和回读行为差异；一次小样本不能把差异全部归因于算法，也不能据此排名性能。
+
+原生 LRU 的第 6 个请求（request_id=5，older-prefix）输出与基线不同。在独立批次 `cmp-20261206T044208-653d1f64` 再运行 LRU 与 GPU-only 各 10 次后，同一请求再次出现相同差异。报告保留 `output_mismatch`，决策为拒绝候选并执行 `inspect_mismatch`，下一轮配置使用 GPU-only。根因仍未定位；不能将原生 LRU 基线视为已通过正确性验证，也不能将问题直接归因于 vLLM 或本项目的日志封装。首轮失败和复核均保留，没有用复核结果覆盖首轮记录。
+
+同一份 FIFO 实测占用序列中，EWMA 阈值从 0.85 改为 0.5 后，检测结果由 clear 变为 triggered，证明自定义阈值确实影响报告。该变化用于验证配置，不表示已确认故障。部分 CUSUM 回读序列未达到预热要求，GPU-only 没有回读序列，均保留 insufficient_data。缓存与检测算法的已知序列、持续偏移、缺失重置、受保护块及写入失败回滚由单元测试覆盖。
+
+## 本次变更文件
+
+- 缓存策略与真实执行：`contracts/cache.py`、`policy/replacement.py`、`tools/tracekv_offload.py`、`tools/launch_vllm.py`、`tools/run_experiment.py`。
+- 检测、组合及建议：`contracts/monitoring.py`、`policy/detectors.py`、`policy/monitoring.py`、`policy/interface.py`。
+- 统一接口与工作台：`contracts/platform.py`、`contracts/platform-interface-v1.json`、`app/comparisons.py`、`app/decisions.py`、`app/static/app.js`。
+- 配置与验证：`configs/algorithm-comparison.json`、`tests/test_algorithms.py`、`evidence/20261206-algorithms.json`。
+- 文档：`README.md`、`docs/interfaces.md`、`docs/kv-monitoring.md`、本文。
