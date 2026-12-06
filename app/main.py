@@ -75,6 +75,27 @@ def report_page():
     return FileResponse(STATIC / "report.html")
 
 
+@app.get("/api/v1/reports/trend")
+def recent_reports_trend(limit: int = Query(10, ge=1, le=30)):
+    from app.decisions import build_recent_trend
+    return build_recent_trend(jobs.root, limit=limit)
+
+
+@app.get("/api/v1/launch-preset")
+def get_launch_preset():
+    from app.decisions import load_launch_preset
+    return load_launch_preset(jobs.root)
+
+
+@app.put("/api/v1/launch-preset")
+def update_launch_preset(payload: dict):
+    from app.decisions import save_launch_preset
+    try:
+        return save_launch_preset(jobs.root, payload)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 @app.get("/api/v1/interfaces", tags=["Integration contracts"])
 def interface_contracts():
     return integrations.contracts()

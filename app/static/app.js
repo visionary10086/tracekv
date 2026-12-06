@@ -1,654 +1,2112 @@
-"use strict";
-const $ = id => document.getElementById(id);
-const page = document.body.dataset.page;
-let contextId=null, contextVersion=0, timelineCursor=null, timelineData=null, timelineFilters={}, comparisonId=null, reportComparisonId=null, comparisonsList=[], appliedAdvice=null, lastReportView=null;
-try{const q=new URLSearchParams(location.search);contextId=q.has("run_id")?q.get("run_id"):sessionStorage.getItem("tracekv-run-context");if(contextId==="host")contextId=null;}catch(_){}
-let samples=[], selected=null, current=null, allRuns=[], launchPending=false, advice=null;
-let detectionConfig={}, detectionPlan=null;
-const stateNames={running:"运行中",completed:"已完成",failed:"失败",interrupted:"已停止",orphaned:"需检查"};
-const phaseNames={queued:"准备实验",starting_server:"正在加载模型…",warmup:"预热中…",measuring:"正在采集与测量",finished:"实验已结束",stopping:"正在停止并保存数据…"};
-async function api(path,options){
- const response=await fetch(path,options),data=await response.json();
- if(!response.ok)throw new Error(typeof data.detail==="string"?data.detail:JSON.stringify(data.detail));
- return data;
-}
-function showError(message){$("error").hidden=!message;$("error").textContent=message;}
-function value(id, number, unit, digits=1) {
-  $(id).replaceChildren(document.createTextNode(Number.isFinite(number) ? number.toFixed(digits) : "—"));
-  const small = document.createElement("small"); small.textContent = unit; $(id).append(small);
-}
-function renderSources(statuses){
- $("sources").replaceChildren();
- const labels={system:"系统遥测",gpu:"GPU 遥测",kv:"vLLM 指标",sched:"eBPF 调度"};
- for(const [key,status] of Object.entries(statuses||{})){
-  const item=document.createElement("span");item.className="source-item "+status.status;
-  item.title=status.error||status.target_tracking||"正常采集";
-  item.append(document.createElement("b"),document.createTextNode((labels[key]||key)+" · "+({ok:"正常",failed:"失败",unavailable:"未接入",disabled:"已关闭",starting:"正在尝试挂载"}[status.status]||status.status)));
-  $("sources").append(item);
- }
-}
-function renderLive() {
-  const run=allRuns.find(r=>r.run_id===contextId);
-  $("view-mode").textContent=!contextId?"整机":run?.config.trace_profile==="off"?"采样关闭":run?.status==="running"?"运行":"历史";
-  const s = samples.at(-1); if (!s) {
-    for(const [id,unit] of [["gpu-value","MB"],["memory-value","GB"],["kv-value","%"],["hit-value","%"],["cpu-value","%"],["pressure-value","%"],["io-value","MB/s"],["pcie-value","MB/s"]])value(id,null,unit);
-    $("gpu-meter").style.width="0";$("kv-meter").style.width="0";
-    for(const id of ["gpu-note","running-note","cpu-note","pressure-note","io-note","pcie-note"])$(id).textContent="该实验无可用采样";
-    $("sample-time").textContent="无采样";$("sources").replaceChildren();drawCharts();return;
-  }
-  const age = Date.now() - Date.parse(s.timestamp);
-  const archived=contextId&&allRuns.find(r=>r.run_id===contextId)?.status!=="running";
-  $("connection").textContent=archived?"实验历史快照 · "+new Date(s.timestamp).toLocaleString():age>15000?"采样暂停或已过期 · 查看实验状态":"平台已连接 · 每 2 秒采样";
-  $("sample-time").textContent = new Date(s.timestamp).toLocaleTimeString();
-  value("gpu-value",s.gpu.memory_used_mb,"MB",0);
-  value("memory-value",s.system.mem_available_mb == null ? null : s.system.mem_available_mb/1000,"GB",2);
-  value("kv-value",s.kv.usage_ratio == null ? null : s.kv.usage_ratio*100,"%");
-  value("hit-value",s.kv.prefix_hit_ratio == null ? null : s.kv.prefix_hit_ratio*100,"%");
-  $("gpu-meter").style.width = s.gpu.memory_total_mb ? Math.min(100,s.gpu.memory_used_mb/s.gpu.memory_total_mb*100)+"%" : "0";
-  $("kv-meter").style.width = s.kv.usage_ratio == null ? "0" : Math.min(100,s.kv.usage_ratio*100)+"%";
-  $("gpu-note").textContent = s.gpu.memory_total_mb ? "总计 "+s.gpu.memory_total_mb.toFixed(0)+" MB · 利用率 "+(s.gpu.utilization_pct ?? "—")+"%" : "GPU 数据不可用";
-  $("running-note").textContent = "活跃请求："+(s.kv.running_requests ?? "—");
-  const cpu = s.system.cpu || {}, psi = s.system.psi || {}, io = s.system.io || {};
-  const format = (n, digits=1) => Number.isFinite(n) ? n.toFixed(digits) : "—";
-  value("cpu-value",cpu.utilization_pct,"%");
-  value("pressure-value",psi.psi_cpu_some_avg10,"%");
-  value("io-value",io.read_bytes_per_s == null ? null : io.read_bytes_per_s/1e6,"MB/s",2);
-  value("pcie-value",s.gpu.pcie_rx_kb_per_s == null ? null : s.gpu.pcie_rx_kb_per_s/1000,"MB/s",2);
-  $("cpu-note").textContent = "I/O wait "+format(cpu.iowait_pct)+"% · 1 分钟负载 "+format(cpu.loadavg_1m,2);
-  $("pressure-note").textContent = "内存 PSI "+format(psi.psi_mem_some_avg10)+"% · I/O PSI "+format(psi.psi_io_some_avg10)+"%";
-  $("io-note").textContent = "写入 "+format(io.write_bytes_per_s == null ? null : io.write_bytes_per_s/1e6,2)+" MB/s";
-  $("pcie-note").textContent = "发送 "+format(s.gpu.pcie_tx_kb_per_s == null ? null : s.gpu.pcie_tx_kb_per_s/1000,2)+" MB/s · 周期采样可能遗漏突发";
-  renderSources(s.source_status);
-  drawCharts();
-}
-function chart(id, series, maxValue) {
-  const canvas=$(id), box=canvas.getBoundingClientRect(), ratio=devicePixelRatio||1;
-  if (!box.width || !box.height) return;
-  canvas.width=box.width*ratio; canvas.height=box.height*ratio;
-  const ctx=canvas.getContext("2d"); ctx.scale(ratio,ratio);
-  const w=box.width,h=box.height,pad={l:45,r:12,t:12,b:28};
-  const values=series.flatMap(s=>samples.map(s.get)).filter(Number.isFinite);
-  const max=maxValue || Math.max(1,...values)*1.12;
-  ctx.font="12px Segoe UI"; ctx.fillStyle="#72899b"; ctx.strokeStyle="#23303d"; ctx.lineWidth=1;
-  for(let i=0;i<5;i++){
-    const y=pad.t+(h-pad.t-pad.b)*i/4;
-    ctx.beginPath();ctx.moveTo(pad.l,y);ctx.lineTo(w-pad.r,y);ctx.stroke();
-    ctx.fillText((max*(1-i/4)).toFixed(0),2,y+3);
-  }
-  if(!values.length){ctx.fillText("等待真实数据 · 无可用采样",pad.l+20,h/2);return;}
-  const first=samples.length ? Date.parse(samples[0].timestamp) : 0;
-  const last=samples.length ? Date.parse(samples.at(-1).timestamp) : first;
-  const duration=Math.max(2000,last-first);
-  for(const s of series){
-    ctx.strokeStyle=s.color;ctx.lineWidth=1.8;ctx.beginPath();let moving=false;
-    for(const item of samples){
-      const val=s.get(item);
-      if(!Number.isFinite(val)){moving=false;continue;}
-      const x=pad.l+(w-pad.l-pad.r)*(Date.parse(item.timestamp)-first)/duration;
-      const y=h-pad.b-(h-pad.t-pad.b)*val/max;
-      if(moving)ctx.lineTo(x,y);else ctx.moveTo(x,y); moving=true;
-    }ctx.stroke();
-  }
-  if(samples.length){ctx.fillStyle="#72899b";ctx.fillText(new Date(first).toLocaleTimeString(),pad.l,h-5);ctx.fillText(new Date(last).toLocaleTimeString(),w-65,h-5);}
-}
-function drawCharts(){
-  chart("resource-chart",[{color:"#67e6bf",get:s=>s.gpu.memory_used_mb},{color:"#77baff",get:s=>s.system.mem_available_mb}]);
-  chart("kv-chart",[{color:"#b19aff",get:s=>s.kv.usage_ratio==null?null:s.kv.usage_ratio*100},{color:"#67e6bf",get:s=>s.kv.prefix_hit_ratio==null?null:s.kv.prefix_hit_ratio*100}],100);
-}
-function pill(status){const span=document.createElement("span");span.className="pill "+status;span.textContent=stateNames[status]||status;return span;}
+/* TraceKV — Liquid Glass Frontend Controller */
 
-const assessmentNames={insufficient_data:"证据不足",incomparable_configuration:"配置或版本不一致，暂不可比",paired_observation_requires_repeats:"已记录，需多轮验证"};
-function numeric(value,digits=2){return Number.isFinite(value)?Number(value.toFixed(digits)):"—";}
-function renderCurrent(){
- current=(contextId?allRuns.find(r=>r.run_id===contextId):null)||allRuns.find(r=>r.status==="running")||null;
- $("start-button").disabled=launchPending||allRuns.some(r=>r.status==="running")||comparisonsList.some(c=>c.status==="running"||c.status==="external_running")||!$("model").value;
- $("stop-button").disabled=!current||current.status!=="running"||current.can_stop===false;
- $("inspect-button").disabled=!current;
- if(!current){$("job-id").textContent="未选择实验";$("job-phase").textContent="准备好开始实验";$("job-detail").textContent="启动新实验或在上方选择已保存的运行。";$("job-progress").style.width="0";$("job-status").textContent="空闲";return;}
- $("job-id").textContent=current.run_id;
- $("job-status").replaceWith(Object.assign(pill(current.status),{id:"job-status"}));
- $("job-phase").textContent=phaseNames[current.phase]||current.phase;
- $("job-detail").textContent=current.error||("已记录 "+(current.recorded_requests||0)+" / "+current.config.requests+" 次正式请求");
- $("job-progress").style.width=Math.min(100,(current.recorded_requests||0)/current.config.requests*100)+"%";
-}
-function renderArchive(){
- const query=$("run-search").value.trim().toLowerCase(),status=$("run-status-filter").value;
- const runs=allRuns.filter(r=>(!query||(r.run_id+" "+r.config.policy).toLowerCase().includes(query))&&(!status||r.status===status));
- $("archive-count").textContent="显示 "+runs.length+" / "+allRuns.length+" 次实验";
- $("run-list").replaceChildren();
- if(!runs.length){
-  const tr=document.createElement("tr"),td=document.createElement("td");td.colSpan=5;td.className="empty";
-  td.textContent=allRuns.length?"没有匹配的实验记录。":"暂无实验记录，请在实验工作台创建任务。";tr.append(td);$("run-list").append(tr);
- }
- for(const run of runs){
-  const tr=document.createElement("tr");
-  for(const text of [run.run_id,run.config.policy]){const td=document.createElement("td");td.textContent=text;tr.append(td);}
-  const status=document.createElement("td");status.append(pill(run.status));tr.append(status);
-  const count=document.createElement("td");count.textContent=(run.recorded_requests||0)+" / "+run.config.requests;tr.append(count);
-  const td=document.createElement("td"),button=document.createElement("button");button.className="secondary";button.textContent="查看详情";button.onclick=()=>inspect(run.run_id,true);td.append(button);tr.append(td);$("run-list").append(tr);
- }
-}
-function renderDecisionCard(container,record){
- if(!container)return;
- container.replaceChildren();
- if(!record){container.hidden=true;return;}
- container.hidden=false;
- const decision=record.final_decision||{},reasons=record.candidate_reasons||{};
- const head=document.createElement("div");head.className="decision-head";
- const title=document.createElement("h3");title.textContent="策略决策与评价结果 · "+(record.strategy_name||record.strategy_id);
- const badge=document.createElement("span");badge.className="pill "+(decision.decision==="adopt_candidate"?"completed":decision.decision==="reject_candidate"||decision.decision==="output_mismatch"?"failed":"");
- badge.textContent=decision.label||decision.decision||"已记录";
- head.append(title,badge);container.append(head);
- const summary=document.createElement("p");summary.textContent=(decision.summary||"")+" 下一步："+(decision.next_action||"—");container.append(summary);
- const meta=document.createElement("div");meta.className="decision-meta";
- for(const [label,text] of [["生效参数",JSON.stringify(record.effective_params||{})],["候选理由",(reasons.summary||"—")+(reasons.reason_codes?.length?" ["+reasons.reason_codes.join(", ")+"]":"")]]){
-  const box=document.createElement("div"),strong=document.createElement("strong"),p=document.createElement("p");
-  strong.textContent=label;p.textContent=text;box.append(strong,p);meta.append(box);
- }
- container.append(meta);
- const diffs=(record.config_diff||[]).filter(r=>r.changed),nextDiffs=(record.next_config_diff||[]).filter(r=>r.changed);
- const activeDiffs=diffs.length?diffs:nextDiffs;
- const diffTitle=document.createElement("h4");diffTitle.textContent=diffs.length?"配置差异（基线 → 当前）":nextDiffs.length?"配置差异（当前 → 下一轮候选）":"配置差异";container.append(diffTitle);
- if(activeDiffs.length){
-  const scroll=document.createElement("div");scroll.className="table-scroll";const table=document.createElement("table"),thead=document.createElement("thead"),tbody=document.createElement("tbody");
-  fillRow(thead,["参数","参考值","生效/候选值"]);
-  for(const row of activeDiffs)fillRow(tbody,[row.label+" ("+row.field+")",String(row.baseline??"—"),String(row.current??"—")]);
-  table.append(thead,tbody);scroll.append(table);container.append(scroll);
- }else{const p=document.createElement("p");p.textContent="无配置差异（或无来源基线）。";container.append(p);}
- const metrics=(record.metric_changes||[]).filter(m=>m.baseline!==null||m.current!==null);
- const metricTitle=document.createElement("h4");metricTitle.textContent="指标变化";container.append(metricTitle);
- if(metrics.length){
-  const scroll=document.createElement("div");scroll.className="table-scroll";const table=document.createElement("table"),thead=document.createElement("thead"),tbody=document.createElement("tbody");
-  fillRow(thead,["范围","指标","基线","当前/候选","变化"]);
-  for(const m of metrics){
-   const rel=m.relative_change_pct!=null?" ("+(m.relative_change_pct>0?"+":"")+m.relative_change_pct.toFixed(2)+"%)":"";
-   const delta=m.delta!=null?((m.delta>0?"+":"")+numeric(m.delta,4)+rel):"—";
-   fillRow(tbody,[m.scope||"run",m.label+" ("+m.unit+")",numeric(m.baseline,4),numeric(m.current,4),delta]);
-  }
-  table.append(thead,tbody);scroll.append(table);container.append(scroll);
- }else{const p=document.createElement("p");p.textContent="暂无可比较指标变化（缺失值保留为空）。";container.append(p);}
-}
-function renderTelemetry(telemetry){
- $("telemetry-detail").replaceChildren();
- for(const [source,label] of [["cache","外部缓存事件"],["ebpf","外部 eBPF 事件"]]){
-  const state=telemetry?.sources?.[source],box=document.createElement("article");box.className="telemetry-card";
-  const heading=document.createElement("h4");heading.textContent=label;box.append(heading);
-  const text=document.createElement("p");
-  text.textContent=state?.batch_count?("已接收 "+state.event_count+" 条事件 / "+state.batch_count+" 个批次；这是实验记录，不代表当前正在采集。"):"尚未通过新接口提交此实验的真实批次；已有框架指标与迁移文件可在实验产物中查看。";box.append(text);
-  for(const group of state?.groups||[]){
-   const line=document.createElement("p");line.textContent="采集器 "+group.collector_id+" · 范围 "+(group.scope||"cache")+" · 丢失 "+(group.dropped_events??"未知");box.append(line);
-   for(const [metric,stats] of Object.entries(group.metrics)){
-    const row=document.createElement("p");row.textContent=metric+"："+stats.count+" 次 · P95 "+numeric(stats.p95_us)+" μs";box.append(row);
-   }
-  }
-  if(state?.errors?.length){const err=document.createElement("p");err.textContent=state.errors.join("；");box.append(err);}
-  $("telemetry-detail").append(box);
- }
-}
-async function inspect(id,scroll=false){
- try{
-  if(contextId!==id)setContext(id,false);
-  const version=contextVersion;
-  const data=await api("/api/v1/runs/"+encodeURIComponent(id));if(version!==contextVersion)return;selected=id;
-  $("detail-id").textContent=id;$("artifacts").replaceChildren();$("detail-metrics").replaceChildren();
-  for(const filename of data.artifacts){
-   const a=document.createElement("a");a.textContent=filename;a.href="/api/v1/runs/"+encodeURIComponent(id)+"/files/"+filename;a.target="_blank";$("artifacts").append(a);
-  }
-  for(const [label,key] of [["成功请求","successful_requests"],["TTFT P95 / ms","client_ttft_ms_p95"],["E2E P95 / ms","client_e2e_ms_p95"]]){
-   const el=document.createElement("span");el.textContent=label+"："+numeric(data.summary?.[key]);$("detail-metrics").append(el);
-  }
-  const names={HOST_SCHEDULING_CONTENTION:"CPU 调度压力偏高",SYSTEM_MEMORY_IO_PRESSURE:"内存或 I/O 压力偏高",GPU_HIGH_UTILIZATION:"GPU 活动水平较高",HIGH_PCIE_UTILIZATION:"PCIe 采样流量较高",NO_RULE_TRIGGERED:"当前指标未触发调查规则",INSUFFICIENT_DATA:"缺少判断所需指标"};
-  $("diagnosis").hidden=!data.diagnosis;
-  if(data.diagnosis){
-   $("diagnosis-title").textContent=names[data.diagnosis.primary_bottleneck]||data.diagnosis.primary_bottleneck;
-   $("diagnosis-note").textContent="这是待验证的调查提示，尚未建立请求变慢的因果关系。";
-   const counts=data.diagnosis.source_coverage||{};
-   $("diagnosis-coverage").textContent="有效采样：GPU "+(counts.gpu??0)+" · CPU PSI "+(counts.psi_cpu??0)+" · 调度 "+(counts.sched??0);
-  }
-  const slo=data.summary?.slo;
-  for(const text of ["客户端 TPOT 估计 P95 / ms："+numeric(data.summary?.client_tpot_estimate_ms_p95),slo?.configured?("SLO 达标："+slo.passed+" / "+slo.planned_requests+" 计划 · 未知 "+slo.unknown+" · 达标吞吐 "+numeric(slo.goodput_requests_per_second)+" 请求/s"):"SLO：本次未配置","建议复核："+(assessmentNames[data.analysis?.recommendation_assessment?.status]||data.analysis?.recommendation_assessment?.status||"未关联建议")]){
-   const el=document.createElement("span");el.textContent=text;$("detail-metrics").append(el);
-  }
-  renderDecisionCard($("decision-panel"),data.decision_record);
-  renderTelemetry(data.telemetry);
-  $("report-freshness").textContent=data.report_outdated?"报告尚未纳入最新接入批次。":"接入数据与已有报告分别保留；旧实验无外部数据时不补造数值。";
-  $("reanalyze-button").hidden=!data.report_outdated||data.manifest.status==="running";
-  $("detail-text").textContent=JSON.stringify({manifest:data.manifest,analysis:data.analysis},null,2);
-  $("detail").hidden=false;if(scroll)$("detail").scrollIntoView({behavior:"smooth",block:"start"});
- }catch(e){showError(e.message);}
-}
-function formConfig(){
- return {...detectionConfig,monitoring_profile:JSON.parse($("monitoring-profile").value),
- model_path:$("model").value,workload_path:$("workload").value,policy:$("policy").value,
- requests:Number($("requests").value),concurrency:Number($("concurrency").value),warmup:Number($("warmup").value),
- max_tokens:Number($("max-tokens").value),gpu_kv_blocks:Number($("gpu-blocks").value),cpu_kv_blocks:Number($("cpu-blocks").value),
- trace_profile:$("trace-profile").value,seed:Number($("seed").value),
- slo_ttft_ms:$("slo-ttft").value?Number($("slo-ttft").value):null,
- slo_e2e_ms:$("slo-e2e").value?Number($("slo-e2e").value):null,
- slo_tpot_ms:$("slo-tpot").value?Number($("slo-tpot").value):null};
-}
-function updatePolicy(reset=true){
- const enabled=$("policy").value==="cpu_lru";$("cpu-blocks").disabled=!enabled;$("cpu-blocks").min=enabled?"1":"0";
- if(reset)$("cpu-blocks").value=enabled?72:0;
- advice=null;appliedAdvice=null;$("apply-advice").disabled=true;if($("advice-preview"))$("advice-preview").hidden=true;
-}
-async function initExperiments(){
- const [env,catalog,integration,monitoring]=await Promise.all([api("/api/v1/environment"),api("/api/v1/strategies"),api("/api/v1/integrations"),api("/api/v1/monitoring/strategies")]);
- $("monitoring-profile").value=JSON.stringify(monitoring.default_profile,null,2);
- $("monitoring-preset").onchange=()=>{
-  try{
-   const profile=JSON.parse($("monitoring-profile").value), preset=$("monitoring-preset").value;
-   if(preset!=="custom"){
-    profile.enabled=preset==="all"?monitoring.rules.map(rule=>rule.id):[preset];
-    profile.combinations=(profile.combinations||[]).filter(combo=>combo.rules.every(id=>profile.enabled.includes(id)||(profile.custom_rules||[]).some(rule=>rule.id===id)));
-    $("monitoring-profile").value=JSON.stringify(profile,null,2);
-   }
-  }catch(e){showError("监测配置 JSON 无效："+e.message);}
- };
- const caps=integration.ebpf;
- const canAttempt=caps.can_attempt===true;
- $("trace-profile").querySelector('option[value="ebpf"]').disabled=!canAttempt;
- $("batch-ebpf").disabled=!canAttempt;
- $("collector-capability").textContent=canAttempt?"可尝试 eBPF；实际挂载与数据质量以每轮记录为准。":"eBPF 未就绪："+(caps.reason||caps.message)+"。普通采样与外部批次接入可用。";
- for(const [id,values] of [["model",env.models],["workload",env.workloads]])for(const v of values){
-  const option=document.createElement("option");option.value=v;option.textContent=v;$(id).append(option);
- }
- $("policy").replaceChildren();
- for(const strategy of catalog.strategies){const option=document.createElement("option");option.value=strategy.id;option.textContent=strategy.name;option.disabled=!strategy.available;$("policy").append(option);}
- if(!env.models.length)showError("未找到本地模型，请检查模型目录。");
- const fields={model_path:"model",workload_path:"workload",policy:"policy",requests:"requests",concurrency:"concurrency",warmup:"warmup",max_tokens:"max-tokens",gpu_kv_blocks:"gpu-blocks",cpu_kv_blocks:"cpu-blocks",trace_profile:"trace-profile",seed:"seed",slo_ttft_ms:"slo-ttft",slo_e2e_ms:"slo-e2e",slo_tpot_ms:"slo-tpot"};
- try{
-  const draft=JSON.parse(sessionStorage.getItem("tracekv-experiment-draft")||"null");
-  if(draft){
-   detectionConfig={...draft};
-   delete detectionConfig.recommendation_id;
-   if(draft.monitoring_profile)$("monitoring-profile").value=JSON.stringify(draft.monitoring_profile,null,2);
-   $("monitoring-preset").value="custom";
-   for(const [key,id] of Object.entries(fields)){
-    if(draft[key]===undefined)continue;
-    if($(id).tagName==="SELECT"){
-     if([...$(id).options].some(o=>o.value===draft[key]&&!o.disabled))$(id).value=draft[key];
-    }else if(Number.isFinite(draft[key])||draft[key]===null)$(id).value=draft[key]??"";
-   }
-   $("cpu-blocks").disabled=$("policy").value!=="cpu_lru";
-   $("cpu-blocks").min=$("policy").value==="cpu_lru"?"1":"0";
-   appliedAdvice=draft.recommendation_id||null;
-   $("launch-message").textContent=appliedAdvice?"已恢复实验草稿及建议关联":"已恢复本标签页的实验配置";
-  }
- }catch(_){}
- const saveDraft=()=>{try{sessionStorage.setItem("tracekv-experiment-draft",JSON.stringify({...formConfig(),recommendation_id:appliedAdvice}));}catch(_){}};
- $("policy").onchange=()=>{updatePolicy();saveDraft();};
- const draftChanged=()=>{advice=null;appliedAdvice=null;detectionPlan=null;$("monitoring-apply").disabled=true;$("apply-advice").disabled=true;if($("advice-preview"))$("advice-preview").hidden=true;saveDraft();};
- $("run-form").addEventListener("change",draftChanged);
- $("run-form").addEventListener("input",draftChanged);
- $("monitoring-evaluate").onclick=async()=>{
-  showError("");$("monitoring-evaluate").disabled=true;$("monitoring-apply").disabled=true;detectionPlan=null;
-  try{
-   if(!contextId)throw new Error("请先选择已结束的实验。");
-   const sourceId=contextId, version=contextVersion, profileText=$("monitoring-profile").value;
-   const result=await api("/api/v1/runs/"+encodeURIComponent(sourceId)+"/analyze",{
-    method:"POST",headers:{"Content-Type":"application/json"},body:profileText});
-   if(version!==contextVersion||profileText!==$("monitoring-profile").value)return;
-   detectionPlan=result.kv_monitoring.next_detection.config;
-   const labels={triggered:"触发",clear:"未触发",insufficient_data:"证据不足"};
-   $("monitoring-result").textContent=result.kv_monitoring.findings.map(rule=>rule.name+" · "+labels[rule.status]).join("；")+"。已更新实验报告。";
-   $("monitoring-apply").disabled=false;
-  }catch(e){showError(e.message);}finally{$("monitoring-evaluate").disabled=false;}
- };
- $("monitoring-apply").onclick=()=>{
-  try{
-   if(!detectionPlan)return;
-   const updates=[];
-   for(const [key,id] of Object.entries(fields)){
-    if(detectionPlan[key]===undefined)continue;
-    const element=$(id), requested=detectionPlan[key];
-    if(element.tagName==="SELECT"){
-     const option=[...element.options].find(item=>!item.disabled&&(item.value===requested||(key==="workload_path"&&requested.endsWith("/"+item.value))));
-     if(!option)throw new Error("下一轮配置的 "+key+" 在当前环境中不可用。");
-     updates.push([element,option.value]);
-    }else updates.push([element,requested??""]);
-   }
-   for(const [element,newValue] of updates)element.value=newValue;
-   detectionConfig={...detectionPlan};
-   delete detectionConfig.recommendation_id;
-   appliedAdvice=null;advice=null;
-   $("monitoring-profile").value=JSON.stringify(detectionPlan.monitoring_profile,null,2);
-   $("monitoring-preset").value="custom";
-   $("cpu-blocks").disabled=detectionPlan.policy!=="cpu_lru";
-   $("cpu-blocks").min=detectionPlan.policy==="cpu_lru"?"1":"0";
-   $("apply-advice").disabled=true;saveDraft();
-   $("monitoring-result").textContent+=" 下一轮配置已填入，可检查后启动。";
-  }catch(e){showError(e.message);}
- };
+(() => {
+  "use strict";
 
- $("recommend-button").onclick=async()=>{
-  $("recommend-button").disabled=true;
-  try{
-   if(!contextId)throw new Error("请先选择作为建议依据的具体实验。");
-   const [snapshot,source]=await Promise.all([api("/api/v1/runs/"+encodeURIComponent(contextId)+"/snapshot"),api("/api/v1/runs/"+encodeURIComponent(contextId))]),cfg=source.manifest.config;
-   advice=await api("/api/v1/strategies/evaluate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({interface_version:"1.0",snapshot,current_config:{policy:cfg.policy,gpu_kv_blocks:cfg.gpu_kv_blocks,cpu_kv_blocks:cfg.cpu_kv_blocks},diagnosis:source.diagnosis||null})});
-   $("advice-text").textContent=advice.reason+" 来源："+advice.run_id+"；来源记录"+(advice.source_run_verified?"已核对":"未核对")+"，仅供下一轮对照。";$("apply-advice").disabled=!advice.source_run_verified;
-   if(advice.recommendation_id){const rec=await api("/api/v1/recommendations/"+encodeURIComponent(advice.recommendation_id));renderDecisionCard($("advice-preview"),rec.decision_record);}
-  }catch(e){showError(e.message);}finally{$("recommend-button").disabled=false;}
- };
- $("apply-advice").onclick=()=>{
-  if(!advice)return;appliedAdvice=advice.recommendation_id;const patch=advice.config_patch;
-  $("policy").value=patch.policy;$("gpu-blocks").value=patch.gpu_kv_blocks;$("cpu-blocks").value=patch.cpu_kv_blocks;
-  $("cpu-blocks").disabled=patch.policy!=="cpu_lru";saveDraft();$("apply-advice").disabled=true;$("advice-text").textContent+=" 已填入，点击启动实验才会运行。";
- };
- $("run-form").onsubmit=async e=>{
-  e.preventDefault();saveDraft();showError("");launchPending=true;$("start-button").disabled=true;$("launch-message").textContent="正在创建实验…";
-  try{const run=await api("/api/v1/runs",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({...formConfig(),...(appliedAdvice?{recommendation_id:appliedAdvice}:{})})});setContext(run.run_id);$("launch-message").textContent="已创建 "+run.run_id;}
-  catch(e){showError(e.message);$("launch-message").textContent="启动失败";}
-  finally{launchPending=false;}
- };
- $("stop-button").onclick=async()=>{
-  if(!current)return;$("stop-button").disabled=true;
-  try{await api("/api/v1/runs/"+current.run_id+"/stop",{method:"POST"});$("job-phase").textContent="正在停止并保存数据…";}catch(e){showError(e.message);}
- };
- $("inspect-button").onclick=()=>current&&location.assign("/runs?run_id="+encodeURIComponent(current.run_id));
- $("recommend-button").disabled=false;
-}
-async function init(){
- try{
-  $("run-context").onchange=()=>setContext($("run-context").value||null);
-  updateContextLinks();
-  if($("comparison-select"))initComparisonControls();
-  if(page==="experiments")await initExperiments();
-  if(page==="monitor"){
-   const [catalog,integrations]=await Promise.all([api("/api/v1/strategies"),api("/api/v1/integrations")]);
-   $("strategy-bridge").textContent=catalog.strategies.filter(s=>s.available).map(s=>s.name).join("、")+" 已就绪；配置在实验工作台。";
-   $("ebpf-bridge").textContent=integrations.ebpf.message+(integrations.ebpf.bpftrace_found?" 本机已找到 bpftrace。":" 本机尚未找到 bpftrace。");
-   window.addEventListener("resize",()=>{drawCharts();drawEvents();});initTimelineControls();
-  }
-  if(page==="report"){
-   if($("report-comparison"))$("report-comparison").onchange=()=>{reportComparisonId=$("report-comparison").value||null;refreshReport().catch(e=>showError(e.message));};
-   if($("rpt-md-details"))$("rpt-md-details").ontoggle=()=>{if($("rpt-md-details").open&&lastReportView?.urls?.report_md)loadReportMarkdown(lastReportView.urls.report_md);};
-   window.addEventListener("resize",()=>{if(lastReportView)drawReportChart(lastReportView.metric_changes||[]);});
-  }
-  if(page==="runs"){
-   $("run-search").oninput=renderArchive;$("run-status-filter").onchange=renderArchive;
-   $("close-detail").onclick=()=>{$("detail").hidden=true;selected=null;setContext(null,false);};
-   $("reanalyze-button").onclick=async()=>{if(!selected)return;$("reanalyze-button").disabled=true;try{await api("/api/v1/runs/"+encodeURIComponent(selected)+"/analyze",{method:"POST"});await inspect(selected,false);}catch(e){showError(e.message);}finally{$("reanalyze-button").disabled=false;}};
-   selected=contextId;
-  }
- }catch(e){showError(e.message);}
- poll();
-}
+  const PAGE = document.body?.dataset?.page || "monitor";
 
-function updateContextLinks(){
- for(const a of document.querySelectorAll('nav a,.brand')){
-  const path=new URL(a.href,location.href).pathname;
-  a.href=path+"?run_id="+encodeURIComponent(contextId||"host");
- }
- const query=new URLSearchParams(location.search);query.set("run_id",contextId||"host");window.history.replaceState(null,"",location.pathname+"?"+query);
-}
-function setContext(id,refresh=true){
- contextId=id;contextVersion++;timelineCursor=null;timelineData=null;timelineFilters={};advice=null;detectionPlan=null;if(id)reportComparisonId=null;if($("report-comparison")&&id)$("report-comparison").value="";if($("monitoring-apply"))$("monitoring-apply").disabled=true;if($("apply-advice"))$("apply-advice").disabled=true;if($("advice-preview"))$("advice-preview").hidden=true;if(page==="monitor"){$("timeline-start").value="";$("timeline-end").value="";}
- try{sessionStorage.setItem("tracekv-run-context",id||"host");}catch(_){}
- updateContextLinks();renderContexts();
- if(page==="runs"){selected=id;if(!id)$("detail").hidden=true;}
- if(refresh&&page==="monitor"){samples=[];renderLive();refreshMonitor().catch(e=>showError(e.message));}
- if(refresh&&page==="runs"&&id)inspect(id,false);
- if(refresh&&page==="report")refreshReport().catch(e=>showError(e.message));
- if(page==="experiments")renderCurrent();
-}
-function renderContexts(){
- const el=$("run-context"),value=contextId||"";
- const options=[Object.assign(document.createElement("option"),{value:"",textContent:page==="report"?"自动选择最新实验（可切换）":"整机视图 · 不归属某次实验"})];
- for(const run of allRuns)options.push(Object.assign(document.createElement("option"),{value:run.run_id,textContent:run.run_id+" · "+(stateNames[run.status]||run.status)+" · "+run.config.policy+" / "+(run.config.trace_profile||"sampling")}));
- if(contextId&&!allRuns.some(r=>r.run_id===contextId))options.push(Object.assign(document.createElement("option"),{value:contextId,textContent:contextId+" · 正在核对"}));
- if([...el.options].map(o=>o.value+"|"+o.textContent).join("\n")!==options.map(o=>o.value+"|"+o.textContent).join("\n"))el.replaceChildren(...options);el.value=value;
- $("context-note").textContent=contextId?"跨页共同查看 "+contextId+"；GPU 为整卡、系统指标为整机范围。":"整机视图；自动实验期间后台整机采样暂停，历史值会标注过期。";
-}
-function fillRow(tbody,values){
- const tr=document.createElement("tr");
- for(const text of values){const td=document.createElement("td");td.textContent=text;tr.append(td);}
- tbody.append(tr);return tr;
-}
-async function refreshMonitor(){
- const version=contextVersion,id=contextId;
- const data=await api(id?"/api/v1/runs/"+encodeURIComponent(id)+"/history":"/api/v1/history");
- if(version!==contextVersion)return;
- samples=data.samples;renderLive();if(!samples.length)renderSources(data.source_status||{});
- if(!samples.length)$("connection").textContent=id?"该实验未采样 · 查看采集配置或状态":"等待整机真实采样";
- if(id)await refreshTimeline(version);
- else{timelineData=null;$("timeline-status").textContent="请选择具体实验查看时间线。";$("timeline-events").replaceChildren();$("stage-rows").replaceChildren();$("timeline-quality").textContent="整机视图不混入任何实验的请求与事件。";$("timeline-page").textContent="";$("timeline-prev").disabled=true;$("timeline-next").disabled=true;drawEvents();}
-}
-function initTimelineControls(){
- $("timeline-filter").onsubmit=e=>{e.preventDefault();showError("");timelineFilters={};for(const [id,key] of [["timeline-start","start"],["timeline-end","end"]])if($(id).value)timelineFilters[key]=new Date($(id).value).toISOString();timelineCursor=0;refreshMonitor().catch(e=>showError(e.message));};
- $("timeline-reset").onclick=()=>{$("timeline-start").value="";$("timeline-end").value="";timelineFilters={};timelineCursor=null;showError("");refreshMonitor().catch(e=>showError(e.message));};
- for(const [id,key] of [["timeline-prev","previous_cursor"],["timeline-next","next_cursor"]])$(id).onclick=()=>{timelineCursor=timelineData?.[key];refreshMonitor().catch(e=>showError(e.message));};
-}
-async function refreshTimeline(version){
- const q=new URLSearchParams({limit:"200"});
- for(const [key,value] of Object.entries(timelineFilters))q.set(key,value);
- if(timelineCursor!==null)q.set("cursor",timelineCursor);
- const data=await api("/api/v1/runs/"+encodeURIComponent(contextId)+"/timeline?"+q);
- if(version!==contextVersion)return;
- timelineData=data;
- $("timeline-status").textContent=(stateNames[data.status]||data.status)+" · 全部来源记录 "+JSON.stringify(data.source_event_counts)+" · 无法解析 "+data.invalid_records;
- $("timeline-quality").textContent=JSON.stringify({clock_anchor:data.clock_anchor,source_status:data.source_status,limitations:data.limitations},null,2);
- $("timeline-events").replaceChildren();
- for(const event of data.events.filter(e=>e.source!=="snapshot")){
-  const d=event.data;fillRow($("timeline-events"),[new Date(event.timestamp).toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false,fractionalSecondDigits:3}),event.source+" / "+event.metric,
-   "请求 "+(d.request_id??"未知")+" · "+(d.scope||"请求记录")+(d.tid?" · TID "+d.tid:""),
-   event.source==="request"?"E2E "+numeric(d.e2e_ms)+" ms · "+(d.success?"成功":"失败"):d.value!==undefined?numeric(d.value)+" "+(d.unit||""):"方向 "+(d.direction||"—")+" · "+(d.status||"事件")]);
- }
- if(!$("timeline-events").children.length)fillRow($("timeline-events"),["—","当前页无请求 / 跨层事件","缺失保持未知","不补零"]);
- $("timeline-page").textContent="记录 "+(data.total_events?data.cursor+1:0)+"–"+Math.min(data.cursor+data.events.length,data.total_events)+" / "+data.total_events;
- $("timeline-prev").disabled=data.previous_cursor===null;$("timeline-next").disabled=data.next_cursor===null;
- $("stage-rows").replaceChildren();
- for(const h of samples.at(-1)?.kv?.stage_histograms||[]){
-  const d=h.delta;fillRow($("stage-rows"),[h.name,JSON.stringify(h.labels),h.reset?"计数器重置":d?.count??"等待差分",d&&d.count&&d.sum!==null?numeric(d.sum/d.count*1000):"—"]);
- }
- if(!$("stage-rows").children.length)fillRow($("stage-rows"),["未获取阶段直方图","不跨标签合并","—","—"]);
- drawEvents();
-}
-function drawEvents(){
- const canvas=$("event-chart");if(!canvas)return;
- const box=canvas.getBoundingClientRect(),ratio=devicePixelRatio||1;if(!box.width)return;
- canvas.width=box.width*ratio;canvas.height=box.height*ratio;
- const ctx=canvas.getContext("2d");ctx.scale(ratio,ratio);
- const rows=[["request","请求","#67e6bf"],["cache_hook","缓存迁移","#77baff"],["cache","外部缓存","#b19aff"],["ebpf","eBPF","#f2b177"]];
- ctx.font="12px Segoe UI";const events=timelineData?.events.filter(e=>e.source!=="snapshot")||[];
- const times=events.flatMap(e=>[e.epoch_s,e.end_timestamp?Date.parse(e.end_timestamp)/1000:e.epoch_s]);
- const left=Math.min(...times),right=Math.max(...times),span=Math.max(.001,right-left);
- rows.forEach(([source,label,color],i)=>{
-  const y=30+i*32;ctx.fillStyle="#8b9bab";ctx.fillText(label,0,y+3);ctx.strokeStyle="#25303c";ctx.beginPath();ctx.moveTo(76,y);ctx.lineTo(box.width,y);ctx.stroke();
-  ctx.fillStyle=color;
-  for(const e of events.filter(e=>e.source===source)){
-   const x=80+(box.width-90)*(e.epoch_s-left)/span;
-   const end=e.end_timestamp?80+(box.width-90)*(Date.parse(e.end_timestamp)/1000-left)/span:x;
-   ctx.fillRect(x,y-4,Math.max(2,end-x),8);
+  const state = {
+    runs: [],
+    comparisons: [],
+    preset: null,
+    selectedRunId: "",
+    selectedComparisonId: "",
+    activeJob: null,
+    wasRunning: false,
+    timelineCursor: null,
+    trendData: null,
+    trendPoints: [],
+    trendHoverIndex: -1,
+    trendSelectedRunId: "",
+    monitorTimer: null,
+    reportKind: "run",
+  };
+
+  // ---------- Safe DOM & Formatting Utilities ----------
+
+  function qs(sel, root = document) {
+    return root.querySelector(sel);
   }
- });
- ctx.fillStyle="#8b9bab";
- if(events.length){ctx.fillText(new Date(left*1000).toLocaleTimeString(),80,174);ctx.fillText(new Date(right*1000).toLocaleTimeString(),Math.max(80,box.width-76),174);}
- else ctx.fillText("无事件 · 选择实验后查看真实记录",80,174);
-}
-function initComparisonControls(){
- comparisonId=new URLSearchParams(location.search).get("comparison_id");
- $("comparison-select").onchange=()=>{comparisonId=$("comparison-select").value||null;refreshComparisons().catch(e=>showError(e.message));};
- $("batch-stop").onclick=async()=>{try{await api("/api/v1/comparisons/"+encodeURIComponent(comparisonId)+"/stop",{method:"POST"});$("batch-stop").disabled=true;}catch(e){showError(e.message);}};
- if($("batch-form"))$("batch-form").onsubmit=async e=>{
-  e.preventDefault();showError("");
-  if(!$("run-form").reportValidity())return;
-  const profiles=["off","sampling","ebpf"].filter(x=>$("batch-"+x).checked);
-  $("batch-start").disabled=true;
-  try{
-   const result=await api("/api/v1/comparisons",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({
-    base_config:formConfig(),policies:["gpu_only","cpu_lru"],trace_profiles:profiles,repetitions:Number($("batch-repeat").value),
-    cpu_kv_blocks:Number($("batch-cpu").value),order_seed:Number($("batch-seed").value)})});
-   comparisonId=result.comparison_id;$("batch-message").textContent="已创建 "+comparisonId;await refreshComparisons();
-  }catch(e){showError(e.message);}finally{$("batch-start").disabled=false;}
- };
-}
-async function refreshComparisons(){
- if(!$("comparison-select"))return;
- comparisonsList=(await api("/api/v1/comparisons")).comparisons;
- if(!comparisonId)comparisonId=comparisonsList[0]?.comparison_id||null;
- const options=comparisonsList.map(c=>Object.assign(document.createElement("option"),{value:c.comparison_id,textContent:c.comparison_id+" · "+(stateNames[c.status]||c.status)}));
- if(!options.length)options.push(Object.assign(document.createElement("option"),{value:"",textContent:"暂无对照记录"}));
- const select=$("comparison-select");if([...select.options].map(o=>o.value+"|"+o.textContent).join("\n")!==options.map(o=>o.value+"|"+o.textContent).join("\n"))select.replaceChildren(...options);select.value=comparisonId||"";
- if($("batch-start"))$("batch-start").disabled=launchPending||allRuns.some(r=>r.status==="running")||comparisonsList.some(c=>c.status==="running"||c.status==="external_running");
- if(!comparisonId)return;
- const data=await api("/api/v1/comparisons/"+encodeURIComponent(comparisonId));
- const box=$("comparison-summary"),expanded=box.querySelector("details")?.open;box.replaceChildren();
- const m=data.manifest,p=document.createElement("p");p.textContent=(stateNames[m.status]||m.status)+" · "+m.members.filter(x=>x.status==="completed").length+" / "+m.members.length+" 次完成"+(m.error?" · "+m.error:"");box.append(p);
- $("batch-stop").disabled=m.status!=="running";
- const labels={baseline:"基础对照",insufficient_data:"样本不足",observed_improvement:"观察到改善",observed_regression:"观察到退化",no_clear_gain:"未见明确收益",output_mismatch:"输出不一致",incomparable_or_unverified_identity:"身份不一致或未核验"};
- if(data.summary){
-  const scroll=document.createElement("div");scroll.className="table-scroll";const table=document.createElement("table"),body=document.createElement("tbody");
-  const head=document.createElement("thead");fillRow(head,["策略 / 采集范围","完成 / 失败","E2E P95 均值 ms","结论"]);table.append(head,body);
-  for(const [key,c] of Object.entries(data.summary.cells))fillRow(body,[key,c.completed+" / "+c.failed_or_interrupted,numeric(c.descriptive_statistics.client_e2e_ms_p95.mean),labels[c.comparison_result]||c.comparison_result]);
-  scroll.append(table);box.append(scroll);
-  const info=document.createElement("p");info.textContent="每轮 P95 的描述统计；不等于合并请求的 P95。身份核验、SLO 和采集开销见完整报告。";box.append(info);
- }
- if(data.decision_record){const card=document.createElement("div");card.className="decision-card";renderDecisionCard(card,data.decision_record);box.append(card);}
- for(const file of ["decision_record.json","report.md","summary.json","manifest.json"]){const a=document.createElement("a");a.textContent="下载 "+file;a.href="/api/v1/comparisons/"+encodeURIComponent(comparisonId)+"/files/"+file;a.target="_blank";box.append(a);}
- const details=document.createElement("details"),summary=document.createElement("summary");details.open=!!expanded;summary.textContent="各轮原始记录";details.append(summary);
- for(const member of m.members){
-  const p=document.createElement("p");p.textContent="第 "+member.repeat+" 轮 · "+member.policy+" / "+member.trace_profile+" · "+(stateNames[member.status]||member.status)+(member.error?" · "+member.error:"");
-  if(member.run_id){const a=document.createElement("a");a.textContent=member.run_id;a.href="/runs?run_id="+encodeURIComponent(member.run_id);p.append(a);}details.append(p);
- }box.append(details);
-}
-async function loadReportMarkdown(url){
- try{
-  const resp=await fetch(url);
-  $("rpt-md-text").textContent=resp.ok?await resp.text():"暂无报告原文。";
- }catch(_){$("rpt-md-text").textContent="读取报告原文失败。";}
-}
-function renderLoopStages(stages){
- for(const node of document.querySelectorAll("#loop-flow .loop-node[data-stage]")){
-  const key=node.dataset.stage,info=stages?.[key]||{};
-  node.classList.remove("state-ok","state-alert","state-active","state-muted");
-  if(["ok","ready","keep"].includes(info.status))node.classList.add("state-ok");
-  else if(["alert","defer","failed","interrupted","orphaned"].includes(info.status))node.classList.add("state-alert");
-  else if(["running","proposed"].includes(info.status))node.classList.add("state-active");
-  else if(info.status==="off"||info.status==="pending")node.classList.add("state-muted");
-  const noteEl=$("stage-note-"+key);if(noteEl)noteEl.textContent=info.note||info.status||"—";
- }
- const branch=(stages?.evaluate||{}).status;
- for(const node of document.querySelectorAll("#loop-flow .loop-node[data-branch]")){
-  node.classList.remove("state-ok","state-alert","state-active","state-muted");
-  const target=node.dataset.branch;
-  if(branch===target){
-   node.classList.add(target==="accept"?"state-ok":target==="regression"?"state-alert":"state-active");
-  }else{
-   node.classList.add("state-muted");
+
+  function qsa(sel, root = document) {
+    return Array.from(root.querySelectorAll(sel));
   }
- }
-}
-function drawReportChart(metrics){
- const canvas=$("report-chart");if(!canvas)return;
- const box=canvas.getBoundingClientRect(),ratio=devicePixelRatio||1;if(!box.width||!box.height)return;
- canvas.width=box.width*ratio;canvas.height=box.height*ratio;
- const ctx=canvas.getContext("2d");ctx.scale(ratio,ratio);
- const w=box.width,h=box.height;ctx.clearRect(0,0,w,h);ctx.font="12px Segoe UI";
- const rows=(metrics||[]).filter(m=>m.current!==null||m.baseline!==null).slice(0,5);
- if(!rows.length){ctx.fillStyle="#8b9eb0";ctx.fillText("暂无可绘制的指标对比数据",18,h/2);return;}
- const rowH=(h-28)/rows.length,padL=145,padR=112,barW=Math.max(40,w-padL-padR);
- rows.forEach((m,idx)=>{
-  const y=14+idx*rowH,maxV=Math.max(1e-6,m.baseline??0,m.current??0);
-  ctx.fillStyle="#c9d7e4";ctx.fillText(m.label,8,y+14);
-  if(m.baseline!==null){
-   const bw=barW*(m.baseline/maxV);
-   ctx.fillStyle="#476078";ctx.fillRect(padL,y+2,Math.max(3,bw),9);
+
+  function el(tag, attrs = {}, children = []) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (v === null || v === undefined) continue;
+      if (k === "class") node.className = v;
+      else if (k === "text") node.textContent = String(v);
+      else if (k.startsWith("on") && typeof v === "function") {
+        node.addEventListener(k.slice(2).toLowerCase(), v);
+      } else {
+        node.setAttribute(k, String(v));
+      }
+    }
+    const list = Array.isArray(children) ? children : [children];
+    for (const child of list) {
+      if (child === null || child === undefined) continue;
+      if (typeof child === "string" || typeof child === "number") {
+        node.appendChild(document.createTextNode(String(child)));
+      } else {
+        node.appendChild(child);
+      }
+    }
+    return node;
   }
-  if(m.current!==null){
-   const cw=barW*(m.current/maxV);
-   const pct=m.relative_change_pct;
-   const good=pct!==null&&((m.better_direction==="lower"&&pct<0)||(m.better_direction==="higher"&&pct>0));
-   const bad=pct!==null&&((m.better_direction==="lower"&&pct>5)||(m.better_direction==="higher"&&pct<-5));
-   ctx.fillStyle=good?"#63e6be":bad?"#fc8181":"#74b9ff";
-   ctx.fillRect(padL,y+14,Math.max(3,cw),9);
+
+  function setText(selectorOrEl, value) {
+    const target = typeof selectorOrEl === "string" ? qs(selectorOrEl) : selectorOrEl;
+    if (target) target.textContent = value == null ? "--" : String(value);
   }
-  const tag=m.relative_change_pct!==null?(m.relative_change_pct>0?"+":"")+m.relative_change_pct.toFixed(1)+"%":numeric(m.current,2)+" "+m.unit;
-  ctx.fillStyle="#9bb0c4";ctx.fillText(tag,padL+barW+8,y+18);
- });
-}
-async function refreshReport(){
- if(page!=="report")return;
- comparisonsList=(await api("/api/v1/comparisons")).comparisons;
- const cmpSel=$("report-comparison");
- if(cmpSel){
-  const opts=[Object.assign(document.createElement("option"),{value:"",textContent:"优先查看上方实验"})];
-  for(const c of comparisonsList)opts.push(Object.assign(document.createElement("option"),{value:c.comparison_id,textContent:c.comparison_id+" · "+(stateNames[c.status]||c.status)}));
-  if([...cmpSel.options].map(o=>o.value+"|"+o.textContent).join("\n")!==opts.map(o=>o.value+"|"+o.textContent).join("\n"))cmpSel.replaceChildren(...opts);
-  cmpSel.value=reportComparisonId||"";
- }
- let targetRun=contextId;
- if(!targetRun&&!reportComparisonId){
-  const preferred=allRuns.find(r=>r.status==="completed")||allRuns[0];
-  if(preferred)targetRun=preferred.run_id;
-  else if(comparisonsList[0])reportComparisonId=comparisonsList[0].comparison_id;
- }
- if(!targetRun&&!reportComparisonId){$("report-empty").hidden=false;$("report-body").hidden=true;return;}
- const url=reportComparisonId?"/api/v1/comparisons/"+encodeURIComponent(reportComparisonId)+"/report-view":"/api/v1/runs/"+encodeURIComponent(targetRun)+"/report-view";
- const view=await api(url);
- lastReportView=view;
- $("report-empty").hidden=true;$("report-body").hidden=false;
- const b=view.basic||{},dec=b.final_decision||{};
- $("report-subtitle").textContent=(view.kind==="comparison"?"多轮对照批次 ":"单轮实验 ")+b.id;
- $("report-open-md").hidden=!view.urls?.report_md;$("report-open-md").href=view.urls?.report_md||"#";
- $("report-open-json").hidden=!view.urls?.decision_json;$("report-open-json").href=view.urls?.decision_json||"#";
- $("rpt-strategy").textContent=b.strategy_name||b.strategy_id||"—";
- $("rpt-status").textContent="状态："+(stateNames[b.status]||b.status)+" · 采集 "+(b.trace_profile||"—");
- $("rpt-requests").textContent=(b.successful_requests??"—")+" / "+(b.planned_requests??"—");
- $("rpt-budget").textContent="GPU "+(b.gpu_kv_blocks??"—")+" 块 · CPU "+(b.cpu_kv_blocks??"—")+" 块";
- $("rpt-ttft").replaceChildren(document.createTextNode(numeric(b.ttft_p95_ms,1)),Object.assign(document.createElement("small"),{textContent:"ms"}));
- $("rpt-slo").textContent=b.slo_configured?("SLO 达标 "+(b.slo_passed??0)+" / "+(b.slo_planned??0)):"未配置 SLO";
- $("rpt-e2e").replaceChildren(document.createTextNode(numeric(b.e2e_p95_ms,1)),Object.assign(document.createElement("small"),{textContent:"ms"}));
- $("rpt-tps").textContent="输出吞吐 "+numeric(b.throughput_tok_s,2)+" tok/s";
- $("rpt-decision-label").textContent=dec.label||dec.decision||"—";
- const pillEl=$("rpt-decision-pill");pillEl.className="pill "+(dec.decision==="adopt_candidate"?"completed":dec.decision==="reject_candidate"||dec.decision==="output_mismatch"?"failed":"");
- pillEl.textContent=dec.next_action||dec.decision||"—";
- $("rpt-decision-summary").textContent=dec.summary||"—";
- renderLoopStages(view.loop_stages);
- const issues=view.issues||[];
- $("rpt-issue-count").textContent=issues.length+" 项";
- $("rpt-issue-count").className="pill "+(issues.some(i=>i.severity==="critical")?"failed":issues.length?"":"completed");
- const issueBox=$("rpt-issues");issueBox.replaceChildren();
- if(!issues.length){
-  const item=document.createElement("div");item.className="issue-item sev-ok";
-  const st=document.createElement("strong");st.textContent="未发现异常指标或阻塞告警";
-  const p=document.createElement("p");p.textContent="基础请求、采样源与监测规则均无异常触发。";
-  item.append(st,p);issueBox.append(item);
- }else{
-  for(const iss of issues){
-   const item=document.createElement("div");item.className="issue-item sev-"+(iss.severity||"info");
-   const st=document.createElement("strong");st.textContent=iss.title;
-   const p=document.createElement("p");p.textContent=iss.detail;
-   item.append(st,p);issueBox.append(item);
+
+  function fmtNum(value, digits = 1, unit = "") {
+    if (value === null || value === undefined || Number.isNaN(Number(value))) return "--";
+    const num = Number(value);
+    return `${num.toFixed(digits)}${unit ? " " + unit : ""}`;
   }
- }
- const diffBox=$("rpt-diff-box");diffBox.replaceChildren();
- const diffs=view.config_diff||[];
- if(diffs.length){
-  const scroll=document.createElement("div");scroll.className="table-scroll";
-  const table=document.createElement("table"),thead=document.createElement("thead"),tbody=document.createElement("tbody");
-  fillRow(thead,["变更参数","参考/基线","当前/候选"]);
-  for(const d of diffs)fillRow(tbody,[d.label+" ("+d.field+")",String(d.baseline??"—"),String(d.current??"—")]);
-  table.append(thead,tbody);scroll.append(table);diffBox.append(scroll);
- }else{
-  const p=document.createElement("p");p.textContent="无配置字段变化。";diffBox.append(p);
- }
- drawReportChart(view.metric_changes||[]);
- if($("rpt-md-details")?.open&&view.urls?.report_md)await loadReportMarkdown(view.urls.report_md);
-}
-async function poll(){
- try{
-  allRuns=(await api("/api/v1/runs")).runs;renderContexts();
-  if(page==="monitor")await refreshMonitor();
-  else if(page==="report"){$("connection").textContent="平台已连接 · 每 2 秒更新";await refreshReport();}
-  else{
-   $("connection").textContent="平台已连接 · 每 2 秒更新";
-   await refreshComparisons();
-   if(page==="experiments")renderCurrent();
-   if(page==="runs"){renderArchive();if(selected)await inspect(selected,false);}
+
+  function fmtCompactVal(value) {
+    if (value === null || value === undefined) return "-";
+    if (typeof value === "number" && Number.isFinite(value)) {
+      return String(Number(value.toFixed(2)));
+    }
+    return String(value);
   }
- }catch(e){$("connection").textContent="更新失败 · 自动重试";showError(e.message);}
- finally{setTimeout(poll,2000);}
-}
-init();
+
+  function fmtSignedPct(value) {
+    if (value === null || value === undefined || Number.isNaN(Number(value))) return "--";
+    const num = Number(value);
+    const sign = num > 0 ? "+" : "";
+    return `${sign}${num.toFixed(1)}%`;
+  }
+
+  function fmtShortRunOption(run) {
+    const cfg = run.config || {};
+    const policy = cfg.policy || "run";
+    const id = String(run.run_id || "");
+    const tMatch = id.match(/T(\d{2})(\d{2})(\d{2})Z/);
+    const timePart = tMatch ? `${tMatch[1]}:${tMatch[2]}:${tMatch[3]}` : id.slice(0, 12);
+    const st =
+      run.status === "completed"
+        ? "完成"
+        : run.status === "running"
+        ? "运行中"
+        : run.status === "failed"
+        ? "失败"
+        : run.status || "-";
+    return `${policy} · ${timePart} (${st})`;
+  }
+
+  function fmtShortCompOption(comp) {
+    const id = String(comp.comparison_id || "");
+    const tMatch = id.match(/T(\d{2})(\d{2})(\d{2})Z/);
+    const timePart = tMatch ? `${tMatch[1]}:${tMatch[2]}:${tMatch[3]}` : id.slice(0, 14);
+    const reps = comp.repetitions ?? comp.config?.repetitions ?? "-";
+    return `对照 ${timePart} · ${reps}轮 (${comp.status || "-"})`;
+  }
+
+  function showToast(id, msgOrNodes, durationMs = 5000) {
+    const box = qs(id);
+    if (!box) return;
+    if (typeof msgOrNodes === "string") box.textContent = msgOrNodes;
+    else box.replaceChildren(...(Array.isArray(msgOrNodes) ? msgOrNodes : [msgOrNodes]));
+    box.hidden = false;
+    if (durationMs > 0) {
+      window.clearTimeout(box._timer);
+      box._timer = window.setTimeout(() => {
+        box.hidden = true;
+      }, durationMs);
+    }
+  }
+
+  async function apiJson(url, options = {}) {
+    const headers = { ...(options.headers || {}) };
+    if (options.body && !headers["Content-Type"]) {
+      headers["Content-Type"] = "application/json";
+    }
+    const res = await fetch(url, { ...options, headers });
+    const raw = await res.text();
+    let payload = null;
+    try {
+      payload = raw ? JSON.parse(raw) : {};
+    } catch {
+      payload = { detail: raw };
+    }
+    if (!res.ok) {
+      throw new Error(payload?.detail || payload?.message || `HTTP ${res.status}`);
+    }
+    return payload;
+  }
+
+  function mapPresetLabel(mode) {
+    if (mode === "fixed_comparison") return "固定多次对照";
+    if (mode === "long_auto_loop") return "长时间自动优化";
+    return "单次优化";
+  }
+
+  function summarizePreset(preset) {
+    if (!preset) return "等待加载预设";
+    const rc = preset.run_config || {};
+    const cc = preset.comparison_config || {};
+    if (preset.mode === "fixed_comparison" || preset.mode === "long_auto_loop") {
+      const policies = Array.isArray(cc.policies) ? cc.policies.join("/") : rc.policy || "-";
+      const reps = preset.mode === "long_auto_loop" ? Math.max(Number(cc.repetitions || 6), 6) : cc.repetitions || 3;
+      return `${policies} · ${reps} 轮对照 · ${rc.requests || 24} req · ${rc.trace_profile || "sched_mem_io"}`;
+    }
+    return `${rc.policy || "baseline"} · ${rc.requests || 24} req · 并发 ${rc.concurrency || 4} · KV ${rc.gpu_kv_blocks || 512}/${rc.cpu_kv_blocks ?? 256} · ${rc.trace_profile || "sched_mem_io"}`;
+  }
+
+  function classifyDecision(code) {
+    const c = String(code || "").toLowerCase();
+    if (["adopt_candidate", "accept", "improved", "ok", "completed", "passed"].includes(c)) return "accept";
+    if (["reject_candidate", "output_mismatch", "reject", "regression", "regressed", "failed", "error"].includes(c)) return "regression";
+    if (["insufficient_data", "incomparable", "requires_repeated_comparison", "defer_for_cpu_contention", "warn", "warning"].includes(c)) return "insufficient";
+    if (["keep_baseline", "keep", "unchanged"].includes(c)) return "keep";
+    if (c === "running") return "running";
+    return "";
+  }
+
+  function toneForDecision(code) {
+    const kind = classifyDecision(code);
+    if (kind === "accept" || kind === "keep") return "pill-ok";
+    if (kind === "regression") return "pill-alert";
+    if (kind === "insufficient") return "pill-warn";
+    if (kind === "running") return "pill-running";
+    return "";
+  }
+
+  function truncNote(text, limit = 16) {
+    const s = String(text || "").trim();
+    if (!s) return "";
+    return s.length > limit ? `${s.slice(0, limit - 1)}…` : s;
+  }
+
+  // ---------- Unified Decision & Detail Drawer Rendering ----------
+
+  function renderDecisionCard(container, record) {
+    if (!container) return;
+    if (!record) {
+      container.replaceChildren(
+        el("div", { class: "glass-inset", text: "暂无结构化决策记录。" })
+      );
+      return;
+    }
+
+    const concl = record.final_decision || record.conclusion || {};
+    const pillClass = toneForDecision(concl.decision);
+    const reasonSummary = record.candidate_reasons?.summary;
+
+    const metaGrid = el("div", { class: "decision-meta" }, [
+      el("div", {}, [
+        el("span", { class: "decision-meta-label", text: "决策判定" }),
+        el("strong", { text: concl.label || concl.decision || "--" }),
+      ]),
+      el("div", {}, [
+        el("span", { class: "decision-meta-label", text: "推荐下一步" }),
+        el("span", { text: concl.next_action || record.next_action || "--" }),
+      ]),
+      el("div", {}, [
+        el("span", { class: "decision-meta-label", text: "候选 / 策略" }),
+        el("span", { text: record.strategy_name || record.recommended_policy || record.strategy_id || record.policy || "--" }),
+      ]),
+    ]);
+
+    const summaryBox = el("div", { class: "glass-inset" }, [
+      el("div", { style: "display:flex;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap;" }, [
+        el("span", { class: `pill ${pillClass}`.trim(), text: concl.label || "结论" }),
+        el("span", { class: "section-sub mono", text: record.run_id || record.comparison_id || record.record_id || "" }),
+      ]),
+      el("div", { style: "font-size:13px;line-height:1.55;", text: concl.summary || record.summary || "--" }),
+      reasonSummary
+        ? el("div", { class: "section-sub", style: "margin-top:6px;", text: `原因依据：${reasonSummary}` })
+        : null,
+    ]);
+
+    const blocks = [summaryBox, metaGrid];
+
+    const diffs = Array.isArray(record.config_diff) ? record.config_diff : [];
+    if (diffs.length) {
+      const rows = diffs.map((d) =>
+        el("tr", {}, [
+          el("td", { text: d.label || d.field || "-" }),
+          el("td", { class: "mono", text: fmtCompactVal(d.baseline) }),
+          el("td", { class: "mono", text: fmtCompactVal(d.current) }),
+          el("td", { text: d.changed ? "已调整" : "一致" }),
+        ])
+      );
+      blocks.push(
+        el("div", { class: "glass-inset" }, [
+          el("div", { class: "field-label", style: "margin-bottom:6px;", text: "参数调整对照" }),
+          el("table", { class: "glass-table" }, [
+            el("thead", {}, el("tr", {}, [
+              el("th", { text: "参数项" }),
+              el("th", { text: "基线" }),
+              el("th", { text: "当前" }),
+              el("th", { text: "状态" }),
+            ])),
+            el("tbody", {}, rows),
+          ]),
+        ])
+      );
+    }
+
+    const metrics = Array.isArray(record.metric_changes) ? record.metric_changes : [];
+    if (metrics.length) {
+      const mRows = metrics.map((m) => {
+        const pct = m.relative_change_pct ?? m.delta_pct;
+        const unit = m.unit ? ` ${m.unit}` : "";
+        return el("tr", {}, [
+          el("td", { text: m.label || m.metric || "-" }),
+          el("td", { class: "mono", text: `${fmtCompactVal(m.baseline)}${unit}` }),
+          el("td", { class: "mono", text: `${fmtCompactVal(m.current)}${unit}` }),
+          el("td", { class: "mono", text: pct != null ? fmtSignedPct(pct) : String(m.delta_display || "-") }),
+        ]);
+      });
+      blocks.push(
+        el("div", { class: "glass-inset" }, [
+          el("div", { class: "field-label", style: "margin-bottom:6px;", text: "指标变化明细" }),
+          el("table", { class: "glass-table" }, [
+            el("thead", {}, el("tr", {}, [
+              el("th", { text: "指标" }),
+              el("th", { text: "对比基准" }),
+              el("th", { text: "当前数值" }),
+              el("th", { text: "变化幅度" }),
+            ])),
+            el("tbody", {}, mRows),
+          ]),
+        ])
+      );
+    }
+
+    container.replaceChildren(...blocks);
+  }
+
+  function computeAdjacentConfigDiff(prevCfg, currCfg) {
+    if (!prevCfg || !currCfg) return [];
+    const fields = [
+      ["policy", "缓存策略"],
+      ["trace_profile", "Trace 档位"],
+      ["gpu_kv_blocks", "GPU KV Blocks"],
+      ["cpu_kv_blocks", "CPU KV Blocks"],
+      ["requests", "请求总数"],
+      ["concurrency", "并发数"],
+      ["max_tokens", "Max Tokens"],
+    ];
+    return fields
+      .filter(([key]) => String(prevCfg[key] ?? "") !== String(currCfg[key] ?? ""))
+      .map(([key, label]) => ({
+        field: key,
+        label,
+        prev: prevCfg[key],
+        curr: currCfg[key],
+      }));
+  }
+
+  async function openRunDetailDrawer(drawerEl, runId, extraTrendItem = null, prevRunId = "") {
+    if (!drawerEl || !runId) return;
+    drawerEl.hidden = false;
+    drawerEl.replaceChildren(el("div", { class: "section-sub", text: `正在加载 ${runId} 的详细参数调整与报告…` }));
+
+    try {
+      const [rv, currDetail, prevDetail] = await Promise.all([
+        apiJson(`/api/v1/runs/${encodeURIComponent(runId)}/report-view`),
+        apiJson(`/api/v1/runs/${encodeURIComponent(runId)}`).catch(() => null),
+        prevRunId ? apiJson(`/api/v1/runs/${encodeURIComponent(prevRunId)}`).catch(() => null) : Promise.resolve(null),
+      ]);
+
+      const basic = rv.basic || {};
+      const decision = basic.final_decision || {};
+      const issues = Array.isArray(rv.issues) ? rv.issues : [];
+      const diffs = (Array.isArray(rv.config_diff) ? rv.config_diff : []).filter((d) => d.changed);
+      const changes = Array.isArray(rv.metric_changes) ? rv.metric_changes : [];
+      const adjDiffs = computeAdjacentConfigDiff(prevDetail?.manifest?.config, currDetail?.manifest?.config);
+
+      const header = el("div", { class: "section-head", style: "margin-bottom:10px;" }, [
+        el("div", {}, [
+          el("h3", { text: `${runId} · ${basic.strategy_name || basic.strategy_id || ""}` }),
+          el("span", {
+            class: "section-sub",
+            text: `Profile: ${basic.trace_profile || "-"} · GPU KV ${basic.gpu_kv_blocks ?? "-"} · CPU KV ${basic.cpu_kv_blocks ?? "-"}`,
+          }),
+        ]),
+        el("div", { class: "topbar-actions" }, [
+          el("span", { class: `pill ${toneForDecision(decision.decision)}`.trim(), text: decision.label || decision.decision || basic.status || "已完成" }),
+          el("a", { class: "btn btn-sm", href: `/report?run_id=${encodeURIComponent(runId)}`, text: "设为当前报告" }),
+          el("button", {
+            class: "btn btn-sm",
+            type: "button",
+            text: "收起详情",
+            onclick: () => {
+              drawerEl.hidden = true;
+            },
+          }),
+        ]),
+      ]);
+
+      const metricsRow = el("div", { class: "grid-4", style: "margin-bottom:10px;" }, [
+        el("div", { class: "kpi-tile" }, [
+          el("span", { class: "kpi-label", text: "E2E P95" }),
+          el("span", { class: "kpi-value", style: "font-size:18px;", text: fmtNum(basic.e2e_p95_ms, 1, "ms") }),
+          el("span", { class: "kpi-sub", text: `TTFT P95: ${fmtNum(basic.ttft_p95_ms, 1, "ms")}` }),
+        ]),
+        el("div", { class: "kpi-tile" }, [
+          el("span", { class: "kpi-label", text: "吞吐量" }),
+          el("span", { class: "kpi-value", style: "font-size:18px;", text: fmtNum(basic.throughput_tok_s, 1, "tok/s") }),
+          el("span", { class: "kpi-sub", text: `成功 ${basic.successful_requests ?? 0}/${basic.planned_requests ?? 0}` }),
+        ]),
+        el("div", { class: "kpi-tile" }, [
+          el("span", { class: "kpi-label", text: "较上次综合变化" }),
+          el("span", {
+            class: "kpi-value",
+            style: "font-size:18px;",
+            text: extraTrendItem ? fmtSignedPct(extraTrendItem.delta_vs_prev_pct) : "--",
+          }),
+          el("span", {
+            class: "kpi-sub",
+            text: extraTrendItem ? `较基线 ${fmtSignedPct(extraTrendItem.delta_vs_base_pct)}` : "单次视角",
+          }),
+        ]),
+        el("div", { class: "kpi-tile" }, [
+          el("span", { class: "kpi-label", text: "相邻调参项" }),
+          el("span", { class: "kpi-value", style: "font-size:18px;", text: `${(adjDiffs.length || diffs.length)} 项` }),
+          el("span", {
+            class: "kpi-sub",
+            text:
+              adjDiffs.map((d) => `${d.label}:${d.prev}→${d.curr}`).join(", ") ||
+              diffs.map((d) => `${d.label}:${d.baseline}→${d.current}`).join(", ") ||
+              "参数与前次/基线一致",
+          }),
+        ]),
+      ]);
+
+      const conclusionBox = el("div", { class: "glass-inset", style: "margin-bottom:10px;font-size:13px;" }, [
+        el("strong", { text: "结论摘要：" }),
+        el("span", { text: decision.summary || "暂无" }),
+        decision.next_action ? el("div", { class: "section-sub", style: "margin-top:4px;", text: `建议动作：${decision.next_action}` }) : null,
+      ]);
+
+      const parts = [header, metricsRow, conclusionBox];
+
+      if (prevRunId) {
+        parts.push(
+          el("div", { class: "glass-inset", style: "margin-bottom:10px;" }, [
+            el("div", { class: "field-label", style: "margin-bottom:6px;", text: `较紧邻前一次 (${prevRunId}) 参数差异` }),
+            adjDiffs.length
+              ? el("div", { style: "display:flex;flex-wrap:wrap;gap:6px;" }, adjDiffs.map((d) =>
+                  el("span", { class: "pill pill-running", text: `${d.label}: ${fmtCompactVal(d.prev)} → ${fmtCompactVal(d.curr)}` })
+                ))
+              : el("span", { class: "section-sub", text: "核心实验参数与紧邻前一次完全一致。" }),
+          ])
+        );
+      }
+
+      const adjMetricFallback = (metricKey, currVal) => {
+        if (!prevDetail?.summary) return null;
+        const pSum = prevDetail.summary;
+        const val = pSum[metricKey];
+        if (typeof val !== "number" || !Number.isFinite(val) || typeof currVal !== "number" || val === 0) return null;
+        return { base: val, pct: ((currVal - val) / Math.abs(val)) * 100 };
+      };
+
+      const metricKeyMap = {
+        client_ttft_ms_p95: "client_ttft_ms_p95",
+        client_e2e_ms_p95: "client_e2e_ms_p95",
+        client_tpot_estimate_ms_p95: "client_tpot_estimate_ms_p95",
+        successful_output_tokens_per_second: "successful_output_tokens_per_second",
+        prefix_cache_hit_ratio: "prefix_cache_hit_ratio",
+      };
+
+      if (changes.length) {
+        parts.push(
+          el("div", { class: "glass-inset", style: "margin-bottom:10px;" }, [
+            el("div", { class: "field-label", style: "margin-bottom:6px;", text: prevRunId && !changes.some((x) => x.baseline != null) ? "较紧邻前一次指标变化" : "指标变化详情" }),
+            el("div", { style: "display:flex;flex-wrap:wrap;gap:8px;" }, changes.map((c) => {
+              let base = c.baseline;
+              let pct = c.relative_change_pct ?? c.delta_pct;
+              if (base == null && metricKeyMap[c.metric]) {
+                const fb = adjMetricFallback(metricKeyMap[c.metric], c.current);
+                if (fb) {
+                  base = fb.base;
+                  pct = fb.pct;
+                }
+              }
+              return el("span", {
+                class: "pill",
+                text: `${c.label || c.metric}: ${fmtCompactVal(base)} → ${fmtCompactVal(c.current)} (${pct != null ? fmtSignedPct(pct) : (c.delta_display || "-")})`,
+              });
+            })),
+          ])
+        );
+      }
+
+      if (issues.length) {
+        parts.push(
+          el("div", { class: "issue-list" }, issues.slice(0, 4).map((iss) =>
+            el("div", { class: `issue-item ${iss.severity || "info"}` }, [
+              el("strong", { style: "font-size:12.5px;", text: iss.title || "诊断项" }),
+              el("span", { class: "section-sub", text: iss.detail || "" }),
+            ])
+          ))
+        );
+      }
+
+      drawerEl.replaceChildren(...parts);
+    } catch (err) {
+      drawerEl.replaceChildren(el("div", { class: "issue-item critical", text: `加载详情失败：${err.message}` }));
+    }
+  }
+
+  function renderCollapsedHistoryRows(container, drawerEl, items, selectedId = "") {
+    if (!container) return;
+    if (!items || !items.length) {
+      container.replaceChildren(el("div", { class: "glass-inset", text: "暂无历史优化数据。" }));
+      return;
+    }
+
+    const ordered = [...items].reverse();
+    const rows = ordered.map((item, revIdx) => {
+      const origIdx = items.length - 1 - revIdx;
+      const prevRunId = origIdx > 0 ? items[origIdx - 1].run_id : "";
+      const deltaPrev = item.delta_vs_prev_pct;
+      const deltaColor =
+        deltaPrev == null ? "" : deltaPrev >= 0 ? "color: var(--green); font-weight: 700;" : "color: var(--red); font-weight: 700;";
+      return el(
+        "button",
+        {
+          type: "button",
+          class: `history-row${item.run_id === selectedId ? " selected" : ""}`,
+          onclick: (ev) => {
+            qsa(".history-row", container).forEach((n) => n.classList.remove("selected"));
+            ev.currentTarget.classList.add("selected");
+            openRunDetailDrawer(drawerEl, item.run_id, item, prevRunId);
+          },
+        },
+        [
+          el("span", { class: "mono truncate", text: item.run_id }),
+          el("span", { class: "truncate", text: item.strategy_name || item.policy || "-" }),
+          el("span", { class: "mono", text: `得分 ${fmtNum(item.composite_score, 1)}` }),
+          el("span", { class: "mono", style: deltaColor, text: `较上次 ${fmtSignedPct(deltaPrev)}` }),
+          el("span", { class: "mono", text: `E2E ${fmtNum(item.e2e_p95_ms, 0, "ms")}` }),
+          el("span", { class: "truncate section-sub", text: `${item.trace_profile || "-"} · KV ${item.gpu_kv_blocks ?? "-"}/${item.cpu_kv_blocks ?? "-"}` }),
+          el("span", { class: `pill ${toneForDecision(item.decision_code)}`.trim(), text: item.decision_label || "查看" }),
+        ]
+      );
+    });
+    container.replaceChildren(...rows);
+  }
+
+  // ---------- 15-Node Closed-Loop Architecture Diagram Updater & Click Navigation ----------
+
+  function stageToNodeClass(status) {
+    const s = String(status || "").toLowerCase();
+    if (["completed", "ok", "done", "passed", "ready", "keep", "keep_baseline", "unchanged", "proposed", "accept", "adopt_candidate", "improved"].includes(s)) {
+      return "state-ok";
+    }
+    if (["running", "active", "in_progress"].includes(s)) return "state-running";
+    if (["warning", "warn", "skipped", "insufficient_data", "insufficient", "defer", "off"].includes(s)) return "state-warn";
+    if (["error", "failed", "alert", "regressed", "regression", "reject", "reject_candidate", "output_mismatch"].includes(s)) return "state-alert";
+    return "";
+  }
+
+  function bindLoopInteractions(getRunIdFn) {
+    const svg = qs("#loop-flow");
+    if (!svg || svg._boundClick) return;
+    svg._boundClick = true;
+
+    qsa(".loop-node", svg).forEach((node) => {
+      node.addEventListener("click", () => {
+        const name = node.getAttribute("data-node");
+        const runId = typeof getRunIdFn === "function" ? getRunIdFn() : "";
+        const q = runId ? `?run_id=${encodeURIComponent(runId)}` : "";
+
+        if (PAGE === "monitor") {
+          if (name === "report") {
+            window.location.href = `/report${q}`;
+          } else if (name === "platform" || name === "strategy" || name === "scheduler") {
+            window.location.href = "/experiments";
+          } else if (name === "compare_exp") {
+            window.location.href = "/runs";
+          } else if (name === "collect" || name === "vllm_exp") {
+            const p = qs("#live-charts-panel");
+            if (p) {
+              p.open = true;
+              p.scrollIntoView({ behavior: "smooth", block: "start" });
+            }
+          } else if (name === "diagnose" || name === "evaluate" || name === "eval_api" || name === "accept" || name === "regression" || name === "insufficient") {
+            if (runId) {
+              const hist = qs("#home-history-details");
+              if (hist) hist.open = true;
+              openRunDetailDrawer(qs("#home-detail-drawer"), runId);
+              qs("#home-detail-drawer")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            } else {
+              qs("#home-delta-section")?.scrollIntoView({ behavior: "smooth", block: "start" });
+            }
+          } else {
+            const hist = qs("#home-history-details");
+            if (hist) {
+              hist.open = true;
+              hist.scrollIntoView({ behavior: "smooth", block: "start" });
+            }
+          }
+        } else if (PAGE === "report") {
+          if (name === "platform" || name === "strategy") {
+            window.location.href = "/experiments";
+          } else if (name === "compare_exp") {
+            window.location.href = "/runs";
+          } else if (name === "diagnose") {
+            qs("#report-issues-section")?.scrollIntoView({ behavior: "smooth", block: "start" });
+          } else if (name === "evaluate" || name === "eval_api" || name === "accept" || name === "regression" || name === "insufficient") {
+            qs("#report-chart")?.scrollIntoView({ behavior: "smooth", block: "center" });
+          } else if (name === "report") {
+            const md = qs("#rpt-md-details");
+            if (md) {
+              md.open = true;
+              md.scrollIntoView({ behavior: "smooth", block: "start" });
+            }
+          } else {
+            qs("#trend-chart")?.scrollIntoView({ behavior: "smooth", block: "center" });
+          }
+        }
+      });
+    });
+  }
+
+  function renderLoopStages(loopStages = {}, opts = {}) {
+    const svg = qs("#loop-flow");
+    if (!svg) return;
+
+    const decisionKind = classifyDecision(opts.decisionCode);
+    const isRunning = Boolean(opts.isRunning);
+    const isCompleted = Boolean(opts.isCompleted);
+    const activePhase = String(opts.activePhase || "").toLowerCase();
+
+    const stageMap = {
+      collect: loopStages.collect || { status: isRunning ? "running" : "idle", note: "遥测采集" },
+      diagnose: loopStages.diagnose || { status: "idle", note: "瓶颈识别" },
+      strategy: loopStages.strategy || { status: "idle", note: "候选推荐" },
+      controller: loopStages.controller || { status: isRunning ? "running" : "idle", note: "闭环调度" },
+      evaluate: loopStages.evaluate || { status: "idle", note: "量化对比" },
+      report: loopStages.report || { status: "idle", note: "结论输出" },
+    };
+
+    // Normalize completed baseline-kept runs cleanly to completed state instead of ambiguous gray pending
+    if (isCompleted && !isRunning) {
+      if (String(stageMap.evaluate?.status).toLowerCase() === "pending" && (decisionKind === "keep" || decisionKind === "accept")) {
+        stageMap.evaluate = { status: "ok", note: stageMap.evaluate?.note || "已完成评价" };
+      }
+    }
+
+    if (isRunning) {
+      if (activePhase.includes("diagnos")) stageMap.diagnose = { status: "running", note: "跨层诊断中" };
+      else if (activePhase.includes("strateg") || activePhase.includes("advic")) stageMap.strategy = { status: "running", note: "策略生成中" };
+      else if (activePhase.includes("eval") || activePhase.includes("analy")) stageMap.evaluate = { status: "running", note: "量化评估中" };
+      else stageMap.collect = { status: "running", note: "正在采样运行" };
+    }
+
+    const stageOrder = ["collect", "diagnose", "strategy", "controller", "evaluate", "report"];
+    let doneCount = 0;
+    let runningCount = 0;
+    for (const key of stageOrder) {
+      const cls = stageToNodeClass(stageMap[key]?.status);
+      if (cls === "state-ok" || cls === "state-warn" || cls === "state-alert") doneCount += 1;
+      if (cls === "state-running") runningCount += 1;
+    }
+
+    const pct = isRunning
+      ? Math.max(18, Math.min(92, Math.round(((doneCount + 0.5) / stageOrder.length) * 100)))
+      : doneCount === 0
+      ? 0
+      : Math.round((doneCount / stageOrder.length) * 100);
+
+    const bar = qs("#loop-progress-bar");
+    if (bar) {
+      bar.style.width = `${pct}%`;
+      bar.classList.toggle("running", isRunning || runningCount > 0);
+    }
+    setText("#loop-progress-pill", isRunning ? `运行中 · ${pct}%` : `${pct}% 完成`);
+
+    qsa(".loop-node", svg).forEach((node) => {
+      const name = node.getAttribute("data-node");
+      const stage = node.getAttribute("data-stage");
+      node.classList.remove("state-ok", "state-warn", "state-alert", "state-running", "state-muted");
+
+      const st = stageMap[stage] || {};
+      let cls = stageToNodeClass(st.status);
+      let note = st.note || "";
+
+      if (name === "platform") {
+        cls = isRunning ? "state-running" : doneCount > 0 ? "state-ok" : "";
+        note = isRunning ? "平台执行中" : "已就绪";
+      } else if (name === "accept") {
+        if (decisionKind === "accept") {
+          cls = "state-ok";
+          note = "已采纳更新";
+        } else if (decisionKind === "keep") {
+          cls = "state-muted";
+          note = "维持基线";
+        } else if (decisionKind) {
+          cls = "state-muted";
+          note = "未触发";
+        }
+      } else if (name === "regression") {
+        if (decisionKind === "regression") {
+          cls = "state-alert";
+          note = "已回退基线";
+        } else if (decisionKind) {
+          cls = "state-muted";
+          note = "未退化";
+        }
+      } else if (name === "insufficient") {
+        if (decisionKind === "insufficient") {
+          cls = "state-warn";
+          note = "待补充实验";
+        } else if (decisionKind) {
+          cls = "state-muted";
+          note = "样本充足";
+        }
+      } else if (name === "continue") {
+        cls = isRunning ? "state-running" : doneCount >= 5 ? "state-ok" : cls;
+        note = isRunning ? "继续下一轮" : doneCount >= 5 ? "本轮结束" : "条件判定";
+      }
+
+      if (cls) node.classList.add(cls);
+      const noteEl = qs(".loop-node-note", node);
+      if (noteEl && note) noteEl.textContent = truncNote(note, 14);
+    });
+
+    const evalClass = stageToNodeClass(stageMap.evaluate?.status);
+    const collectClass = stageToNodeClass(stageMap.collect?.status);
+    const diagClass = stageToNodeClass(stageMap.diagnose?.status);
+    const stratClass = stageToNodeClass(stageMap.strategy?.status);
+    const ctrlClass = stageToNodeClass(stageMap.controller?.status);
+    const rptClass = stageToNodeClass(stageMap.report?.status);
+
+    const edgeState = {
+      "collect-diagnose": collectClass === "state-running" ? "active" : collectClass === "state-ok" ? "done" : "",
+      "diagnose-strategy": diagClass === "state-running" ? "active" : diagClass === "state-ok" ? "done" : "",
+      "strategy-controller": stratClass === "state-running" ? "active" : stratClass === "state-ok" ? "done" : "",
+      "platform-controller": isRunning ? "active" : ctrlClass === "state-ok" ? "done" : "",
+      "continue-controller": isRunning ? "active" : "",
+      "continue-report": !isRunning && rptClass === "state-ok" ? "done" : "",
+      "controller-compare": ctrlClass === "state-running" ? "active" : ctrlClass === "state-ok" ? "done" : "",
+      "controller-scheduler": ctrlClass === "state-running" ? "active" : ctrlClass === "state-ok" ? "done" : "",
+      "scheduler-vllm": collectClass === "state-running" ? "active" : collectClass === "state-ok" ? "done" : "",
+      "vllm-collect": collectClass === "state-running" ? "active" : collectClass === "state-ok" ? "done" : "",
+      "compare-evalapi": evalClass === "state-running" ? "active" : evalClass === "state-ok" ? "done" : "",
+      "evalapi-evaluate": evalClass === "state-running" ? "active" : evalClass === "state-ok" ? "done" : "",
+      "evaluate-accept": decisionKind === "accept" ? "done" : "",
+      "evaluate-regression": decisionKind === "regression" ? "alert" : "",
+      "evaluate-insufficient": decisionKind === "insufficient" ? "active" : "",
+      "accept-continue": decisionKind === "accept" ? "done" : "",
+      "regression-continue": decisionKind === "regression" ? "alert" : "",
+      "insufficient-report": decisionKind === "insufficient" ? "done" : "",
+    };
+
+    qsa(".loop-edge", svg).forEach((edge) => {
+      edge.classList.remove("active", "done", "alert");
+      const name = edge.getAttribute("data-edge");
+      if (edgeState[name]) edge.classList.add(edgeState[name]);
+    });
+  }
+
+  // ---------- High-DPI Light-Theme Canvas Charts ----------
+
+  function prepareCanvas(canvas) {
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(320, canvas.clientWidth || Number(canvas.getAttribute("width")) || 640);
+    const h = Math.max(150, canvas.clientHeight || Number(canvas.getAttribute("height")) || 220);
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    return { ctx, w, h };
+  }
+
+  function drawLineSeriesChart(canvas, seriesList, emptyText = "等待采样数据…") {
+    if (!canvas) return;
+    const { ctx, w, h } = prepareCanvas(canvas);
+    const pad = { top: 28, right: 16, bottom: 26, left: 44 };
+    const pw = w - pad.left - pad.right;
+    const ph = h - pad.top - pad.bottom;
+
+    const validValues = [];
+    for (const s of seriesList) {
+      for (const v of s.values) {
+        if (typeof v === "number" && Number.isFinite(v)) validValues.push(v);
+      }
+    }
+
+    if (!validValues.length) {
+      ctx.fillStyle = "#64748b";
+      ctx.font = "13px -apple-system, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(emptyText, w / 2, h / 2);
+      return;
+    }
+
+    const minV = 0;
+    const maxV = Math.max(10, ...validValues) * 1.15;
+
+    ctx.strokeStyle = "rgba(15, 23, 42, 0.08)";
+    ctx.lineWidth = 1;
+    ctx.fillStyle = "#64748b";
+    ctx.font = "11px -apple-system, sans-serif";
+    ctx.textAlign = "right";
+
+    for (let i = 0; i <= 4; i++) {
+      const y = pad.top + (ph * i) / 4;
+      const val = maxV - ((maxV - minV) * i) / 4;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, y);
+      ctx.lineTo(pad.left + pw, y);
+      ctx.stroke();
+      ctx.fillText(val.toFixed(0), pad.left - 6, y + 4);
+    }
+
+    let legendX = pad.left;
+    seriesList.forEach((s) => {
+      ctx.fillStyle = s.color;
+      ctx.beginPath();
+      ctx.arc(legendX + 5, 13, 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#334155";
+      ctx.textAlign = "left";
+      ctx.font = "600 11.5px -apple-system, sans-serif";
+      ctx.fillText(s.label, legendX + 13, 17);
+      legendX += ctx.measureText(s.label).width + 28;
+
+      const pts = s.values;
+      if (pts.length < 1) return;
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = 2.2;
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      let started = false;
+      pts.forEach((v, idx) => {
+        if (typeof v !== "number" || !Number.isFinite(v)) return;
+        const x = pad.left + (pts.length === 1 ? pw / 2 : (idx / (pts.length - 1)) * pw);
+        const y = pad.top + ph - ((v - minV) / (maxV - minV)) * ph;
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      });
+      ctx.stroke();
+    });
+  }
+
+  function extractSampleMetrics(s) {
+    if (!s || typeof s !== "object") return {};
+    const sysCpu = s.system?.cpu || {};
+    const sysMem = s.system?.memory || {};
+    const proc = s.system?.target_process || s.process || {};
+    const gpu = s.gpu || {};
+    const kv = s.kv || s.vllm || {};
+
+    const cpuPct = sysCpu.utilization_pct ?? s.host?.cpu_percent ?? s.cpu_percent ?? null;
+    const load1m = sysCpu.loadavg_1m ?? null;
+    const rssMb = proc.rss_mb ?? null;
+    const memUsedMb = rssMb ?? sysMem.mem_used_mb ?? sysMem.used_mb ?? s.host?.mem_used_mb ?? null;
+    const memUsedPct = sysMem.mem_used_pct ?? sysMem.used_pct ?? null;
+    const swapUsedMb = sysMem.swap_used_mb ?? null;
+
+    const kvRatio = kv.usage_ratio ?? kv.gpu_cache_usage_perc ?? s.gpu_cache_usage_perc ?? null;
+    const kvPct = typeof kvRatio === "number" ? (kvRatio <= 1.2 ? kvRatio * 100 : kvRatio) : null;
+    const gpuMemPct = gpu.memory_used_pct ?? null;
+    const gpuUtilPct = gpu.utilization_pct ?? null;
+    const preempt = kv.counter_deltas?.num_preemptions_delta ?? kv.num_preemptions ?? s.num_preemptions ?? 0;
+
+    return { cpuPct, load1m, rssMb, memUsedMb, memUsedPct, swapUsedMb, kvPct, gpuMemPct, gpuUtilPct, preempt };
+  }
+
+  function drawCharts(samples) {
+    const resCanvas = qs("#resource-chart");
+    const kvCanvas = qs("#kv-chart");
+    const list = Array.isArray(samples) ? samples.slice(-80) : [];
+
+    const extracted = list.map(extractSampleMetrics);
+    const cpu = extracted.map((m) => m.cpuPct);
+    const memPctOrScaled = extracted.map((m) => m.memUsedPct ?? (typeof m.memUsedMb === "number" ? m.memUsedMb / 102.4 : null));
+    const kvSeries = extracted.map((m) => m.kvPct ?? m.gpuMemPct);
+    const preemptOrGpu = extracted.map((m) => (m.kvPct != null ? m.preempt : m.gpuUtilPct));
+
+    drawLineSeriesChart(
+      resCanvas,
+      [
+        { label: "CPU %", color: "#007aff", values: cpu },
+        { label: "内存占用 %", color: "#10b981", values: memPctOrScaled },
+      ],
+      "暂无主机实时采样，点击“启动优化”立即采集"
+    );
+
+    drawLineSeriesChart(
+      kvCanvas,
+      [
+        { label: "KV / 显存使用率 %", color: "#6366f1", values: kvSeries },
+        { label: "抢占 / GPU 核心 %", color: "#f59e0b", values: preemptOrGpu },
+      ],
+      "暂无 KV / GPU 实时样本"
+    );
+  }
+
+  function drawEvents(events) {
+    const canvas = qs("#events-chart");
+    if (!canvas) return;
+    const { ctx, w, h } = prepareCanvas(canvas);
+    const list = Array.isArray(events) ? events.slice(0, 80) : [];
+    if (!list.length) {
+      ctx.fillStyle = "#64748b";
+      ctx.font = "12px -apple-system, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("暂无时间线事件", w / 2, h / 2);
+      return;
+    }
+
+    const lanes = { vllm: 38, host: 76, ebpf: 114 };
+    ctx.font = "600 11px -apple-system, sans-serif";
+    Object.entries(lanes).forEach(([k, y]) => {
+      ctx.fillStyle = "#475569";
+      ctx.textAlign = "left";
+      ctx.fillText(k.toUpperCase(), 12, y + 4);
+      ctx.strokeStyle = "rgba(15, 23, 42, 0.08)";
+      ctx.beginPath();
+      ctx.moveTo(64, y);
+      ctx.lineTo(w - 16, y);
+      ctx.stroke();
+    });
+
+    list.forEach((ev, idx) => {
+      const layer = String(ev.layer || ev.source || "host").toLowerCase();
+      const y = lanes[layer] || lanes.host;
+      const x = 70 + (idx / Math.max(1, list.length - 1)) * (w - 94);
+      ctx.fillStyle = layer === "ebpf" ? "#ef4444" : layer === "vllm" ? "#007aff" : "#10b981";
+      ctx.beginPath();
+      ctx.arc(x, y, 4, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  }
+
+  function drawReportChart(reportView) {
+    const canvas = qs("#report-chart");
+    if (!canvas) return;
+    const { ctx, w, h } = prepareCanvas(canvas);
+    const basic = reportView?.basic || {};
+    const bars = [
+      { label: "TTFT P95 (ms)", val: Number(basic.ttft_p95_ms || 0), color: "#007aff" },
+      { label: "E2E P95 (ms)", val: Number(basic.e2e_p95_ms || 0), color: "#6366f1" },
+      { label: "吞吐量 (tok/s)", val: Number(basic.throughput_tok_s || 0), color: "#16a34a" },
+    ];
+    if (!bars.some((b) => b.val > 0)) {
+      ctx.fillStyle = "#64748b";
+      ctx.font = "13px -apple-system, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("等待加载单次指标对比", w / 2, h / 2);
+      return;
+    }
+
+    const pad = { top: 26, right: 20, bottom: 34, left: 20 };
+    const bw = Math.min(96, (w - pad.left - pad.right) / 5);
+    const gap = (w - pad.left - pad.right - bw * bars.length) / (bars.length + 1);
+    const maxV = Math.max(1, ...bars.map((b) => b.val));
+
+    bars.forEach((b, idx) => {
+      const x = pad.left + gap + idx * (bw + gap);
+      const bh = Math.max(8, ((h - pad.top - pad.bottom) * b.val) / maxV);
+      const y = h - pad.bottom - bh;
+      ctx.fillStyle = b.color;
+      ctx.beginPath();
+      ctx.roundRect(x, y, bw, bh, [10, 10, 4, 4]);
+      ctx.fill();
+
+      ctx.fillStyle = "#0f172a";
+      ctx.font = "700 12px -apple-system, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(b.val.toFixed(1), x + bw / 2, y - 7);
+
+      ctx.fillStyle = "#475569";
+      ctx.font = "600 11.5px -apple-system, sans-serif";
+      ctx.fillText(b.label, x + bw / 2, h - 12);
+    });
+  }
+
+  // ---------- Interactive Hover-Snap Trend Curve ----------
+
+  function drawTrendChart(trendData) {
+    const canvas = qs("#trend-chart");
+    if (!canvas) return;
+    const { ctx, w, h } = prepareCanvas(canvas);
+    const items = Array.isArray(trendData?.items) ? trendData.items : [];
+    state.trendPoints = [];
+
+    if (!items.length) {
+      ctx.fillStyle = "#64748b";
+      ctx.font = "13px -apple-system, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("暂无足够历史运行记录以绘制收益曲线", w / 2, h / 2);
+      return;
+    }
+
+    const pad = { top: 28, right: 54, bottom: 38, left: 56 };
+    const pw = w - pad.left - pad.right;
+    const ph = h - pad.top - pad.bottom;
+
+    const scores = items.map((it) => Number(it.composite_score || 0));
+    const minS = Math.min(...scores) - 8;
+    const maxS = Math.max(...scores, minS + 20) + 8;
+
+    ctx.strokeStyle = "rgba(15, 23, 42, 0.08)";
+    ctx.lineWidth = 1;
+    ctx.fillStyle = "#64748b";
+    ctx.font = "11px -apple-system, sans-serif";
+    ctx.textAlign = "right";
+    for (let i = 0; i <= 4; i++) {
+      const y = pad.top + (ph * i) / 4;
+      const val = maxS - ((maxS - minS) * i) / 4;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, y);
+      ctx.lineTo(pad.left + pw, y);
+      ctx.stroke();
+      ctx.fillText(val.toFixed(0), pad.left - 8, y + 4);
+    }
+
+    const baseScore = Number(items[0].composite_score || 0);
+    const baseY = pad.top + ph - ((baseScore - minS) / (maxS - minS)) * ph;
+    ctx.save();
+    ctx.setLineDash([5, 5]);
+    ctx.strokeStyle = "rgba(100, 116, 139, 0.45)";
+    ctx.beginPath();
+    ctx.moveTo(pad.left, baseY);
+    ctx.lineTo(pad.left + pw, baseY);
+    ctx.stroke();
+    ctx.restore();
+
+    const coords = items.map((item, idx) => {
+      const x = pad.left + (items.length === 1 ? pw / 2 : (idx / (items.length - 1)) * pw);
+      const y = pad.top + ph - ((Number(item.composite_score || 0) - minS) / (maxS - minS)) * ph;
+      return { x, y, item, idx };
+    });
+    state.trendPoints = coords;
+
+    const grad = ctx.createLinearGradient(0, pad.top, 0, pad.top + ph);
+    grad.addColorStop(0, "rgba(0, 122, 255, 0.22)");
+    grad.addColorStop(1, "rgba(0, 122, 255, 0.01)");
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    coords.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+    ctx.lineTo(coords[coords.length - 1].x, pad.top + ph);
+    ctx.lineTo(coords[0].x, pad.top + ph);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.strokeStyle = "#007aff";
+    ctx.lineWidth = 2.6;
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    coords.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+    ctx.stroke();
+
+    if (state.trendHoverIndex >= 0 && coords[state.trendHoverIndex]) {
+      const hp = coords[state.trendHoverIndex];
+      ctx.save();
+      ctx.strokeStyle = "rgba(0, 122, 255, 0.35)";
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(hp.x, pad.top);
+      ctx.lineTo(hp.x, pad.top + ph);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    const labelStep = items.length > 10 ? Math.ceil(items.length / 8) : 1;
+
+    coords.forEach((p) => {
+      const isHovered = p.idx === state.trendHoverIndex;
+      const isSelected = p.item.run_id === state.trendSelectedRunId;
+      const isBest = p.item.run_id === trendData.best_run_id;
+
+      let dotColor = "#007aff";
+      if ((p.item.delta_vs_prev_pct ?? 0) < -0.5 || classifyDecision(p.item.decision_code) === "regression") dotColor = "#dc2626";
+      else if ((p.item.delta_vs_prev_pct ?? 0) > 0.5 || classifyDecision(p.item.decision_code) === "accept") dotColor = "#16a34a";
+
+      if (isHovered || isSelected) {
+        ctx.fillStyle = "rgba(0, 122, 255, 0.18)";
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 11, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, isHovered || isSelected ? 6.5 : 5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = dotColor;
+      ctx.lineWidth = isBest ? 3 : 2.2;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, isHovered || isSelected ? 6.5 : 5, 0, Math.PI * 2);
+      ctx.stroke();
+
+      const showXLabel = p.idx === 0 || p.idx === coords.length - 1 || p.idx % labelStep === 0;
+      if (showXLabel) {
+        ctx.fillStyle = "#475569";
+        ctx.font = "11px -apple-system, sans-serif";
+        ctx.textAlign = "center";
+        const lbl = items.length > 12 ? `#${p.idx + 1}` : (p.item.short_label || `#${p.idx + 1}`);
+        ctx.fillText(lbl, p.x, h - 14);
+      }
+    });
+  }
+
+  function bindTrendInteractions() {
+    const canvas = qs("#trend-chart");
+    const tooltip = qs("#trend-tooltip");
+    if (!canvas || !tooltip || canvas._bound) return;
+    canvas._bound = true;
+
+    function snapPoint(clientX, clientY) {
+      const rect = canvas.getBoundingClientRect();
+      const x = clientX - rect.left;
+      const y = clientY - rect.top;
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      state.trendPoints.forEach((p) => {
+        const dx = Math.abs(p.x - x);
+        const dy = Math.abs(p.y - y) * 0.35;
+        const d = dx + dy;
+        if (dx <= 52 && d < bestDist) {
+          bestDist = d;
+          bestIdx = p.idx;
+        }
+      });
+      return { bestIdx, rect };
+    }
+
+    canvas.addEventListener("mousemove", (ev) => {
+      const { bestIdx, rect } = snapPoint(ev.clientX, ev.clientY);
+      if (bestIdx !== state.trendHoverIndex) {
+        state.trendHoverIndex = bestIdx;
+        drawTrendChart(state.trendData);
+      }
+      if (bestIdx < 0 || !state.trendPoints[bestIdx]) {
+        tooltip.classList.remove("visible");
+        return;
+      }
+      const p = state.trendPoints[bestIdx];
+      const item = p.item;
+      tooltip.replaceChildren(
+        el("div", { class: "tt-title", text: `${item.run_id} (${item.strategy_name || item.policy || "-"})` }),
+        el("div", { class: "tt-row" }, [el("span", { text: "综合得分" }), el("strong", { text: fmtNum(item.composite_score, 1) })]),
+        el("div", { class: "tt-row" }, [el("span", { text: "较上次" }), el("span", { text: fmtSignedPct(item.delta_vs_prev_pct) })]),
+        el("div", { class: "tt-row" }, [el("span", { text: "E2E / 吞吐" }), el("span", { text: `${fmtNum(item.e2e_p95_ms, 0, "ms")} · ${fmtNum(item.throughput_tok_s, 1)}` })]),
+        el("div", { class: "tt-hint", text: "点击节点查看详细调整与报告" })
+      );
+      const tx = p.x > rect.width * 0.65 ? Math.max(10, p.x - 236) : Math.min(Math.max(10, p.x + 14), Math.max(10, rect.width - 230));
+      const ty = Math.max(10, Math.min(p.y - 78, rect.height - 115));
+      tooltip.style.left = `${tx}px`;
+      tooltip.style.top = `${ty}px`;
+      tooltip.classList.add("visible");
+    });
+
+    canvas.addEventListener("mouseleave", () => {
+      state.trendHoverIndex = -1;
+      tooltip.classList.remove("visible");
+      drawTrendChart(state.trendData);
+    });
+
+    canvas.addEventListener("click", (ev) => {
+      const { bestIdx } = snapPoint(ev.clientX, ev.clientY);
+      const target = bestIdx >= 0 ? state.trendPoints[bestIdx] : null;
+      if (!target) return;
+      state.trendSelectedRunId = target.item.run_id;
+      drawTrendChart(state.trendData);
+      const prevRunId = target.idx > 0 ? state.trendPoints[target.idx - 1].item.run_id : "";
+      openRunDetailDrawer(qs("#trend-detail-drawer"), target.item.run_id, target.item, prevRunId);
+    });
+  }
+
+  // ---------- Monitor Homepage ----------
+
+  function populateRunSelect(selectEl, runs, defaultFirst = false) {
+    if (!selectEl) return;
+    const prev = selectEl.value;
+    const firstOpt = selectEl.options[0] ? selectEl.options[0].cloneNode(true) : el("option", { value: "", text: "全部" });
+    selectEl.replaceChildren(firstOpt);
+    runs.forEach((r) => {
+      selectEl.appendChild(
+        el("option", { value: r.run_id, title: r.run_id, text: fmtShortRunOption(r) })
+      );
+    });
+    if (prev && runs.some((r) => r.run_id === prev)) selectEl.value = prev;
+    else if (defaultFirst && runs.length) selectEl.value = runs[0].run_id;
+  }
+
+  function renderHomeDeltaStrip(trend) {
+    const strip = qs("#home-delta-strip");
+    if (!strip) return;
+    const items = Array.isArray(trend?.items) ? trend.items : [];
+    if (!items.length) {
+      strip.replaceChildren(
+        el("div", { class: "delta-card" }, [
+          el("span", { class: "delta-title", text: "暂无对比基准" }),
+          el("span", { class: "delta-val", text: "--" }),
+          el("span", { class: "delta-note", text: "点击上方“启动优化”开始第一轮评估" }),
+        ])
+      );
+      return;
+    }
+
+    const latest = items[items.length - 1];
+    const prev = items.length >= 2 ? items[items.length - 2] : null;
+    setText("#home-delta-sub", prev ? `最新 ${latest.run_id} 对比上一次 ${prev.run_id}` : `基线运行 ${latest.run_id}`);
+
+    const scoreDelta = latest.delta_vs_prev_pct;
+    const e2eDeltaPct = prev && prev.e2e_p95_ms ? ((latest.e2e_p95_ms - prev.e2e_p95_ms) / prev.e2e_p95_ms) * 100 : null;
+    const ttftDeltaPct = prev && prev.ttft_p95_ms ? ((latest.ttft_p95_ms - prev.ttft_p95_ms) / prev.ttft_p95_ms) * 100 : null;
+    const tpsDeltaPct = prev && prev.throughput_tok_s ? ((latest.throughput_tok_s - prev.throughput_tok_s) / prev.throughput_tok_s) * 100 : null;
+
+    const cards = [
+      {
+        title: "综合收益变化 (vs 上次)",
+        val: fmtSignedPct(scoreDelta),
+        good: scoreDelta != null && scoreDelta >= 0,
+        bad: scoreDelta != null && scoreDelta < 0,
+        note: `当前得分 ${fmtNum(latest.composite_score, 1)} · 较基线 ${fmtSignedPct(latest.delta_vs_base_pct)}`,
+      },
+      {
+        title: "E2E P95 延迟变化",
+        val: fmtSignedPct(e2eDeltaPct),
+        good: e2eDeltaPct != null && e2eDeltaPct <= 0,
+        bad: e2eDeltaPct != null && e2eDeltaPct > 2,
+        note: `${fmtNum(latest.e2e_p95_ms, 1, "ms")}（越低越好）`,
+      },
+      {
+        title: "TTFT P95 延迟变化",
+        val: fmtSignedPct(ttftDeltaPct),
+        good: ttftDeltaPct != null && ttftDeltaPct <= 0,
+        bad: ttftDeltaPct != null && ttftDeltaPct > 2,
+        note: `${fmtNum(latest.ttft_p95_ms, 1, "ms")}（首字响应）`,
+      },
+      {
+        title: "吞吐量变化",
+        val: fmtSignedPct(tpsDeltaPct),
+        good: tpsDeltaPct != null && tpsDeltaPct >= 0,
+        bad: tpsDeltaPct != null && tpsDeltaPct < -2,
+        note: `${fmtNum(latest.throughput_tok_s, 1, "tok/s")}（越高越好）`,
+      },
+    ];
+
+    strip.replaceChildren(
+      ...cards.map((c) =>
+        el("div", { class: `delta-card${c.good ? " improved" : c.bad ? " regressed" : ""}` }, [
+          el("span", { class: "delta-title", text: c.title }),
+          el("span", { class: `delta-val${c.good ? " up" : c.bad ? " down" : ""}`, text: c.val }),
+          el("span", { class: "delta-note", text: c.note }),
+        ])
+      )
+    );
+  }
+
+  async function refreshMonitorTick() {
+    try {
+      const [runsPayload, compsPayload] = await Promise.all([
+        apiJson("/api/v1/runs"),
+        apiJson("/api/v1/comparisons"),
+      ]);
+      state.runs = runsPayload.runs || [];
+      state.comparisons = compsPayload.comparisons || [];
+      populateRunSelect(qs("#run-context"), state.runs, false);
+
+      const runningRun = state.runs.find((r) => r.status === "running");
+      const runningComp = state.comparisons.find((c) => c.status === "running");
+      if (runningRun) state.activeJob = { kind: "run", id: runningRun.run_id };
+      else if (runningComp) state.activeJob = { kind: "comparison", id: runningComp.comparison_id };
+      else state.activeJob = null;
+
+      const isRunning = Boolean(state.activeJob);
+      if (state.wasRunning && !isRunning && state.runs[0]) {
+        showToast("#home-action-toast", [
+          el("span", { text: `优化任务已完成：${state.runs[0].run_id} ` }),
+          el("a", {
+            href: `/report?run_id=${encodeURIComponent(state.runs[0].run_id)}`,
+            style: "font-weight:700;margin-left:8px;",
+            text: "查看最新报告与收益变化 →",
+          }),
+        ], 8000);
+      }
+      state.wasRunning = isRunning;
+
+      const launchBtn = qs("#home-launch-btn");
+      const stopBtn = qs("#home-stop-btn");
+      if (stopBtn) stopBtn.disabled = !isRunning;
+      if (launchBtn) {
+        launchBtn.disabled = isRunning;
+        launchBtn.classList.toggle("is-running", isRunning);
+        if (isRunning && runningComp) {
+          const done = runningComp.completed_runs ?? runningComp.completed_cells ?? 0;
+          const total = runningComp.planned_runs ?? runningComp.total_runs ?? "";
+          launchBtn.textContent = total ? `正在对照 (${done}/${total})…` : "正在多轮优化…";
+        } else {
+          launchBtn.textContent = isRunning ? "正在优化…" : "启动优化";
+        }
+      }
+
+      const dot = qs("#home-status-dot");
+      const sideDot = qs("#sidebar-live-dot");
+      [dot, sideDot].forEach((d) => {
+        if (!d) return;
+        d.className = `live-dot ${isRunning ? "running" : "ok"}`;
+      });
+      setText(
+        "#home-run-phase",
+        isRunning
+          ? `正在运行 ${state.activeJob.id} (${runningRun?.phase || runningComp?.phase || "执行中"})`
+          : state.runs.length
+          ? `最近一次运行：${state.runs[0].run_id} (${state.runs[0].status})`
+          : "系统待命中"
+      );
+      setText("#sidebar-live-text", isRunning ? `正在优化：${state.activeJob.id}` : "实时采样连接正常");
+
+      const ctxRunId = qs("#run-context")?.value || runningRun?.run_id || "";
+      const histUrl = ctxRunId ? `/api/v1/runs/${encodeURIComponent(ctxRunId)}/history` : "/api/v1/history";
+      const hist = await apiJson(histUrl);
+      const samples = hist.samples || [];
+
+      const liveChartsDetails = qs("#live-charts-panel");
+      if (liveChartsDetails && isRunning && !liveChartsDetails.open) {
+        liveChartsDetails.open = true;
+      }
+      setText("#sample-meta-badge", isRunning ? `实时采集中 · ${samples.length} 点` : samples.length ? `已缓存 ${samples.length} 点` : "待命 · 自动展开");
+      drawCharts(samples);
+
+      const latestSample = samples[samples.length - 1];
+      const m = extractSampleMetrics(latestSample);
+      const intervalMs = latestSample?.window_ms || hist.interval_ms || 2000;
+      if (latestSample) {
+        setText("#kpi-cpu", fmtNum(m.cpuPct, 1, "%"));
+        setText("#kpi-cpu-sub", m.load1m != null ? `Load1m ${m.load1m} · ${samples.length} 点 (${intervalMs}ms)` : `采样 ${samples.length} 点`);
+        if (m.rssMb != null) {
+          setText("#kpi-mem", fmtNum(m.rssMb, 0, "MB"));
+          setText("#kpi-mem-sub", `目标进程 RSS · 主机 ${fmtNum(m.memUsedPct, 1, "%")}`);
+        } else {
+          setText("#kpi-mem", m.memUsedPct != null ? fmtNum(m.memUsedPct, 1, "%") : fmtNum(m.memUsedMb, 0, "MB"));
+          setText("#kpi-mem-sub", m.memUsedMb != null ? `主机已用 ${fmtNum(m.memUsedMb, 0, "MB")} · Swap ${fmtNum(m.swapUsedMb ?? 0, 0, "MB")}` : "Swap 与页缓存监测");
+        }
+        if (m.kvPct != null) {
+          setText("#kpi-kv", fmtNum(m.kvPct, 1, "%"));
+          setText("#kpi-kv-sub", `抢占增量: ${m.preempt}`);
+        } else if (m.gpuMemPct != null) {
+          setText("#kpi-kv", fmtNum(m.gpuMemPct, 1, "%"));
+          setText("#kpi-kv-sub", `GPU 显存使用率 · 核心 ${fmtNum(m.gpuUtilPct ?? 0, 0, "%")}`);
+        }
+      }
+
+      const srcBox = qs("#sources");
+      if (srcBox) {
+        const srcStatus = latestSample?.source_status || hist.source_status || {};
+        const badges = Object.entries(srcStatus).map(([k, v]) => {
+          const st = typeof v === "string" ? v : v?.status || "unknown";
+          return el("span", { class: `pill ${st === "ok" || st === "active" ? "pill-ok" : ""}`.trim(), text: `${k}: ${st}` });
+        });
+        if (!badges.length) badges.push(el("span", { class: "pill", text: `样本 ${samples.length}` }));
+        srcBox.replaceChildren(...badges);
+      }
+
+      const targetRunId = ctxRunId || state.runs[0]?.run_id;
+      const [trendRes, rvRes] = await Promise.allSettled([
+        apiJson("/api/v1/reports/trend?limit=10"),
+        targetRunId ? apiJson(`/api/v1/runs/${encodeURIComponent(targetRunId)}/report-view`) : Promise.resolve(null),
+      ]);
+
+      if (trendRes.status === "fulfilled") {
+        const trend = trendRes.value;
+        renderHomeDeltaStrip(trend);
+        const histCount = (trend.items || []).length;
+        setText("#home-history-count", `${histCount} 条记录`);
+        renderCollapsedHistoryRows(qs("#monitor-history-rows"), qs("#home-detail-drawer"), trend.items || []);
+      }
+
+      if (rvRes.status === "fulfilled" && rvRes.value) {
+        const rv = rvRes.value;
+        const dec = rv.basic?.final_decision || {};
+        setText("#kpi-decision", dec.label || dec.decision || rv.basic?.status || "已完成");
+        setText("#kpi-decision-sub", dec.summary || "--");
+        if (m.kvPct == null && m.gpuMemPct == null && rv.basic?.e2e_p95_ms != null) {
+          setText("#kpi-kv", fmtNum(rv.basic.e2e_p95_ms, 1, "ms"));
+          setText("#kpi-kv-sub", `待命 · 最近 E2E P95 (TTFT ${fmtNum(rv.basic.ttft_p95_ms, 1, "ms")})`);
+        }
+        renderLoopStages(rv.loop_stages || {}, {
+          decisionCode: dec.decision,
+          isRunning,
+          isCompleted: String(rv.basic?.status).toLowerCase() === "completed",
+          activePhase: runningRun?.phase || runningComp?.phase || "",
+        });
+      } else {
+        renderLoopStages({}, { isRunning, activePhase: runningComp?.phase || "" });
+      }
+      return isRunning;
+    } catch (err) {
+      setText("#sidebar-live-text", `刷新异常：${err.message}`);
+      return false;
+    }
+  }
+
+  async function refreshHomeTimeline() {
+    const details = qs("#timeline-panel");
+    if (!details || !details.open) return;
+    const targetId = qs("#run-context")?.value || state.runs[0]?.run_id;
+    if (!targetId) return;
+    try {
+      const qsCursor = state.timelineCursor != null ? `&cursor=${encodeURIComponent(state.timelineCursor)}` : "";
+      const data = await apiJson(`/api/v1/runs/${encodeURIComponent(targetId)}/timeline?limit=60${qsCursor}`);
+      drawEvents(data.events || []);
+      setText("#timeline-meta", `运行 ${targetId} · 共 ${data.total_events ?? 0} 条融合事件`);
+      const tbody = qs("#timeline-rows");
+      if (tbody) {
+        tbody.replaceChildren(
+          ...(data.events || []).slice(0, 30).map((ev) =>
+            el("tr", {}, [
+              el("td", { class: "mono", text: String(ev.ts || ev.timestamp_ns || "-") }),
+              el("td", { text: ev.layer || ev.source || "-" }),
+              el("td", { class: "mono", text: ev.event_type || ev.kind || "-" }),
+              el("td", { text: JSON.stringify(ev.payload || ev.data || ev.summary || {}) }),
+            ])
+          )
+        );
+      }
+      if (qs("#timeline-prev-btn")) {
+        qs("#timeline-prev-btn").onclick = () => {
+          state.timelineCursor = data.previous_cursor;
+          refreshHomeTimeline();
+        };
+      }
+      if (qs("#timeline-next-btn")) {
+        qs("#timeline-next-btn").onclick = () => {
+          state.timelineCursor = data.next_cursor;
+          refreshHomeTimeline();
+        };
+      }
+    } catch (err) {
+      setText("#timeline-meta", `加载时间线失败：${err.message}`);
+    }
+  }
+
+  async function initMonitorHome() {
+    try {
+      const preset = await apiJson("/api/v1/launch-preset");
+      state.preset = preset;
+      setText("#home-preset-badge", mapPresetLabel(preset.mode));
+      setText("#home-preset-summary", summarizePreset(preset));
+    } catch {
+      setText("#home-preset-badge", "单次优化");
+      setText("#home-preset-summary", "使用默认实验参数配置");
+    }
+
+    bindLoopInteractions(() => qs("#run-context")?.value || state.runs[0]?.run_id || "");
+
+    qs("#home-launch-btn")?.addEventListener("click", async () => {
+      if (state.activeJob) return;
+      const btn = qs("#home-launch-btn");
+      btn.disabled = true;
+      try {
+        const preset = state.preset || (await apiJson("/api/v1/launch-preset"));
+        if (preset.mode === "fixed_comparison" || preset.mode === "long_auto_loop") {
+          const body = { ...(preset.comparison_config || {}) };
+          if (!body.base_config) body.base_config = preset.run_config || {};
+          if (preset.mode === "long_auto_loop") {
+            body.repetitions = Math.max(Number(body.repetitions || 6), 6);
+          }
+          const comp = await apiJson("/api/v1/comparisons", { method: "POST", body: JSON.stringify(body) });
+          showToast("#home-action-toast", `已按“${mapPresetLabel(preset.mode)}”启动对照实验：${comp.comparison_id}`);
+        } else {
+          const run = await apiJson("/api/v1/runs", {
+            method: "POST",
+            body: JSON.stringify(preset.run_config || {}),
+          });
+          showToast("#home-action-toast", `已启动实时自优化实验：${run.run_id}`);
+        }
+        await refreshMonitorTick();
+      } catch (err) {
+        showToast("#home-action-toast", `启动失败：${err.message}`);
+        btn.disabled = false;
+      }
+    });
+
+    qs("#home-stop-btn")?.addEventListener("click", async () => {
+      if (!state.activeJob) return;
+      try {
+        const url =
+          state.activeJob.kind === "comparison"
+            ? `/api/v1/comparisons/${encodeURIComponent(state.activeJob.id)}/stop`
+            : `/api/v1/runs/${encodeURIComponent(state.activeJob.id)}/stop`;
+        await apiJson(url, { method: "POST" });
+        showToast("#home-action-toast", `已发送停止请求：${state.activeJob.id}`);
+        await refreshMonitorTick();
+      } catch (err) {
+        showToast("#home-action-toast", `停止失败：${err.message}`);
+      }
+    });
+
+    qs("#run-context")?.addEventListener("change", () => {
+      refreshMonitorTick();
+      refreshHomeTimeline();
+    });
+
+    qs("#live-charts-panel")?.addEventListener("toggle", () => {
+      if (qs("#live-charts-panel")?.open) refreshMonitorTick();
+    });
+
+    qs("#timeline-panel")?.addEventListener("toggle", refreshHomeTimeline);
+
+    async function scheduleMonitorLoop() {
+      if (document.hidden) return;
+      const isRunning = await refreshMonitorTick();
+      window.clearTimeout(state.monitorTimer);
+      state.monitorTimer = window.setTimeout(scheduleMonitorLoop, isRunning ? 1500 : 10000);
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        window.clearTimeout(state.monitorTimer);
+        scheduleMonitorLoop();
+      } else {
+        window.clearTimeout(state.monitorTimer);
+      }
+    });
+
+    await scheduleMonitorLoop();
+  }
+
+  // ---------- Trend & Report Page ----------
+
+  async function loadTrendSection() {
+    const limit = Number(qs("#trend-limit")?.value || 10);
+    const trend = await apiJson(`/api/v1/reports/trend?limit=${limit}`);
+    state.trendData = trend;
+    setText("#trend-formula", trend.formula || "由 E2E P95、TTFT P95 与吞吐量量化合成综合得分");
+
+    const badges = qs("#trend-badges");
+    if (badges) {
+      badges.replaceChildren(
+        el("span", { class: "pill", text: `样本数 ${trend.count ?? 0}` }),
+        el("span", {
+          class: `pill ${(trend.latest_vs_previous_pct ?? 0) >= 0 ? "pill-ok" : "pill-alert"}`,
+          text: `较上次 ${fmtSignedPct(trend.latest_vs_previous_pct)}`,
+        }),
+        el("span", {
+          class: `pill ${(trend.latest_vs_baseline_pct ?? 0) >= 0 ? "pill-ok" : "pill-warn"}`,
+          text: `较基线 ${fmtSignedPct(trend.latest_vs_baseline_pct)}`,
+        }),
+        trend.best_run_id ? el("span", { class: "pill pill-running", text: `历史最佳 ${trend.best_run_id}` }) : null
+      );
+    }
+
+    drawTrendChart(trend);
+    bindTrendInteractions();
+    setText("#rpt-history-count", `${(trend.items || []).length} 条记录`);
+    renderCollapsedHistoryRows(qs("#rpt-history-rows"), qs("#rpt-row-drawer"), trend.items || [], state.selectedRunId);
+  }
+
+  async function loadSelectedReportView(kind, id) {
+    if (!id) return;
+    const url =
+      kind === "comparison"
+        ? `/api/v1/comparisons/${encodeURIComponent(id)}/report-view`
+        : `/api/v1/runs/${encodeURIComponent(id)}/report-view`;
+    const rv = await apiJson(url);
+    const basic = rv.basic || {};
+    const decision = basic.final_decision || {};
+
+    setText("#rpt-strategy", basic.strategy_name || basic.strategy_id || id);
+    setText("#rpt-context-sub", `${rv.kind === "comparison" ? "对照批次" : "单次运行"} · ${basic.trace_profile || "-"} · 状态 ${basic.status || "-"}`);
+    setText("#rpt-e2e", fmtNum(basic.e2e_p95_ms, 1, "ms"));
+    setText("#rpt-ttft-sub", `TTFT P95: ${fmtNum(basic.ttft_p95_ms, 1, "ms")}`);
+    setText("#rpt-tps", fmtNum(basic.throughput_tok_s, 1, "tok/s"));
+    setText("#rpt-req-sub", `成功 ${basic.successful_requests ?? 0} / 计划 ${basic.planned_requests ?? 0}`);
+    setText("#rpt-decision-badge", decision.label || decision.decision || "--");
+    setText("#rpt-decision-summary", decision.summary || "--");
+
+    if (rv.urls) {
+      const dlMd = qs("#rpt-dl-md");
+      const dlJson = qs("#rpt-dl-json");
+      if (dlMd && rv.urls.report_md) dlMd.href = rv.urls.report_md;
+      if (dlJson && rv.urls.decision_json) dlJson.href = rv.urls.decision_json;
+    }
+
+    const issues = Array.isArray(rv.issues) ? rv.issues : [];
+    setText("#rpt-issue-count", `${issues.length} 项`);
+    const issueBox = qs("#rpt-issues");
+    if (issueBox) {
+      issueBox.replaceChildren(
+        ...(issues.length
+          ? issues.map((iss) =>
+              el("div", { class: `issue-item ${iss.severity || "info"}` }, [
+                el("div", { style: "display:flex;justify-content:space-between;gap:8px;" }, [
+                  el("strong", { style: "font-size:13px;", text: iss.title || "问题" }),
+                  el("span", { class: "mono section-sub", text: fmtCompactVal(iss.value ?? iss.source ?? "") }),
+                ]),
+                el("span", { class: "section-sub", text: iss.detail || "" }),
+              ])
+            )
+          : [el("div", { class: "issue-item info", text: "未检测到性能异常、SLO 越限或退化告警。" })])
+      );
+    }
+
+    drawReportChart(rv);
+
+    const diffBox = qs("#rpt-diff-box");
+    if (diffBox) {
+      const changed = (rv.config_diff || []).filter((d) => d.changed);
+      diffBox.replaceChildren(
+        el("div", { class: "field-label", style: "margin-bottom:6px;", text: "参数变更与收益摘要" }),
+        changed.length
+          ? el("div", { style: "display:flex;flex-wrap:wrap;gap:6px;" }, changed.map((d) =>
+              el("span", { class: "pill", text: `${d.label || d.field}: ${fmtCompactVal(d.baseline)} → ${fmtCompactVal(d.current)}` })
+            ))
+          : el("span", { class: "section-sub", text: "与对照基线参数配置完全一致。" })
+      );
+    }
+
+    renderLoopStages(rv.loop_stages || {}, {
+      decisionCode: decision.decision,
+      isRunning: String(basic.status).toLowerCase() === "running",
+      isCompleted: String(basic.status).toLowerCase() === "completed",
+    });
+
+    const decUrl =
+      kind === "comparison"
+        ? `/api/v1/comparisons/${encodeURIComponent(id)}/decision`
+        : `/api/v1/runs/${encodeURIComponent(id)}/decision`;
+    try {
+      const decPayload = await apiJson(decUrl);
+      renderDecisionCard(qs("#rpt-decision-card"), decPayload.decision_record || decPayload);
+    } catch {
+      renderDecisionCard(qs("#rpt-decision-card"), null);
+    }
+
+    if (rv.urls?.report_md) {
+      try {
+        const mdRes = await fetch(rv.urls.report_md);
+        setText("#rpt-markdown-body", mdRes.ok ? await mdRes.text() : "暂无 report.md 内容");
+      } catch {
+        setText("#rpt-markdown-body", "读取 report.md 失败");
+      }
+    }
+  }
+
+  function switchReportKind(kind) {
+    state.reportKind = kind;
+    qsa("#report-kind-switcher .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.reportKind === kind));
+    const runSelect = qs("#run-context");
+    const compSelect = qs("#report-comparison");
+    if (runSelect) runSelect.hidden = kind !== "run";
+    if (compSelect) compSelect.hidden = kind !== "comparison";
+  }
+
+  async function initReportPage() {
+    const params = new URLSearchParams(window.location.search);
+    const qRun = params.get("run_id") || "";
+    const qComp = params.get("comparison_id") || "";
+
+    const [runsPayload, compsPayload] = await Promise.all([
+      apiJson("/api/v1/runs"),
+      apiJson("/api/v1/comparisons"),
+    ]);
+    state.runs = runsPayload.runs || [];
+    state.comparisons = compsPayload.comparisons || [];
+
+    const runSelect = qs("#run-context");
+    const compSelect = qs("#report-comparison");
+    populateRunSelect(runSelect, state.runs, false);
+
+    if (compSelect) {
+      state.comparisons.forEach((c) => {
+        compSelect.appendChild(el("option", { value: c.comparison_id, title: c.comparison_id, text: fmtShortCompOption(c) }));
+      });
+    }
+
+    bindLoopInteractions(() => state.selectedRunId || state.runs[0]?.run_id || "");
+
+    qsa("#report-kind-switcher .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const kind = btn.dataset.reportKind || "run";
+        switchReportKind(kind);
+        if (kind === "comparison" && compSelect) {
+          const cid = compSelect.value || state.comparisons[0]?.comparison_id || "";
+          if (cid) {
+            compSelect.value = cid;
+            state.selectedComparisonId = cid;
+            await loadSelectedReportView("comparison", cid);
+          }
+        } else if (kind === "run" && runSelect) {
+          const rid = runSelect.value || state.runs[0]?.run_id || "";
+          if (rid) {
+            runSelect.value = rid;
+            state.selectedRunId = rid;
+            state.trendSelectedRunId = rid;
+            drawTrendChart(state.trendData);
+            await loadSelectedReportView("run", rid);
+          }
+        }
+      });
+    });
+
+    if (qComp && compSelect) {
+      switchReportKind("comparison");
+      compSelect.value = qComp;
+      state.selectedComparisonId = qComp;
+      await loadSelectedReportView("comparison", qComp);
+    } else {
+      switchReportKind("run");
+      const initialRun = qRun || state.runs[0]?.run_id || "";
+      if (initialRun && runSelect) {
+        runSelect.value = initialRun;
+        state.selectedRunId = initialRun;
+        state.trendSelectedRunId = initialRun;
+        await loadSelectedReportView("run", initialRun);
+      }
+    }
+
+    await loadTrendSection();
+
+    runSelect?.addEventListener("change", async () => {
+      if (!runSelect.value) return;
+      state.selectedRunId = runSelect.value;
+      state.trendSelectedRunId = runSelect.value;
+      drawTrendChart(state.trendData);
+      await loadSelectedReportView("run", runSelect.value);
+    });
+
+    compSelect?.addEventListener("change", async () => {
+      if (!compSelect.value) return;
+      state.selectedComparisonId = compSelect.value;
+      await loadSelectedReportView("comparison", compSelect.value);
+    });
+
+    qs("#trend-limit")?.addEventListener("change", loadTrendSection);
+    window.addEventListener("resize", () => {
+      if (state.trendData) drawTrendChart(state.trendData);
+    });
+  }
+
+  // ---------- Runs Archive Page ----------
+
+  async function selectRunArchive(runId) {
+    state.selectedRunId = runId;
+    qsa(".run-item", qs("#run-list")).forEach((b) => b.classList.toggle("active", b.dataset.runId === runId));
+    const link = qs("#open-in-report-link");
+    if (link) link.href = `/report?run_id=${encodeURIComponent(runId)}`;
+
+    const [runData, decData] = await Promise.all([
+      apiJson(`/api/v1/runs/${encodeURIComponent(runId)}`),
+      apiJson(`/api/v1/runs/${encodeURIComponent(runId)}/decision`).catch(() => null),
+    ]);
+
+    const m = runData.manifest || {};
+    const cfg = m.config || {};
+    setText("#detail-title", `运行详情 · ${runId}`);
+    setText("#detail-sub", `状态 ${m.status || "-"} · 策略 ${cfg.policy || "-"} · Trace ${cfg.trace_profile || "-"}`);
+
+    const detailBox = qs("#detail");
+    if (detailBox) {
+      detailBox.replaceChildren(
+        el("div", { style: "display:flex;flex-wrap:wrap;gap:8px;" }, [
+          el("span", { class: "pill", text: `模型: ${cfg.model_path || "-"}` }),
+          el("span", { class: "pill", text: `负载: ${cfg.workload_path || "-"}` }),
+          el("span", { class: "pill", text: `请求 ${cfg.requests ?? "-"} / 并发 ${cfg.concurrency ?? "-"}` }),
+          el("span", { class: "pill", text: `GPU KV ${cfg.gpu_kv_blocks ?? "-"} / CPU KV ${cfg.cpu_kv_blocks ?? "-"}` }),
+        ])
+      );
+    }
+
+    renderDecisionCard(qs("#decision-panel"), decData?.decision_record || runData.decision_record);
+    setText("#diagnosis", JSON.stringify(runData.diagnosis || runData.analysis || {}, null, 2));
+    setText("#telemetry-detail", JSON.stringify(runData.telemetry || runData.summary || {}, null, 2));
+
+    const artBox = qs("#artifacts");
+    if (artBox) {
+      const files = Array.isArray(runData.artifacts) ? runData.artifacts : [];
+      artBox.replaceChildren(
+        ...(files.length
+          ? files.map((f) => {
+              const name = typeof f === "string" ? f : f.name || f.filename || "file";
+              return el("a", {
+                class: "btn btn-sm",
+                href: `/api/v1/runs/${encodeURIComponent(runId)}/files/${encodeURIComponent(name)}`,
+                target: "_blank",
+                text: name,
+              });
+            })
+          : [el("span", { class: "section-sub", text: "无产物文件" })])
+      );
+    }
+  }
+
+  function renderRunsList() {
+    const listBox = qs("#run-list");
+    if (!listBox) return;
+    const query = (qs("#run-search")?.value || "").trim().toLowerCase();
+    const filtered = state.runs.filter((r) => {
+      if (!query) return true;
+      const cfg = r.config || {};
+      return `${r.run_id} ${cfg.policy || ""} ${cfg.trace_profile || ""} ${cfg.workload_path || ""}`.toLowerCase().includes(query);
+    });
+    setText("#runs-count-pill", `${filtered.length} 条`);
+
+    if (!filtered.length) {
+      listBox.replaceChildren(el("div", { class: "glass-inset", text: "未找到匹配的运行记录。" }));
+      return;
+    }
+
+    listBox.replaceChildren(
+      ...filtered.map((r) => {
+        const cfg = r.config || {};
+        return el(
+          "button",
+          {
+            type: "button",
+            class: `run-item${r.run_id === state.selectedRunId ? " active" : ""}`,
+            "data-run-id": r.run_id,
+            onclick: () => selectRunArchive(r.run_id),
+          },
+          [
+            el("div", { style: "display:flex;justify-content:space-between;gap:8px;align-items:center;" }, [
+              el("strong", { class: "mono truncate", style: "font-size:12.5px;", text: r.run_id }),
+              el("span", { class: `pill ${toneForDecision(r.status)}`.trim(), text: r.status || "-" }),
+            ]),
+            el("span", {
+              class: "section-sub",
+              text: `${cfg.policy || "-"} · ${cfg.trace_profile || "-"} · ${cfg.requests ?? "-"} req`,
+            }),
+          ]
+        );
+      })
+    );
+  }
+
+  async function initRunsPage() {
+    async function loadAll() {
+      const [runsPayload, compsPayload] = await Promise.all([
+        apiJson("/api/v1/runs"),
+        apiJson("/api/v1/comparisons"),
+      ]);
+      state.runs = runsPayload.runs || [];
+      state.comparisons = compsPayload.comparisons || [];
+      renderRunsList();
+      if (state.runs.length && !state.selectedRunId) {
+        await selectRunArchive(state.runs[0].run_id);
+      }
+
+      const compList = qs("#comparison-list");
+      if (compList) {
+        compList.replaceChildren(
+          ...(state.comparisons.length
+            ? state.comparisons.map((c) =>
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    class: "run-item",
+                    onclick: async () => {
+                      const d = await apiJson(`/api/v1/comparisons/${encodeURIComponent(c.comparison_id)}`);
+                      setText("#comparison-detail", JSON.stringify(d.summary || d, null, 2));
+                    },
+                  },
+                  [
+                    el("strong", { class: "mono", text: c.comparison_id }),
+                    el("span", { class: "section-sub", text: `状态 ${c.status || "-"} · 轮次 ${c.repetitions ?? "-"}` }),
+                  ]
+                )
+              )
+            : [el("div", { class: "glass-inset", text: "暂无对照批次。" })])
+        );
+      }
+    }
+
+    qs("#run-search")?.addEventListener("input", renderRunsList);
+    qs("#refresh-runs-btn")?.addEventListener("click", loadAll);
+    qs("#reanalyze-button")?.addEventListener("click", async () => {
+      if (!state.selectedRunId) return;
+      await apiJson(`/api/v1/runs/${encodeURIComponent(state.selectedRunId)}/analyze`, { method: "POST", body: "{}" });
+      await selectRunArchive(state.selectedRunId);
+    });
+
+    await loadAll();
+  }
+
+  // ---------- Experiments Workbench Page ----------
+
+  function collectRunFormConfig() {
+    const optNum = (sel) => {
+      const raw = qs(sel)?.value?.trim();
+      return raw ? Number(raw) : null;
+    };
+    let monitoringProfile = undefined;
+    const rawProfile = qs("#monitoring-profile")?.value?.trim();
+    if (rawProfile) {
+      try {
+        monitoringProfile = JSON.parse(rawProfile);
+      } catch {
+        throw new Error("监控规则 JSON 格式有误，请检查括号与引号。");
+      }
+    }
+
+    return {
+      model_path: qs("#model-path")?.value || "",
+      workload_path: qs("#workload-path")?.value || "",
+      policy: qs("#policy")?.value || "baseline",
+      trace_profile: qs("#trace-profile")?.value || "sched_mem_io",
+      gpu_kv_blocks: Number(qs("#gpu-kv-blocks")?.value || 512),
+      cpu_kv_blocks: Number(qs("#cpu-kv-blocks")?.value || 256),
+      requests: Number(qs("#requests")?.value || 24),
+      concurrency: Number(qs("#concurrency")?.value || 4),
+      max_tokens: Number(qs("#max-tokens")?.value || 128),
+      warmup: Number(qs("#warmup")?.value || 2),
+      sample_interval_ms: Number(qs("#sample-interval-ms")?.value || 200),
+      seed: Number(qs("#seed")?.value || 42),
+      slo_ttft_ms: optNum("#slo-ttft-ms"),
+      slo_e2e_ms: optNum("#slo-e2e-ms"),
+      slo_tpot_ms: optNum("#slo-tpot-ms"),
+      monitoring_profile: monitoringProfile,
+    };
+  }
+
+  function collectBatchConfig() {
+    const splitCsv = (val) =>
+      String(val || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    const cpuList = splitCsv(qs("#batch-cpu-blocks")?.value).map((n) => Number(n)).filter((n) => Number.isFinite(n));
+    return {
+      policies: splitCsv(qs("#batch-policies")?.value || "baseline,offload,adaptive"),
+      trace_profiles: splitCsv(qs("#batch-traces")?.value || "sched_mem_io"),
+      repetitions: Number(qs("#batch-repetitions")?.value || 3),
+      cpu_kv_blocks: cpuList.length ? cpuList : undefined,
+      order_seed: Number(qs("#seed")?.value || 42),
+    };
+  }
+
+  function syncWorkbenchModeUi(mode) {
+    const singleCard = qs("#single-config-card");
+    const batchCard = qs("#batch-config-card");
+    const batchHint = qs("#batch-mode-hint");
+    const repInput = qs("#batch-repetitions");
+
+    if (mode === "single") {
+      singleCard?.classList.add("highlighted-section");
+      singleCard?.classList.remove("dimmed-section");
+      batchCard?.classList.remove("highlighted-section");
+      batchCard?.classList.add("dimmed-section");
+      setText(batchHint, "当前为主页“单次优化”模式；以下多轮对照配置仅在切换为对照模式后由主页一键触发");
+    } else if (mode === "long_auto_loop") {
+      singleCard?.classList.remove("highlighted-section", "dimmed-section");
+      batchCard?.classList.add("highlighted-section");
+      batchCard?.classList.remove("dimmed-section");
+      if (repInput && Number(repInput.value || 0) < 6) repInput.value = "6";
+      setText(batchHint, "当前为主页“长时间自动优化”模式：主页将自动下发不少于 6 轮的重复对照矩阵，以上基础参数作为公共基线");
+    } else {
+      singleCard?.classList.remove("highlighted-section", "dimmed-section");
+      batchCard?.classList.add("highlighted-section");
+      batchCard?.classList.remove("dimmed-section");
+      setText(batchHint, "当前为主页“固定多次对照”模式：主页将按下方策略矩阵与固定轮次依次对照，以上基础参数作为公共基线");
+    }
+  }
+
+  function applyPresetToForm(preset) {
+    if (!preset) return;
+    const mode = preset.mode || "single";
+    qsa("#mode-switcher .seg-btn").forEach((btn) => btn.classList.toggle("active", btn.dataset.mode === mode));
+    syncWorkbenchModeUi(mode);
+
+    const rc = preset.run_config || {};
+    const setVal = (sel, val) => {
+      const node = qs(sel);
+      if (!node || val === undefined || val === null || val === "") return;
+      const strVal = String(val);
+      if (node.tagName === "SELECT" && !Array.from(node.options).some((o) => o.value === strVal)) {
+        node.appendChild(el("option", { value: strVal, text: strVal }));
+      }
+      node.value = strVal;
+    };
+    setVal("#model-path", rc.model_path);
+    setVal("#workload-path", rc.workload_path);
+    setVal("#policy", rc.policy);
+    setVal("#trace-profile", rc.trace_profile);
+    setVal("#gpu-kv-blocks", rc.gpu_kv_blocks);
+    setVal("#cpu-kv-blocks", rc.cpu_kv_blocks);
+    setVal("#requests", rc.requests);
+    setVal("#concurrency", rc.concurrency);
+    setVal("#max-tokens", rc.max_tokens);
+    setVal("#warmup", rc.warmup);
+    setVal("#sample-interval-ms", rc.sample_interval_ms);
+    setVal("#seed", rc.seed);
+    setVal("#slo-ttft-ms", rc.slo_ttft_ms);
+    setVal("#slo-e2e-ms", rc.slo_e2e_ms);
+    setVal("#slo-tpot-ms", rc.slo_tpot_ms);
+
+    const cc = preset.comparison_config || {};
+    if (Array.isArray(cc.policies)) setVal("#batch-policies", cc.policies.join(","));
+    if (Array.isArray(cc.trace_profiles)) setVal("#batch-traces", cc.trace_profiles.join(","));
+    if (cc.repetitions != null) setVal("#batch-repetitions", cc.repetitions);
+    if (Array.isArray(cc.cpu_kv_blocks)) setVal("#batch-cpu-blocks", cc.cpu_kv_blocks.join(","));
+  }
+
+  async function saveWorkbenchPreset(redirectHome = false) {
+    const mode = qs("#mode-switcher .seg-btn.active")?.dataset?.mode || "single";
+    const body = {
+      mode,
+      run_config: collectRunFormConfig(),
+      comparison_config: {
+        base_config: collectRunFormConfig(),
+        ...collectBatchConfig(),
+      },
+    };
+    const saved = await apiJson("/api/v1/launch-preset", { method: "PUT", body: JSON.stringify(body) });
+    state.preset = saved;
+    if (redirectHome) {
+      window.location.href = "/monitor";
+      return;
+    }
+    showToast("#exp-toast", `已保存主页启动预设：${mapPresetLabel(saved.mode)}。现在可直接回到实时监测页点击“启动优化”。`);
+  }
+
+  async function initExperimentsPage() {
+    let activeRunId = null;
+
+    const [env, strategies, integ, monStrat, preset] = await Promise.all([
+      apiJson("/api/v1/environment"),
+      apiJson("/api/v1/strategies"),
+      apiJson("/api/v1/integrations"),
+      apiJson("/api/v1/monitoring/strategies"),
+      apiJson("/api/v1/launch-preset").catch(() => ({ mode: "single", run_config: {}, comparison_config: {} })),
+    ]);
+
+    const fillSelect = (sel, list, valKey, labelKey) => {
+      const node = qs(sel);
+      if (!node) return;
+      node.replaceChildren(
+        ...(list || []).map((item) => {
+          const val = typeof item === "string" ? item : item[valKey];
+          const label = typeof item === "string" ? item : item[labelKey] || val;
+          return el("option", { value: val, text: label });
+        })
+      );
+    };
+
+    fillSelect("#model-path-options", env.models || [], "path", "name");
+    const modelInput = qs("#model-path");
+    if (modelInput && (env.models || []).length && !modelInput.value) {
+      const firstModel = env.models[0];
+      modelInput.value = typeof firstModel === "string" ? firstModel : firstModel.path || "";
+    }
+    fillSelect("#workload-path", env.workloads || [], "path", "name");
+    fillSelect("#policy", strategies.strategies || ["baseline", "offload", "adaptive"], "id", "name");
+
+    setText("#environment-meta", `模型 ${(env.models || []).length} 个 · 负载 ${(env.workloads || []).length} 个`);
+    const ebpf = integ.ebpf || {};
+    const ebpfBadge = qs("#ebpf-meta");
+    if (ebpfBadge) {
+      ebpfBadge.textContent = ebpf.can_attempt ? "eBPF: 就绪" : "eBPF: 受限 (悬停查看)";
+      ebpfBadge.title = ebpf.message || "";
+    }
+    setText("#status-line", "工作台就绪，调优后保存为主页预设即可日常一键运行。");
+
+    const monInput = qs("#monitoring-profile");
+    if (monInput && monStrat.default_profile) {
+      monInput.value = JSON.stringify(monStrat.default_profile, null, 2);
+    }
+
+    state.preset = preset;
+    applyPresetToForm(preset);
+
+    qsa("#mode-switcher .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        qsa("#mode-switcher .seg-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        syncWorkbenchModeUi(btn.dataset.mode || "single");
+      });
+    });
+
+    qs("#save-preset-btn")?.addEventListener("click", async () => {
+      try {
+        await saveWorkbenchPreset(false);
+      } catch (err) {
+        showToast("#exp-toast", `保存预设失败：${err.message}`);
+      }
+    });
+
+    qs("#save-and-home-btn")?.addEventListener("click", async () => {
+      try {
+        await saveWorkbenchPreset(true);
+      } catch (err) {
+        showToast("#exp-toast", `保存预设失败：${err.message}`);
+      }
+    });
+
+    qs("#run-form")?.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      try {
+        const runCfg = collectRunFormConfig();
+        const run = await apiJson("/api/v1/runs", { method: "POST", body: JSON.stringify(runCfg) });
+        activeRunId = run.run_id;
+        qs("#stop-button").disabled = false;
+        setText("#status-line", `正在运行 ${activeRunId}…`);
+        showToast("#exp-toast", `单次实验已启动：${activeRunId}`);
+      } catch (err) {
+        showToast("#exp-toast", `启动实验失败：${err.message}`);
+      }
+    });
+
+    qs("#stop-button")?.addEventListener("click", async () => {
+      if (!activeRunId) return;
+      await apiJson(`/api/v1/runs/${encodeURIComponent(activeRunId)}/stop`, { method: "POST" });
+      showToast("#exp-toast", `已请求停止 ${activeRunId}`);
+    });
+
+    qs("#batch-launch-btn")?.addEventListener("click", async () => {
+      try {
+        const base_config = collectRunFormConfig();
+        const batch = collectBatchConfig();
+        const comp = await apiJson("/api/v1/comparisons", {
+          method: "POST",
+          body: JSON.stringify({ base_config, ...batch }),
+        });
+        setText("#batch-result", `已创建对照批次 ${comp.comparison_id}（状态：${comp.status || "running"}）`);
+        showToast("#exp-toast", `批次对照已启动：${comp.comparison_id}`);
+      } catch (err) {
+        showToast("#exp-toast", `启动对照失败：${err.message}`);
+      }
+    });
+
+    qs("#evaluate-advice-btn")?.addEventListener("click", async () => {
+      const box = qs("#advice-preview");
+      try {
+        const cfg = collectRunFormConfig();
+        const evalRes = await apiJson("/api/v1/strategies/evaluate", {
+          method: "POST",
+          body: JSON.stringify({ config: cfg }),
+        });
+        const rec = evalRes.decision_record || evalRes;
+        renderDecisionCard(box, rec);
+      } catch (err) {
+        if (box) box.textContent = `策略评估失败：${err.message}`;
+      }
+    });
+  }
+
+  // ---------- Bootstrap ----------
+
+  document.addEventListener("DOMContentLoaded", () => {
+    if (PAGE === "monitor") initMonitorHome();
+    else if (PAGE === "report") initReportPage();
+    else if (PAGE === "runs") initRunsPage();
+    else if (PAGE === "experiments") initExperimentsPage();
+  });
+})();

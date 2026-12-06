@@ -1,46 +1,230 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>实验工作台 · TraceKV</title><link rel="stylesheet" href="/static/style.css"></head><body data-page="experiments"><aside><a class="brand" href="/monitor"><span class="brand-icon">T</span>TraceKV<span class="version">0.3</span></a><div class="nav-label">工作空间</div><nav aria-label="主要导航"><a href="/monitor">◈ <span>实时监测</span></a><a href="/experiments" class="active" aria-current="page">⊞ <span>实验工作台</span></a><a href="/runs">≡ <span>运行记录</span></a><a href="/report">◫ <span>报告视图</span></a></nav><a class="api-doc-link" href="/docs" target="_blank">接口文档</a><div class="aside-bottom">Linux 原生运行<br><small>真实采样 · 可复现实验</small></div></aside><main><header><div class="breadcrumb">工作空间 <span>/</span>实验工作台</div><div class="connection" id="connection">正在连接平台…</div></header><section class="context-bar" aria-label="实验上下文"><label>当前查看<select id="run-context"><option value="">整机视图 · 不归属某次实验</option></select></label><p id="context-note">在三页间保持同一个 run_id；新建实验配置独立保存。</p></section><div id="error" class="error" role="alert" hidden></div><section id="experiment">
-<div class="section-title"><div class="eyebrow">EXPERIMENT WORKSPACE</div><h2>实验工作台</h2><p>选择本地模型，一次运行自动管理服务、请求、采集与报告。</p></div>
-<div class="workspace">
-<form class="panel" id="run-form">
-<div class="panel-head"><h3>新建实验</h3><span class="tag">vLLM 0.11.2</span></div>
-<div class="form-grid">
-<label class="wide">本地模型<select id="model" required></select></label>
-<label>工作负载<select id="workload" required></select></label>
-<label>缓存策略<select id="policy"><option value="gpu_only">GPU-only · 基础对照</option><option value="cpu_lru">CPU LRU · 缓存卸载</option></select></label>
-<label>正式请求数<input id="requests" type="number" min="1" max="10000" value="6" required></label>
-<label>并发数<input id="concurrency" type="number" min="1" max="4" value="1" required></label>
-<label>预热请求数<input id="warmup" type="number" min="0" max="100" value="1" required></label>
-<label>最大生成 token<input id="max-tokens" type="number" min="1" max="512" value="32" required></label>
-<label>GPU KV 块预算<input id="gpu-blocks" type="number" min="1" max="100000" value="64" required></label>
-<label>CPU KV 块预算<input id="cpu-blocks" type="number" min="0" max="100000" value="0" disabled required></label>
-<label>采集范围<select id="trace-profile"><option value="sampling">普通采样 · GPU / 系统 / vLLM</option><option value="off">关闭采样 · 保留请求与迁移记录</option><option value="ebpf">普通采样 + eBPF 调度</option></select></label>
-<label>生成随机种子<input id="seed" type="number" min="0" max="2147483647" value="0" required></label>
-<label>TTFT SLO / ms（可空）<input id="slo-ttft" type="number" min="0.01" step="any" placeholder="例如 1000"></label>
-<label>E2E SLO / ms（可空）<input id="slo-e2e" type="number" min="0.01" step="any" placeholder="例如 5000"></label>
-<label class="wide">客户端 TPOT 估计 SLO / ms（可空）<input id="slo-tpot" type="number" min="0.01" step="any" placeholder="内容块粒度估计，非逐 token ITL"></label>
-</div><p id="collector-capability"></p>
-<div class="policy-advice">
-<label>KV 监测方案<select id="monitoring-preset"><option value="all">全部独立规则</option><option value="capacity_pressure">持续容量压力</option><option value="prefix_reuse">前缀复用</option><option value="offload_cost">CPU 回读成本</option><option value="cache_churn">缓存淘汰与低复用</option><option value="host_memory">整机内存余量</option><option value="custom">自定义 JSON 与组合</option></select></label>
-<details><summary>监测阈值、AND / OR 组合与自定义条件</summary><label for="monitoring-profile">监测配置 JSON</label><textarea id="monitoring-profile" rows="12" spellcheck="false">{}</textarea><p>自定义条件可选择指标、比较符和最少观测数。组合引用启用的规则 ID。<a href="/api/v1/monitoring/strategies" target="_blank">查看指标、默认配置和论文依据</a></p></details>
-<div class="form-actions"><button class="secondary" type="button" id="monitoring-evaluate">根据所选实验生成检测计划</button><button class="secondary" type="button" id="monitoring-apply" disabled>填入下一轮检测配置</button></div>
-<p id="monitoring-result" role="status">实验报告会保留规则结果和下一轮检测配置。</p>
-</div>
-<div class="policy-advice">
-<div class="form-actions"><button class="secondary" type="button" id="recommend-button" disabled>根据当前观测获取建议</button><button class="secondary" type="button" id="apply-advice" disabled>填入下一轮配置</button></div>
-<p id="advice-text" role="status">建议只用于下一轮，需要对照实验验证。</p>
-<div id="advice-preview" class="decision-card" hidden></div>
-</div><p class="form-note">每次启动独立模型服务，先预热后测量；不重置每条请求的缓存。端口占用时实验失败并保留日志。</p>
-<div class="form-actions"><button class="primary" type="submit" id="start-button" disabled>＋ 启动实验</button><span id="launch-message" role="status"></span></div>
-</form>
-<article class="panel current">
-<div class="panel-head"><h3>实验状态</h3><span class="pill" id="job-status">空闲</span></div>
-<div class="current-icon">⌁</div><h3 id="job-phase">准备好开始实验</h3><code id="job-id">启动后自动生成 run_id</code>
-<div class="progress"><i id="job-progress"></i></div><p id="job-detail">请求、快照、配置与报告将保存在同一结果目录。</p>
-<div class="current-actions"><button id="stop-button" class="secondary" disabled>停止实验</button><button id="inspect-button" class="secondary" disabled>查看产物</button></div>
-<div class="scope-note"><strong>本版接入范围</strong><p>缓存策略可直接配置。eBPF 可由平台按实验启动和回收；需要本机 bpftrace 与权限。外部采集器仍可按 run_id 提交。</p></div>
-</article>
-</div>
-</section><section class="panel batch-panel"><div class="panel-head"><div><h2>自动多轮对照</h2><p>沿用上方模型、负载、并发、预热、GPU 预算与 SLO，串行执行全部组合。</p></div><span class="tag">GPU-only × CPU LRU</span></div><form id="batch-form"><div class="form-grid"><label>每个组合重复轮数<input id="batch-repeat" type="number" min="1" max="10" value="3" required></label><label>CPU LRU 块预算<input id="batch-cpu" type="number" min="1" max="100000" value="72" required></label><label>执行顺序种子<input id="batch-seed" type="number" min="0" max="2147483647" value="42" required></label><fieldset><legend>对比采集范围</legend><label class="check"><input type="checkbox" id="batch-off" checked>关闭采样</label><label class="check"><input type="checkbox" id="batch-sampling" checked>普通采样</label><label class="check"><input type="checkbox" id="batch-ebpf">含 eBPF</label></fieldset></div><p class="form-note">每轮使用新服务，顺序按种子打乱；失败与中断保留。默认共 12 次实验。短负载只验收流程，性能判断至少需要每组合 3 个完整轮次、每轮 100 次成功请求。</p><button class="primary" id="batch-start" disabled>启动自动对照</button><span id="batch-message" role="status"></span></form></section><section class="panel batch-panel"><div class="panel-head"><h2>多轮对照记录</h2><button id="batch-stop" class="secondary" disabled>停止当前对照</button></div><label>选择对照批次<select id="comparison-select"><option value="">暂无对照记录</option></select></label><div id="comparison-summary"><p>运行后展示各组合、失败记录和可下载报告。</p></div></section><div class="bridge-grid">
-<article class="panel"><div class="panel-head"><h2>缓存策略接口</h2><span class="tag">v1.0 · next_run</span></div><p>输入当前观测与缓存配置，返回候选配置、触发理由和证据。不会修改正在运行的任务。</p><code>GET /api/v1/strategies<br>POST /api/v1/strategies/evaluate</code><a class="text-link" href="/docs#/Cache%20strategy" target="_blank">查看输入与返回字段</a> <a class="text-link" href="/api/v1/interfaces/examples/strategy-request" target="_blank">请求样例</a></article>
-<article class="panel"><div class="panel-head"><h2>eBPF 采集接口</h2><span class="tag">v1.0 · 外部采集器</span></div><p>以 run_id 关联目标线程、单调时间、UTC 锚点和丢失统计。数据接收与模型服务分别管理。</p><code>POST /api/v1/runs/{run_id}/telemetry/ebpf<br>GET /api/v1/runs/{run_id}/telemetry</code><a class="text-link" href="/docs#/eBPF%20integration" target="_blank">查看采集批次格式</a> <a class="text-link" href="/api/v1/interfaces" target="_blank">完整接口契约</a> <a class="text-link" href="/api/v1/interfaces/examples/ebpf" target="_blank">批次样例</a></article>
-</div><footer>TraceKV / Linux 监测平台 <span>观测关联需经对照实验验证。</span></footer></main><script src="/static/app.js" defer></script></body></html>
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TraceKV — 实验工作台与主页预设</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body data-page="experiments">
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">TK</div>
+        <div>
+          <div class="brand-title">TraceKV</div>
+          <div class="brand-sub">KV 自优化实验平台</div>
+        </div>
+      </div>
+
+      <nav class="nav-section" aria-label="主导航">
+        <div class="nav-label">核心视图</div>
+        <a class="nav-link" href="/monitor">
+          <span>实时监测</span>
+          <span class="nav-chip">主页</span>
+        </a>
+        <a class="nav-link" href="/report">
+          <span>趋势与报告</span>
+          <span class="nav-chip">曲线</span>
+        </a>
+        <a class="nav-link" href="/runs">
+          <span>运行记录</span>
+          <span class="nav-chip">归档</span>
+        </a>
+      </nav>
+
+      <div class="sidebar-status">
+        <span id="sidebar-live-dot" class="live-dot ok"></span>
+        <span id="sidebar-live-text">工作台配置就绪</span>
+      </div>
+
+      <nav class="nav-bottom" aria-label="配置与文档">
+        <div class="nav-label">配置与接口</div>
+        <a class="nav-link" href="/experiments" aria-current="page">
+          <span>实验工作台</span>
+          <span class="nav-chip">预设</span>
+        </a>
+        <a class="nav-link" href="/docs" target="_blank" rel="noopener">
+          <span>接口文档</span>
+          <span class="nav-chip">API</span>
+        </a>
+      </nav>
+    </aside>
+
+    <main class="main-area">
+      <!-- 顶部工作台概览与主页按钮模式切换 -->
+      <header class="glass-card topbar">
+        <div class="topbar-title-group">
+          <div class="topbar-eyebrow">
+            <span class="live-dot ok"></span>
+            <span>一次性参数调优与主页启动设置</span>
+          </div>
+          <h1>实验工作台</h1>
+          <p class="topbar-sub">完成参数配置并保存后，日常只需停留在“实时监测”主页点击“启动优化”即可自动运行。</p>
+        </div>
+        <div class="topbar-actions">
+          <div id="mode-switcher" class="segmented" role="group" aria-label="主页启动模式">
+            <button class="seg-btn active" type="button" data-mode="single">单次优化</button>
+            <button class="seg-btn" type="button" data-mode="fixed_comparison">固定多次对照</button>
+            <button class="seg-btn" type="button" data-mode="long_auto_loop">长时间自动优化 (≥6 轮)</button>
+          </div>
+          <button id="save-preset-btn" class="btn" type="button">保存为主页启动预设</button>
+          <button id="save-and-home-btn" class="btn btn-primary" type="button">保存并返回主页</button>
+        </div>
+      </header>
+
+      <div id="exp-toast" class="banner-toast" hidden></div>
+
+      <!-- 主表单：一次性参数调整 -->
+      <section id="single-config-card" class="glass-card">
+        <div class="section-head">
+          <div>
+            <h2>核心实验参数设置</h2>
+            <span id="status-line" class="section-sub">正在检测模型、负载与 eBPF 运行环境…</span>
+          </div>
+          <div class="topbar-actions">
+            <span id="environment-meta" class="pill">环境探测中</span>
+            <span id="ebpf-meta" class="pill">eBPF 检查中</span>
+          </div>
+        </div>
+
+        <form id="run-form">
+          <div class="grid-3">
+            <label class="field-group">
+              <span class="field-label">推理模型路径 (model_path)</span>
+              <input id="model-path" class="glass-input" type="text" list="model-path-options" placeholder="未探测到本地模型，可手动输入目录或保留预设">
+              <datalist id="model-path-options"></datalist>
+            </label>
+            <label class="field-group">
+              <span class="field-label">测试负载文件 (workload_path)</span>
+              <select id="workload-path" class="glass-select"></select>
+            </label>
+            <label class="field-group">
+              <span class="field-label">默认策略 (policy)</span>
+              <select id="policy" class="glass-select"></select>
+            </label>
+            <label class="field-group">
+              <span class="field-label">Trace 采集规格 (trace_profile)</span>
+              <select id="trace-profile" class="glass-select">
+                <option value="none">none（无 eBPF）</option>
+                <option value="sched_mem">sched_mem（调度+内存）</option>
+                <option value="sched_mem_io" selected>sched_mem_io（全栈推荐）</option>
+              </select>
+            </label>
+            <label class="field-group">
+              <span class="field-label">GPU KV Blocks</span>
+              <input id="gpu-kv-blocks" class="glass-input" type="number" value="512" min="16">
+            </label>
+            <label class="field-group">
+              <span class="field-label">CPU KV Blocks (Swap 上限)</span>
+              <input id="cpu-kv-blocks" class="glass-input" type="number" value="256" min="0">
+            </label>
+            <label class="field-group">
+              <span class="field-label">请求总数 (requests)</span>
+              <input id="requests" class="glass-input" type="number" value="24" min="1">
+            </label>
+            <label class="field-group">
+              <span class="field-label">并发数 (concurrency)</span>
+              <input id="concurrency" class="glass-input" type="number" value="4" min="1">
+            </label>
+            <label class="field-group">
+              <span class="field-label">最大生成 Token (max_tokens)</span>
+              <input id="max-tokens" class="glass-input" type="number" value="128" min="1">
+            </label>
+            <label class="field-group">
+              <span class="field-label">预热请求数 (warmup)</span>
+              <input id="warmup" class="glass-input" type="number" value="2" min="0">
+            </label>
+            <label class="field-group">
+              <span class="field-label">采样间隔 (sample_interval_ms)</span>
+              <input id="sample-interval-ms" class="glass-input" type="number" value="200" min="50">
+            </label>
+            <label class="field-group">
+              <span class="field-label">随机种子 (seed)</span>
+              <input id="seed" class="glass-input" type="number" value="42" min="0">
+            </label>
+          </div>
+
+          <div class="grid-3" style="margin-top: 12px;">
+            <label class="field-group">
+              <span class="field-label">TTFT P95 SLO 上限 (ms，留空不启用)</span>
+              <input id="slo-ttft-ms" class="glass-input" type="number" placeholder="例如 450" min="1">
+            </label>
+            <label class="field-group">
+              <span class="field-label">E2E P95 SLO 上限 (ms，留空不启用)</span>
+              <input id="slo-e2e-ms" class="glass-input" type="number" placeholder="例如 2200" min="1">
+            </label>
+            <label class="field-group">
+              <span class="field-label">TPOT P95 SLO 上限 (ms，留空不启用)</span>
+              <input id="slo-tpot-ms" class="glass-input" type="number" placeholder="例如 45" min="1">
+            </label>
+          </div>
+
+          <div class="topbar-actions" style="margin-top: 16px;">
+            <button id="start-button" class="btn btn-primary" type="submit">立即运行单次实验</button>
+            <button id="stop-button" class="btn btn-danger" type="button" disabled>停止当前实验</button>
+            <a class="btn" href="/monitor">返回监测主页</a>
+          </div>
+        </form>
+      </section>
+
+      <!-- 多次对照 / 长时间自动优化参数配置 -->
+      <section id="batch-config-card" class="glass-card">
+        <div class="section-head">
+          <div>
+            <h2>对照轮次与多轮自动优化设置</h2>
+            <span id="batch-mode-hint" class="section-sub">切换主页启动为“固定多次对照”或“长时间自动优化”时使用以下批次矩阵参数</span>
+          </div>
+          <button id="batch-launch-btn" class="btn btn-sm" type="button">立即启动批次对照</button>
+        </div>
+        <div id="batch-form" class="grid-4">
+          <label class="field-group">
+            <span class="field-label">对照策略列表（逗号分隔）</span>
+            <input id="batch-policies" class="glass-input" type="text" value="baseline,offload,adaptive">
+          </label>
+          <label class="field-group">
+            <span class="field-label">Trace 规格列表（逗号分隔）</span>
+            <input id="batch-traces" class="glass-input" type="text" value="sched_mem_io">
+          </label>
+          <label class="field-group">
+            <span class="field-label">重复轮次 (repetitions)</span>
+            <input id="batch-repetitions" class="glass-input" type="number" value="3" min="1" max="50">
+          </label>
+          <label class="field-group">
+            <span class="field-label">CPU Blocks 候选（可选逗号）</span>
+            <input id="batch-cpu-blocks" class="glass-input" type="text" placeholder="留空复用主参数">
+          </label>
+        </div>
+        <div id="batch-result" class="glass-inset" style="margin-top: 12px; font-size: 12.5px;">批次预设：将在主页启动后按固定轮次或持续优化执行。</div>
+      </section>
+
+      <!-- 工作台内置折叠细节区（需时在工作台内打开，主页保持极简） -->
+      <details class="glass-collapse">
+        <summary>
+          <span>策略预评估与推荐配置试算（工作台内部展开）</span>
+          <span class="pill">strategy evaluate</span>
+        </summary>
+        <div class="collapse-body">
+          <div class="section-head">
+            <span class="section-sub">基于当前配置或最近一次运行，在线试算推荐候选策略与原因依据</span>
+            <button id="evaluate-advice-btn" class="btn btn-sm" type="button">试算推荐策略</button>
+          </div>
+          <div id="advice-preview" class="glass-inset" style="font-size: 13px;">点击“试算推荐策略”查看结构化建议…</div>
+        </div>
+      </details>
+
+      <details class="glass-collapse">
+        <summary>
+          <span>KV 与系统监控规则配置 JSON（工作台内部展开）</span>
+          <span class="pill">monitoring_profile</span>
+        </summary>
+        <div class="collapse-body">
+          <textarea id="monitoring-profile" class="glass-textarea" spellcheck="false"></textarea>
+        </div>
+      </details>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
