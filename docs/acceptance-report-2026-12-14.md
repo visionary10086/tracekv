@@ -85,7 +85,21 @@
 
 ---
 
-## 三、已知限制与后续建议
+## 三、Round 2 自我审计修复与复验结果（基线 `ccd9a40`）
+
+1. **残余 `FUTEX_LOCK_CONTENTION` 彻底清零**：将 [correlator.py](file:///home/dager/操作系统比赛/collector/correlator.py) 的 Futex 判定从多线程求和升级为单次阻塞尾部延迟 `blocked_p95_ms >= 25.0 ms` 后，重跑实测：
+   - `ebpf/full`（`20261213T215859Z-gpu-only-d0fb8119b4`）：`quality=ok`（10,538 事件），`primary_bottleneck=NO_RULE_TRIGGERED`（`peak_futex_p95_ms=9.91 ms`），8 个对齐窗口。
+   - `ebpf/sync`（`20261213T215922Z-gpu-only-1ed3692f5c`）：`quality=ok`（10,582 事件），`primary_bottleneck=NO_RULE_TRIGGERED`（`peak_futex_p95_ms=11.06 ms`），9 个对齐窗口。
+2. **2048 页环缓消除高压丢包，固定对照正式产出 `OBSERVED_REGRESSION` 决策**：将 `BPFTRACE_PERF_RB_PAGES` 提升至 `2048` 后，重跑 `gpu_only` vs `cpu_lru`（`cmp-20261213T215948-5a0fd0c9`，`ebpf/full`，3 轮 6 次 × 100 请求）：
+   - **6/6 全部 `quality=ok`（零丢包）**、**6/6 输出完全一致**；
+   - 正式结论：**`OBSERVED_REGRESSION`（保留基线 `gpu_only`）**，TTFT P95 `16.75 → 42.09 ms (+151.3%)`，E2E P95 `230.9 → 261.6 ms (+13.3%)`，吞吐 `111.8 → 102.6 tok/s (-8.2%)`。
+   - 同时修复了降级场景的对照决策文案（`telemetry_degraded`），并在 [install.sh](file:///home/dager/操作系统比赛/collector/ebpf/install.sh) 自动化 WSL2 缺失 `kheaders` 的同步。
+3. **安全边界测试与 Web 8010 活体巡检**：新增 [test_ebpf_security_lifecycle.py](file:///home/dager/操作系统比赛/tests/test_ebpf_security_lifecycle.py) 验证 `BUSY` 并发互斥、非 `launch_vllm.py` 目标拒绝、未注册探针拒绝与断连/退出回收（全量 **308/308 单元测试通过**）；实启 8010 Web 服务对 `/monitor`、`/experiments`、`/runs`、`/report` 及全部 `/api/v1/*` 接口活体巡检 200 OK 通过。
+
+---
+
+## 四、已知限制与后续建议
+
 
 1. **小模型延迟天花板**：`Qwen2.5-0.5B-Instruct` 在 RTX 4080 上的 prefill 耗时极短（TTFT ~17 ms），因此虽然 `gpu_lfu`/`gpu_slru` 带来了 52%–55% 的真实前缀块命中提升，但在端到端 TTFT 上容易被 HTTP/调度抖动掩盖；后续答辩演示建议在更大模型（如 3B/7B）或更长共享前缀负载上复测，以放大缓存命中带来的 TTFT 收益。
 2. **`ebpf/full` 高频事件偶发丢包**：在 100 请求压测中偶发 `cpu_runtime.loss` / `futex.loss`，当前控制器已支持“降级不中断探索、限制自动采纳”，后续可按 [ebpf-collector-plan.md](file:///home/dager/操作系统比赛/docs/ebpf-collector-plan.md) 推进内核侧窗口聚合模式（`aggregate`）以进一步降低高并发下的用户态传输压力。

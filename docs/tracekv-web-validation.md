@@ -132,4 +132,10 @@ systemctl --user restart tracekv-web-8010.service
 
 | 日期 / 代码版本 | 任务或运行编号 | 负载及缓存配置 | 探针与质量 | 请求成功数 / 输出一致性 | TTFT P95 / E2E P95 / 吞吐 | 结论与下一步 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 待填写 | — | — | — | — | — | — |
+| 2026-12-14 / `ccd9a40` | `20261213T215859Z-gpu-only-d0fb8119b4` | `smoke.jsonl` · 10req · GPU-LRU/64 | `ebpf/full` · `ok` (10,538 ev) | 10/10 · 单次 | 正常 / `NO_RULE_TRIGGERED` (`futex P95=9.91 ms`) | 零误报通过，8 个对齐窗口 |
+| 2026-12-14 / `ccd9a40` | `20261213T215922Z-gpu-only-1ed3692f5c` | `smoke.jsonl` · 10req · GPU-LRU/64 | `ebpf/sync` · `ok` (10,582 ev) | 10/10 · 单次 | 正常 / `NO_RULE_TRIGGERED` (`futex P95=11.06 ms`) | 零误报通过，9 个对齐窗口 |
+| 2026-12-14 / `aecfc24` | `20261213T164621Z-gpu-only-029583a743` | `smoke.jsonl` · 10req · GPU-LRU/64 | `ebpf/memory` · `ok` (119 ev) | 10/10 · 单次 | 正常 / `NO_RULE_TRIGGERED` | BTF 修复验证通过，9 个对齐窗口 |
+| 2026-12-14 / `aecfc24` | `opt-fd7e68902011458d850a5ddf22652b0b` | `kv-reuse-pressure` · 100req · GPU=33, len=512 | `ebpf/light` · 3 轮 19 次 | 1900/1900 · 100% 一致 | 基线 `17.34 / 241.69 ms` · LFU/SLRU 命中 +52~55% | 打破 0 轮死局；TTFT 增益未超 5% 严谨回退 |
+| 2026-12-14 / `ccd9a40` | `cmp-20261213T215948-5a0fd0c9` | `kv-reuse-pressure` · 100req · `gpu_only` vs `cpu_lru(72)` | `ebpf/full` (2048p) · **6/6 `ok`** | 600/600 · **6/6 一致** | `16.75→42.09 ms` / `230.9→261.6 ms` / `111.8→102.6 tok/s` | 正式判定 `OBSERVED_REGRESSION`，保留 `gpu_only` |
+| 2026-12-14 / `aecfc24` | `opt-ada320e33a46413bb5a985710bb6f8c3` | `live-cpu` · 10req · GPU=33, CPU=72 | `sampling` · 单进程 `pid=19108` | 70/70 · 一致 | 识别 `evicted_without_load`，热切 `lru↔sieve(v0..v4)` | 单次加载热切换与安全回退验证通过 |
+| 2026-12-14 / `aecfc24` | 开销对照（8 次 100req，详见验收报告） | `kv-reuse-pressure` · 100req · GPU-LRU/64 | `off / sampling / light / full` | 800/800 · 一致 | `full` 相对 `off`：TTFT `+4.3%` / E2E `+3.0%` / 吞吐 `-2.2%` | 全量 eBPF 端到端开销低且 `2/2 ok` |
