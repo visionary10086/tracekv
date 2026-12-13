@@ -1084,6 +1084,7 @@ def process_stream(
                     fu_end_ns = int(parts[1])
                     fu_tid = int(parts[2])
                     fu_dur_ns = int(parts[3])
+                    fu_ret = int(parts[4])
                     fu_comm = parts[5].strip()
                     result.stats.futex_event_count += 1
                     fu_is_tgt = observe(fu_tid, fu_comm, fu_end_ns)
@@ -1099,6 +1100,7 @@ def process_stream(
                             "timestamp_ns": fu_end_ns,
                             "timestamp_wall_ns": fu_wall_ns,
                             "value": fu_dur_ns,
+                            "ret": fu_ret,
                             "pid": tracker.resolve_tgid(fu_tid) if session_leader else None,
                             "tid": fu_tid,
                             "cpu": None,

@@ -105,7 +105,7 @@ tracepoint:sched:sched_switch
     $next_tid = args.next_pid;
     if (TRACEKV_LOCAL_PIDS) {
         $p = curtask->thread_pid;
-        $entry = (struct upid *)((uint64)$p + offsetof(struct pid, numbers) + sizeof(struct upid) * $p->level);
+        $entry = (struct upid *)((uint64)$p + sizeof(struct pid) + sizeof(struct upid) * $p->level);
         $prev_tid = (int32)0;
         if (args.prev_pid && (uint64)$entry->ns == @tracekv_pidns && $scope_ok) {
             $prev_tid = $entry->nr;
@@ -181,7 +181,7 @@ tracepoint:exceptions:page_fault_user
     $event_tid = (int32)tid;
     if (TRACEKV_LOCAL_PIDS) {
         $p = curtask->thread_pid;
-        $entry = (struct upid *)((uint64)$p + offsetof(struct pid, numbers) + sizeof(struct upid) * $p->level);
+        $entry = (struct upid *)((uint64)$p + sizeof(struct pid) + sizeof(struct upid) * $p->level);
         if ((uint64)$entry->ns != @tracekv_pidns) {
             return;
         }
@@ -204,7 +204,7 @@ tracepoint:exceptions:page_fault_kernel
     $event_tid = (int32)tid;
     if (TRACEKV_LOCAL_PIDS) {
         $p = curtask->thread_pid;
-        $entry = (struct upid *)((uint64)$p + offsetof(struct pid, numbers) + sizeof(struct upid) * $p->level);
+        $entry = (struct upid *)((uint64)$p + sizeof(struct pid) + sizeof(struct upid) * $p->level);
         if ((uint64)$entry->ns != @tracekv_pidns) {
             return;
         }
@@ -228,7 +228,7 @@ tracepoint:vmscan:mm_vmscan_direct_reclaim_begin
     }
     if (TRACEKV_LOCAL_PIDS) {
         $p = curtask->thread_pid;
-        $entry = (struct upid *)((uint64)$p + offsetof(struct pid, numbers) + sizeof(struct upid) * $p->level);
+        $entry = (struct upid *)((uint64)$p + sizeof(struct pid) + sizeof(struct upid) * $p->level);
         if ((uint64)$entry->ns != @tracekv_pidns) {
             return;
         }
@@ -247,7 +247,7 @@ tracepoint:vmscan:mm_vmscan_direct_reclaim_end
     $event_tid = (int32)tid;
     if (TRACEKV_LOCAL_PIDS) {
         $p = curtask->thread_pid;
-        $entry = (struct upid *)((uint64)$p + offsetof(struct pid, numbers) + sizeof(struct upid) * $p->level);
+        $entry = (struct upid *)((uint64)$p + sizeof(struct pid) + sizeof(struct upid) * $p->level);
         if ((uint64)$entry->ns != @tracekv_pidns) {
             return;
         }
@@ -274,7 +274,7 @@ tracepoint:compaction:mm_compaction_begin
     }
     if (TRACEKV_LOCAL_PIDS) {
         $p = curtask->thread_pid;
-        $entry = (struct upid *)((uint64)$p + offsetof(struct pid, numbers) + sizeof(struct upid) * $p->level);
+        $entry = (struct upid *)((uint64)$p + sizeof(struct pid) + sizeof(struct upid) * $p->level);
         if ((uint64)$entry->ns != @tracekv_pidns) {
             return;
         }
@@ -293,7 +293,7 @@ tracepoint:compaction:mm_compaction_end
     $event_tid = (int32)tid;
     if (TRACEKV_LOCAL_PIDS) {
         $p = curtask->thread_pid;
-        $entry = (struct upid *)((uint64)$p + offsetof(struct pid, numbers) + sizeof(struct upid) * $p->level);
+        $entry = (struct upid *)((uint64)$p + sizeof(struct pid) + sizeof(struct upid) * $p->level);
         if ((uint64)$entry->ns != @tracekv_pidns) {
             return;
         }
@@ -322,7 +322,7 @@ tracepoint:syscalls:sys_enter_futex
     }
     if (TRACEKV_LOCAL_PIDS) {
         $p = curtask->thread_pid;
-        $entry = (struct upid *)((uint64)$p + offsetof(struct pid, numbers) + sizeof(struct upid) * $p->level);
+        $entry = (struct upid *)((uint64)$p + sizeof(struct pid) + sizeof(struct upid) * $p->level);
         if ((uint64)$entry->ns != @tracekv_pidns) {
             return;
         }
@@ -346,7 +346,7 @@ tracepoint:syscalls:sys_exit_futex
     $event_tid = (int32)tid;
     if (TRACEKV_LOCAL_PIDS) {
         $p = curtask->thread_pid;
-        $entry = (struct upid *)((uint64)$p + offsetof(struct pid, numbers) + sizeof(struct upid) * $p->level);
+        $entry = (struct upid *)((uint64)$p + sizeof(struct pid) + sizeof(struct upid) * $p->level);
         if ((uint64)$entry->ns != @tracekv_pidns) {
             return;
         }

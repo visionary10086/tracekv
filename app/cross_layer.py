@@ -38,7 +38,7 @@ def correlate(out, manifest, monitoring):
             duration = number(data.get("value"))
             limit_ms = {"wakeup_to_run_latency": 5, "runnable_wait": 8,
                         "direct_reclaim": 10, "compaction": 15, "blocked": 25}.get(metric)
-            if metric == "blocked" and duration is not None and duration >= 500_000_000:
+            if metric == "blocked" and (data.get("ret") == -110 or (duration is not None and duration >= 500_000_000)):
                 continue
             if limit_ms and duration is not None and duration >= limit_ms * 1_000_000:
                 bins[index]["kernel"].append({

@@ -328,7 +328,7 @@ def generate_aligned_snapshots(
     major_fault_events: list[tuple[float, float, bool]] = [] # (epoch_sec, 0.0, is_target)
     user_fault_events: list[tuple[float, float, bool]] = []
     kernel_fault_events: list[tuple[float, float, bool]] = []
-    futex_events: list[tuple[float, float, bool]] = []   # (epoch_sec, stall_ms, is_target)
+    futex_events: list[tuple[float, float, bool, int | None]] = []   # (epoch_sec, stall_ms, is_target, ret)
     sched_source = "unavailable"
     has_target_events = summary.get("scope") in ("target_process", "target_threads", "comm_match")
     if sched_events_path and Path(sched_events_path).exists():
@@ -373,7 +373,7 @@ def generate_aligned_snapshots(
                             elif metric == "kernel_page_fault":
                                 kernel_fault_events.append((epoch_sec, 0.0, is_tgt))
                             elif metric in ("blocked", "futex_wait"):
-                                futex_events.append((epoch_sec, (val_ns or 0) / 1e6, is_tgt))
+                                futex_events.append((epoch_sec, (val_ns or 0) / 1e6, is_tgt, record.get("ret")))
                             else:
                                 sched_events.append((epoch_sec, lat_or_dur, is_tgt))
                     except Exception:
@@ -589,11 +589,11 @@ def generate_aligned_snapshots(
                                              "user": user_fault_count, "kernel": kernel_fault_count}
 
         # Thread synchronization / Futex blocking stalls (ms).
-        # Separate long idle waits (>= 500 ms, typical of worker pools / condition variables
-        # sleeping between tasks) from actual lock/barrier contention stalls.
-        w_futex_all = [ms for t, ms, is_tgt in futex_events if w_start <= t < w_end and (not has_target_events or is_tgt)]
-        w_futex_idle = [ms for ms in w_futex_all if ms >= 500.0]
-        w_futex = [ms for ms in w_futex_all if ms < 500.0]
+        # Separate timed-out polls (ret == -110 / -ETIMEDOUT, e.g. queue.get(timeout=0.1)
+        # or watchdog threads) and long idle waits (>= 500 ms) from actual lock contention.
+        w_futex_all = [(ms, ret) for t, ms, is_tgt, ret in futex_events if w_start <= t < w_end and (not has_target_events or is_tgt)]
+        w_futex_idle = [ms for ms, ret in w_futex_all if ret == -110 or ms >= 500.0]
+        w_futex = [ms for ms, ret in w_futex_all if ret != -110 and ms < 500.0]
         futex_stall_ms = round(sum(w_futex), 2) if w_futex else None
 
         rw_tgt_p99 = _percentile(w_rw_tgt if has_target_events else w_rw, 99)

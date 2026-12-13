@@ -27,7 +27,7 @@ else:
 PROBE = Path(__file__).with_name("telemetry_full.bt")
 BPFTRACE = "/usr/bin/bpftrace"
 SCOPE = """$session = (struct pid *)curtask->signal->pids[3];
-    $sid = (struct upid *)((uint64)$session + offsetof(struct pid, numbers) + sizeof(struct upid) * $session->level);
+    $sid = (struct upid *)((uint64)$session + sizeof(struct pid) + sizeof(struct upid) * $session->level);
     $scope_ok = uid == TRACEKV_UID && curtask->cred->euid.val == TRACEKV_UID &&
                 $sid->nr == TRACEKV_SESSION && (uint64)$sid->ns == @tracekv_pidns;"""
 
