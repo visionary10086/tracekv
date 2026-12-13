@@ -45,6 +45,8 @@ sudo sh collector/ebpf/install.sh
 
 本机套接字只对安装时指定的账号开放。受管服务只执行安装到 `/usr/local/lib/tracekv` 的固定探针，采集范围限于该账号启动的推理会话。更新探针或受管服务后，重新执行安装脚本。停用入口可执行 `sudo systemctl disable --now tracekv-ebpf.socket`。
 
+采集进程的权限边界、探针组合、数据质量检查和优化控制器接入见 [独立特权采集进程完善方案](docs/ebpf-collector-plan.md)。
+
 ## 统一实验命令
 
 页面与命令行共用同一套配置校验、run_id 和目录创建逻辑。在 Linux 仓库根目录：
