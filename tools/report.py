@@ -95,15 +95,22 @@ def optimization_report(folder, state):
     for step in state["rounds"]:
         evidence = step.get("block_reuse", {})
         reason = step["candidate_reason"]
-        if reason == "compare_gpu_eviction_at_fixed_capacity":
+        has_caveat = reason.endswith(":with_diagnostic_caveat")
+        base_reason = reason.removesuffix(":with_diagnostic_caveat")
+        if base_reason == "compare_gpu_eviction_at_fixed_capacity":
             reason = (f"固定容量与 CPU 配置，对照 GPU 淘汰算法 "
                       f"{step['baseline_config']['gpu_policy']} → {step['candidate_config']['gpu_policy']}")
         elif evidence.get("observed_evictions") is not None:
-            reason += (f"（CPU 块加载 {evidence['loads']} 次，淘汰 {evidence['observed_evictions']} 块，"
-                       f"其中淘汰后再次查找未命中 {evidence['post_eviction_misses']} 次）")
+            reason = base_reason + (f"（CPU 块加载 {evidence['loads']} 次，淘汰 {evidence['observed_evictions']} 块，"
+                                    f"其中淘汰后再次查找未命中 {evidence['post_eviction_misses']} 次）")
+        if has_caveat:
+            reason += "（伴随非致命主机诊断告警，处于基础探索阶段）"
+        tc = step.get("telemetry_confidence", "ok")
+        gains = step.get("paired_ttft_p95_gain_pct") or []
+        gain_str = "，配对 TTFT P95 改善 " + ", ".join(f"{g:+.2f}%" for g in gains) if gains else ""
         lines += ["", f"## 第 {step['round']} 轮", "", f"- 建议来源 {step['source_run_id']}",
                   f"- 尝试原因 {reason}", "- 配置变更 " + json.dumps(step["config_diff"], ensure_ascii=False),
-                  f"- 结论 {step['outcome']}，依据 {step.get('reason', '等待实验完成')}",
+                  f"- 结论 {step['outcome']}，依据 {step.get('reason', '等待实验完成')}，遥测置信度 {tc}{gain_str}",
                   "| 重复 | 角色 | run_id | GPU 算法 | 命中块次 | 淘汰块次 | TTFT P95 ms | 输出吞吐 token/s | 与同组基线输出一致 | SLO 达标吞吐 req/s | 可用主机内存最低 MB |",
                   "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
         for pair in step["pairs"]:

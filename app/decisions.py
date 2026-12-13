@@ -458,6 +458,7 @@ def build_comparison_decision_record(
         "no_clear_gain": ("no_clear_gain", "未见明确收益，建议保留基线", "keep_baseline"),
         "output_mismatch": ("output_mismatch", "输出不一致，拒绝候选策略", "inspect_mismatch"),
         "incomparable_or_unverified_identity": ("incomparable", "身份或代码状态不一致，暂不可比", "rerun_comparable_baseline"),
+        "telemetry_degraded": ("telemetry_degraded", "请求与输出均有效，因 eBPF 遥测存在轻微丢事件暂不自动采纳", "inspect_telemetry_quality"),
         "insufficient_data": ("insufficient_data", "样本量或完成轮次不足，暂不下结论", "run_comparison"),
         "baseline": ("baseline_only", "仅含基线组，无可对比候选策略", "run_comparison"),
         "in_progress": ("in_progress", "多轮对照执行中", "wait_completion"),

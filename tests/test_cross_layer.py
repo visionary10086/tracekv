@@ -85,6 +85,24 @@ class CrossLayerTests(unittest.TestCase):
             diag = diagnose_system_bottlenecks(snaps)
             self.assertNotEqual(diag["primary_bottleneck"], "FUTEX_LOCK_CONTENTION")
 
+            # Many short (8 ms) healthy sync waits summing > 1000 ms must NOT trigger FUTEX_LOCK_CONTENTION
+            out2 = Path(tmp) / "run-short-futex"
+            out2.mkdir()
+            write_json(out2 / "sched_summary.json", {
+                "run_id": out2.name, "scope": "target_threads",
+                "start_wall_ns": 1_700_000_000_000_000_000, "start_monotonic_ns": 1_000_000_000,
+                "event_count": 150,
+            })
+            for i in range(150):
+                append_json(out2 / "sched_events.jsonl", {
+                    "metric": "blocked", "timestamp_ns": 1_100_000_000 + i * 1_000_000, "tid": 42,
+                    "value": 8_000_000, "ret": 0, "is_target": True,
+                })
+            snaps2 = generate_aligned_snapshots(out2.name, sched_events_path=out2 / "sched_events.jsonl",
+                                                sched_summary_path=out2 / "sched_summary.json", bucket_sec=1.0)
+            self.assertEqual(snaps2[0]["synchronization"]["blocked_p95_ms"], 8.0)
+            self.assertNotEqual(diagnose_system_bottlenecks(snaps2)["primary_bottleneck"], "FUTEX_LOCK_CONTENTION")
+
     def test_gpu_only_marks_offload_cost_not_applicable_and_race_tolerance(self):
         from collector.cpu_scheduler import CollectorStats
         from collector.quality import reconcile

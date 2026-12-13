@@ -123,20 +123,24 @@ def summarize_comparison(folder, result_root):
                 and not cell["failed_or_interrupted"] and not baseline["failed_or_interrupted"]
                 and not cell["pending"] and not baseline["pending"])
             enough=paired_complete and all((m.get("summary") or {}).get("successful_requests",0)>=100 for m in cell["members"]+baseline["members"])
+            ebpf_degraded = False
             if paired_complete and cell["trace_profile"] == "ebpf":
                 cell["telemetry_comparable"] = comparable(
                     m.get("source_status", {}).get("sched", {}) for m in cell["members"] + baseline["members"])
                 if not cell["telemetry_comparable"]:
                     cell["comparison_reason"] = "ebpf_quality_or_profile_mismatch"
-                    enough = False
+                    ebpf_degraded = True
             if enough and cell["output_consistency"]:
                 ours=cell["descriptive_statistics"]["client_e2e_ms_p95"]["mean"]
                 theirs=baseline["descriptive_statistics"]["client_e2e_ms_p95"]["mean"]
                 gain=(theirs-ours)/theirs*100 if theirs and ours is not None else None
                 cell["e2e_p95_improvement_pct"]=gain
-                threshold=manifest["config"]["effect_threshold_pct"]
-                if gain is not None:
-                    cell["comparison_result"]="observed_improvement" if gain>threshold else "observed_regression" if gain<-threshold else "no_clear_gain"
+                if ebpf_degraded:
+                    cell["comparison_result"]="telemetry_degraded"
+                else:
+                    threshold=manifest["config"]["effect_threshold_pct"]
+                    if gain is not None:
+                        cell["comparison_result"]="observed_improvement" if gain>threshold else "observed_regression" if gain<-threshold else "no_clear_gain"
             elif consistency and not all(consistency):
                 cell["comparison_result"]="output_mismatch"
     source_sets={}

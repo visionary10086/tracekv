@@ -611,6 +611,7 @@ def generate_aligned_snapshots(
         sync_section: dict[str, Any] = {
             "blocked_count": len(w_futex),
             "blocked_stall_ms": futex_stall_ms or 0.0,
+            "blocked_p95_ms": round(_percentile(w_futex, 95), 2) if w_futex else None,
             "blocked_p99_us": _percentile([m * 1000.0 for m in w_futex], 99) if w_futex else None,
             "idle_wait_count": len(w_futex_idle),
             "idle_wait_ms": round(sum(w_futex_idle), 2) if w_futex_idle else 0.0,
@@ -864,10 +865,21 @@ def diagnose_system_bottlenecks(snapshots, lagged_corr=None, kv_pcie=None):
     compact = values("system", "compaction_stall_ms")
     futex = [s.get("synchronization", {}).get("blocked_stall_ms") for s in snapshots
              if _finite(s.get("synchronization", {}).get("blocked_stall_ms"))]
+    futex_p95 = [
+        (s.get("synchronization", {}).get("blocked_p95_ms")
+         if "blocked_p95_ms" in (s.get("synchronization") or {})
+         else s.get("synchronization", {}).get("blocked_stall_ms"))
+        for s in snapshots
+        if _finite(
+            s.get("synchronization", {}).get("blocked_p95_ms")
+            if "blocked_p95_ms" in (s.get("synchronization") or {})
+            else s.get("synchronization", {}).get("blocked_stall_ms")
+        )
+    ]
     cpu, mem, io = (psi_values("psi_" + name + "_some_avg10") for name in ("cpu", "mem", "io"))
     gpu = values("gpu", "utilization_pct")
-    max_sched, max_rw, max_rec, max_comp, max_futex, max_cpu, max_mem, max_io = (
-        max(v, default=None) for v in (sched, runwait, reclaim, compact, futex, cpu, mem, io)
+    max_sched, max_rw, max_rec, max_comp, max_futex, max_futex_p95, max_cpu, max_mem, max_io = (
+        max(v, default=None) for v in (sched, runwait, reclaim, compact, futex, futex_p95, cpu, mem, io)
     )
     gpu_mean = round(sum(gpu) / len(gpu), 1) if gpu else None
     pcie = (kv_pcie or {}).get("pcie_physical", {}).get("bus_saturation_pct")
@@ -887,10 +899,10 @@ def diagnose_system_bottlenecks(snapshots, lagged_corr=None, kv_pcie=None):
         message = (f"Memory compaction stall detected (peak {max_comp} ms) during page allocation. "
                    "Kernel page migration delayed KV cache allocation.")
         recommendations = ["Consider configuring vm.compact_unevictable_allowed=0 or adjusting transparent_hugepage=madvise."]
-    elif high(max_futex, 25.0):
+    elif high(max_futex_p95, 25.0):
         category = "FUTEX_LOCK_CONTENTION"
         severity = "WARNING"
-        message = (f"Thread synchronization futex stall detected (peak {max_futex} ms). "
+        message = (f"Thread synchronization futex stall detected (P95 {max_futex_p95} ms, window sum {max_futex} ms). "
                    "Worker threads are stalled waiting on mutex or barrier acquisition.")
         recommendations = ["Inspect worker thread concurrency, PyTorch/NCCL synchronization, and avoid excessive lock contention."]
     elif high(max_rw, 8000) and (max_sched is None or max_rw > max_sched * 1.5):
@@ -934,6 +946,7 @@ def diagnose_system_bottlenecks(snapshots, lagged_corr=None, kv_pcie=None):
             "max_sched_p99_us": max_sched, "max_psi_cpu_avg10": max_cpu,
             "max_runwait_p99_us": max_rw, "peak_direct_reclaim_ms": max_rec,
             "peak_compaction_ms": max_comp, "peak_futex_stall_ms": max_futex,
+            "peak_futex_p95_ms": max_futex_p95,
             "max_psi_mem_avg10": max_mem, "max_psi_io_avg10": max_io,
             "avg_gpu_utilization_pct": gpu_mean, "peak_pcie_bus_saturation_pct": pcie},
         "lagged_correlation": lagged_corr, "kv_pcie_transfer_analysis": kv_pcie,

@@ -1181,7 +1181,8 @@
 
     const latest = items[items.length - 1];
     const prev = items.length >= 2 ? items[items.length - 2] : null;
-    setText("#home-delta-sub", prev ? `最新 ${latest.run_id} 对比上一次 ${prev.run_id}` : `基线运行 ${latest.run_id}`);
+    const grpTag = trend.comparability_label ? ` · 同条件组 [${trend.comparability_label}]` : "";
+    setText("#home-delta-sub", (prev ? `最新 ${latest.run_id} 对比上一次 ${prev.run_id}` : `基线运行 ${latest.run_id}`) + grpTag);
 
     const scoreDelta = latest.delta_vs_prev_pct;
     const e2eDeltaPct = prev && prev.e2e_p95_ms ? ((latest.e2e_p95_ms - prev.e2e_p95_ms) / prev.e2e_p95_ms) * 100 : null;
