@@ -20,6 +20,9 @@
     trendHoverIndex: -1,
     trendSelectedRunId: "",
     monitorTimer: null,
+    monitorRefresh: null,
+    monitorTrendKey: null,
+    monitorTrendAt: 0,
     reportKind: "run",
   };
 
@@ -83,9 +86,15 @@
     return `${sign}${num.toFixed(1)}%`;
   }
 
+  function cacheLabel(cfg) {
+    const gpu = (cfg.gpu_policy || "gpu_lru").replace("_", "-").toUpperCase();
+    const tier = cfg.policy || cfg.strategy_id || "gpu_only";
+    return tier === "gpu_only" ? gpu : `${gpu} + ${cfg.strategy_name || tier}`;
+  }
+
   function fmtShortRunOption(run) {
     const cfg = run.config || {};
-    const policy = cfg.policy || "run";
+    const policy = cacheLabel(cfg);
     const id = String(run.run_id || "");
     const tMatch = id.match(/T(\d{2})(\d{2})(\d{2})Z/);
     const timePart = tMatch ? `${tMatch[1]}:${tMatch[2]}:${tMatch[3]}` : id.slice(0, 12);
@@ -167,15 +176,15 @@
     const cc = preset.comparison_config || {};
     const opt = preset.optimization_options || {};
     if (preset.mode === "long_auto_loop") {
-      const budgets = Array.isArray(opt.budgets) ? opt.budgets.join("/") : "72/96";
-      return `${opt.strategy || "adaptive_lru"} · 最多 ${opt.max_rounds || 3} 轮 · 预算 ${budgets} · ${rc.requests || 6} req`;
+      const scope = opt.gpu_policies?.length && !opt.policies?.length ? "GPU 算法对照" : opt.strategy || "adaptive_lru";
+      return `${scope} · ${cacheLabel(rc)} · 最多 ${opt.max_rounds || 3} 轮 · ${rc.requests || 6} req`;
     }
     if (preset.mode === "fixed_comparison") {
       const policies = Array.isArray(cc.policies) ? cc.policies.join("/") : rc.policy || "-";
       const reps = cc.repetitions || 3;
-      return `${policies} · ${reps} 轮对照 · ${rc.requests || 6} req · ${rc.trace_profile || "sampling"}`;
+      return `${rc.gpu_policy || "gpu_lru"} · ${policies} · ${reps} 轮对照 · ${rc.requests || 6} req · ${rc.trace_profile || "sampling"}`;
     }
-    return `${rc.policy || "gpu_only"} · ${rc.requests || 6} req · 并发 ${rc.concurrency || 1} · KV ${rc.gpu_kv_blocks || 64}/${rc.cpu_kv_blocks ?? 0} · ${rc.trace_profile || "sampling"}`;
+    return `${cacheLabel(rc)} · ${rc.requests || 6} req · 并发 ${rc.concurrency || 1} · KV ${rc.gpu_kv_blocks || 64}/${rc.cpu_kv_blocks ?? 0} · ${rc.trace_profile || "sampling"}`;
   }
 
   function classifyDecision(code) {
@@ -229,7 +238,9 @@
       ]),
       el("div", {}, [
         el("span", { class: "decision-meta-label", text: "候选 / 策略" }),
-        el("span", { text: record.strategy_name || record.recommended_policy || record.strategy_id || record.policy || "--" }),
+        el("span", { text: record.effective_params?.gpu_policy
+          ? cacheLabel({ ...record, gpu_policy: record.effective_params.gpu_policy })
+          : record.strategy_name || record.recommended_policy || record.strategy_id || record.policy || "--" }),
       ]),
     ]);
 
@@ -320,7 +331,7 @@
 
       const header = el("div", { class: "section-head", style: "margin-bottom:10px;" }, [
         el("div", {}, [
-          el("h3", { text: `${runId} · ${basic.strategy_name || basic.strategy_id || ""}` }),
+          el("h3", { text: `${runId} · ${cacheLabel(basic)}` }),
           el("span", {
             class: "section-sub",
             text: `Profile: ${basic.trace_profile || "-"} · GPU KV ${basic.gpu_kv_blocks ?? "-"} · CPU KV ${basic.cpu_kv_blocks ?? "-"}`,
@@ -453,7 +464,7 @@
         },
         [
           el("span", { class: "mono truncate", text: item.run_id }),
-          el("span", { class: "truncate", text: item.strategy_name || item.policy || "-" }),
+          el("span", { class: "truncate", text: cacheLabel(item) }),
           el("span", { class: "mono", text: `得分 ${fmtNum(item.composite_score, 1)}` }),
           el("span", { class: "mono", style: deltaColor, text: `较上次 ${fmtSignedPct(deltaPrev)}` }),
           el("span", { class: "mono", text: `E2E ${fmtNum(item.e2e_p95_ms, 0, "ms")}` }),
@@ -1104,7 +1115,7 @@
       const p = state.trendPoints[bestIdx];
       const item = p.item;
       tooltip.replaceChildren(
-        el("div", { class: "tt-title", text: `${item.run_id} (${item.strategy_name || item.policy || "-"})` }),
+        el("div", { class: "tt-title", text: `${item.run_id} (${cacheLabel(item)})` }),
         el("div", { class: "tt-row" }, [el("span", { text: "综合得分" }), el("strong", { text: fmtNum(item.composite_score, 1) })]),
         el("div", { class: "tt-row" }, [el("span", { text: "较上次" }), el("span", { text: fmtSignedPct(item.delta_vs_prev_pct) })]),
         el("div", { class: "tt-row" }, [el("span", { text: "E2E / 吞吐" }), el("span", { text: `${fmtNum(item.e2e_p95_ms, 0, "ms")} · ${fmtNum(item.throughput_tok_s, 1)}` })]),
@@ -1216,7 +1227,16 @@
     );
   }
 
-  async function refreshMonitorTick() {
+  function refreshMonitorTick() {
+    if (!state.monitorRefresh) {
+      state.monitorRefresh = runMonitorTick().finally(() => {
+        state.monitorRefresh = null;
+      });
+    }
+    return state.monitorRefresh;
+  }
+
+  async function runMonitorTick() {
     try {
       const [runsPayload, compsPayload, optsPayload] = await Promise.all([
         apiJson("/api/v1/runs"),
@@ -1347,12 +1367,17 @@
         : targetRunId
         ? `/api/v1/runs/${encodeURIComponent(targetRunId)}/report-view`
         : null;
+      const trendKey = state.runs.filter((run) => run.status === "completed").slice(0, 10)
+        .map((run) => run.run_id).join("|");
+      const needsTrend = state.monitorTrendKey !== trendKey || Date.now() - state.monitorTrendAt >= 30000;
       const [trendRes, rvRes] = await Promise.allSettled([
-        apiJson("/api/v1/reports/trend?limit=10"),
+        needsTrend ? apiJson("/api/v1/reports/trend?limit=10") : Promise.resolve(null),
         loopReportUrl ? apiJson(loopReportUrl) : Promise.resolve(null),
       ]);
 
-      if (trendRes.status === "fulfilled") {
+      if (trendRes.status === "fulfilled" && trendRes.value) {
+        state.monitorTrendKey = trendKey;
+        state.monitorTrendAt = Date.now();
         const trend = trendRes.value;
         renderHomeDeltaStrip(trend);
         const histCount = (trend.items || []).length;
@@ -1636,8 +1661,10 @@
     const basic = rv.basic || {};
     const decision = basic.final_decision || {};
 
-    setText("#rpt-strategy", basic.strategy_name || basic.strategy_id || id);
-    setText("#rpt-context-sub", `${rv.kind === "comparison" ? "对照批次" : "单次运行"} · ${basic.trace_profile || "-"} · 状态 ${basic.status || "-"}`);
+    setText("#rpt-strategy", cacheLabel(basic));
+    const gpu = basic.gpu_cache;
+    const blocks = gpu?.evicted_blocks == null ? "" : ` · GPU 命中 ${gpu.prefix_block_hits} 块 · 淘汰 ${gpu.evicted_blocks} 块`;
+    setText("#rpt-context-sub", `${rv.kind === "comparison" ? "对照批次" : "单次运行"} · ${basic.trace_profile || "-"} · 状态 ${basic.status || "-"}${blocks}`);
     setText("#rpt-e2e", fmtNum(basic.e2e_p95_ms, 1, "ms"));
     setText("#rpt-ttft-sub", `TTFT P95: ${fmtNum(basic.ttft_p95_ms, 1, "ms")}`);
     setText("#rpt-tps", fmtNum(basic.throughput_tok_s, 1, "tok/s"));
@@ -1825,7 +1852,7 @@
     const m = runData.manifest || {};
     const cfg = m.config || {};
     setText("#detail-title", `运行详情 · ${runId}`);
-    setText("#detail-sub", `状态 ${m.status || "-"} · 策略 ${cfg.policy || "-"} · Trace ${cfg.trace_profile || "-"}`);
+    setText("#detail-sub", `状态 ${m.status || "-"} · ${cacheLabel(cfg)} · Trace ${cfg.trace_profile || "-"}`);
 
     const detailBox = qs("#detail");
     if (detailBox) {
@@ -1870,7 +1897,7 @@
     const filtered = state.runs.filter((r) => {
       if (!query) return true;
       const cfg = r.config || {};
-      return `${r.run_id} ${cfg.policy || ""} ${cfg.trace_profile || ""} ${cfg.workload_path || ""}`.toLowerCase().includes(query);
+      return `${r.run_id} ${cfg.policy || ""} ${cfg.gpu_policy || "gpu_lru"} ${cacheLabel(cfg)} ${cfg.trace_profile || ""} ${cfg.workload_path || ""}`.toLowerCase().includes(query);
     });
     setText("#runs-count-pill", `${filtered.length} 条`);
 
@@ -1897,7 +1924,7 @@
             ]),
             el("span", {
               class: "section-sub",
-              text: `${cfg.policy || "-"} · ${cfg.trace_profile || "-"} · ${cfg.requests ?? "-"} req`,
+              text: `${cacheLabel(cfg)} · ${cfg.trace_profile || "-"} · ${cfg.requests ?? "-"} req`,
             }),
           ]
         );
@@ -1986,6 +2013,7 @@
       model_path: qs("#model-path")?.value?.trim() || "",
       workload_path: qs("#workload-path")?.value || "",
       policy,
+      gpu_policy: qs("#gpu-policy")?.value || "gpu_lru",
       trace_profile: qs("#trace-profile")?.value || "sampling",
       gpu_kv_blocks: Number(qs("#gpu-kv-blocks")?.value || 64),
       cpu_kv_blocks: policy === "gpu_only" ? 0 : Math.max(1, Number.isFinite(cpuBlocksRaw) ? cpuBlocksRaw : 72),
@@ -1995,6 +2023,7 @@
       warmup: Number(qs("#warmup")?.value ?? 1),
       sample_interval_ms: Number(qs("#sample-interval-ms")?.value || 1000),
       seed: Number(qs("#seed")?.value ?? 0),
+      batch_invariant: qs("#batch-invariant")?.checked ?? false,
       slo_ttft_ms: optNum("#slo-ttft-ms"),
       slo_e2e_ms: optNum("#slo-e2e-ms"),
       slo_tpot_ms: optNum("#slo-tpot-ms"),
@@ -2019,6 +2048,14 @@
   }
 
   function collectOptimizationOptions() {
+    const mode = qs("#opt-strategy")?.value || "adaptive_lru";
+    const search = {};
+    if (mode === "gpu_multi" || mode === "adaptive_multi") {
+      search.gpu_policies = qs("#gpu-candidates").value.split(",").map((name) => name.trim()).filter(Boolean);
+      if (!search.gpu_policies.length) throw new Error("请填写 GPU 候选算法");
+      search.policies = mode === "gpu_multi" ? [] :
+        Array.from(qs("#policy").options, (option) => option.value).filter((name) => name.startsWith("cpu_"));
+    }
     const budgets = String(qs("#opt-budgets")?.value || "72,96")
       .split(",")
       .map((s) => Number(s.trim()))
@@ -2028,7 +2065,9 @@
       repetitions: Math.max(3, Number(qs("#batch-repetitions")?.value || 3)),
       budgets: budgets.length ? budgets : [72, 96],
       threshold: Number(qs("#opt-threshold")?.value ?? 5),
-      strategy: qs("#opt-strategy")?.value || "adaptive_lru",
+      live: mode === "live_multi",
+      strategy: mode === "adaptive_lru" ? mode : "adaptive_multi",
+      ...search,
     };
   }
 
@@ -2037,6 +2076,10 @@
     const batchCard = qs("#batch-config-card");
     const batchHint = qs("#batch-mode-hint");
     const optRow = qs("#opt-options-row");
+    setText("#batch-launch-btn", mode === "long_auto_loop" ? "立即启动闭环" : "立即启动批次对照");
+    for (const id of ["#batch-policies", "#batch-traces", "#batch-cpu-blocks"]) {
+      qs(id).closest("label").hidden = mode === "long_auto_loop";
+    }
 
     if (mode === "single") {
       singleCard?.classList.add("highlighted-section");
@@ -2050,7 +2093,7 @@
       batchCard?.classList.add("highlighted-section");
       batchCard?.classList.remove("dimmed-section");
       if (optRow) optRow.hidden = false;
-      setText(batchHint, "当前为主页“自适应闭环优化”模式：主页将调用 /api/v1/optimizations 引擎按轮次自动推荐、成对对比并退化回滚");
+      setText(batchHint, "每轮至少重复 3 组。正式选型每次需至少 100 个成功请求。GPU 对照会为每次实验重新加载模型。");
     } else {
       singleCard?.classList.remove("highlighted-section", "dimmed-section");
       batchCard?.classList.add("highlighted-section");
@@ -2079,6 +2122,7 @@
     setVal("#model-path", rc.model_path);
     setVal("#workload-path", rc.workload_path);
     setVal("#policy", rc.policy);
+    setVal("#gpu-policy", rc.gpu_policy || "gpu_lru");
     setVal("#trace-profile", rc.trace_profile);
     setVal("#gpu-kv-blocks", rc.gpu_kv_blocks);
     setVal("#cpu-kv-blocks", rc.cpu_kv_blocks);
@@ -2088,6 +2132,7 @@
     setVal("#warmup", rc.warmup);
     setVal("#sample-interval-ms", rc.sample_interval_ms);
     setVal("#seed", rc.seed);
+    if (qs("#batch-invariant")) qs("#batch-invariant").checked = rc.batch_invariant === true;
     setVal("#slo-ttft-ms", rc.slo_ttft_ms);
     setVal("#slo-e2e-ms", rc.slo_e2e_ms);
     setVal("#slo-tpot-ms", rc.slo_tpot_ms);
@@ -2103,7 +2148,9 @@
     if (opt.max_rounds != null) setVal("#opt-max-rounds", opt.max_rounds);
     if (Array.isArray(opt.budgets)) setVal("#opt-budgets", opt.budgets.join(","));
     if (opt.threshold != null) setVal("#opt-threshold", opt.threshold);
-    if (opt.strategy) setVal("#opt-strategy", opt.strategy);
+    const gpuOnly = opt.gpu_policies?.length && !opt.policies?.length;
+    if (opt.strategy) setVal("#opt-strategy", opt.live ? "live_multi" : gpuOnly ? "gpu_multi" : opt.strategy);
+    if (opt.gpu_policies?.length) setVal("#gpu-candidates", opt.gpu_policies.join(","));
   }
 
   async function saveWorkbenchPreset(redirectHome = false) {
@@ -2171,6 +2218,8 @@
     }
     fillSelect("#workload-path", env.workloads || [], "path", "name");
     fillSelect("#policy", strategies.strategies || ["baseline", "offload", "adaptive"], "id", "name");
+    fillSelect("#gpu-policy", strategies.gpu_strategies, "id", "name");
+    qs("#gpu-candidates").value = strategies.gpu_strategies.map((entry) => entry.id).join(",");
     qs("#policy")?.addEventListener("change", () => syncCpuBlocksState(true));
 
     if (modelInput && !(env.models || []).length && env.model_root_hint) {
@@ -2196,6 +2245,17 @@
     state.preset = preset;
     applyPresetToForm(preset);
     syncCpuBlocksState(false);
+    const syncGpuSearch = () => {
+      const mode = qs("#opt-strategy").value;
+      qs("#gpu-candidates-row").hidden = !["gpu_multi", "adaptive_multi"].includes(mode);
+      qs("#opt-budgets").disabled = ["gpu_multi", "live_multi"].includes(mode);
+    };
+    syncGpuSearch();
+    qs("#opt-strategy").addEventListener("change", () => {
+      syncGpuSearch();
+      const rounds = qs("#opt-max-rounds");
+      if (qs("#opt-strategy").value === "adaptive_multi" && rounds.value === "3") rounds.value = "6";
+    });
 
     qsa("#mode-switcher .seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -2249,6 +2309,14 @@
     qs("#batch-launch-btn")?.addEventListener("click", async () => {
       try {
         const base_config = collectRunFormConfig();
+        if (qs("#mode-switcher .seg-btn.active")?.dataset.mode === "long_auto_loop") {
+          const task = await apiJson("/api/v1/optimizations", {
+            method: "POST",
+            body: JSON.stringify({ config: base_config, options: collectOptimizationOptions() }),
+          });
+          setText("#batch-result", `已启动闭环任务 ${task.optimization_id}，可在实时监测主页查看或暂停。`);
+          return;
+        }
         const batch = collectBatchConfig();
         const comp = await apiJson("/api/v1/comparisons", {
           method: "POST",
@@ -2285,6 +2353,7 @@
             snapshot,
             current_config: {
               policy: cfg.policy,
+              gpu_policy: cfg.gpu_policy,
               gpu_kv_blocks: cfg.gpu_kv_blocks,
               cpu_kv_blocks: cfg.cpu_kv_blocks,
             },

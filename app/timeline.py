@@ -78,7 +78,9 @@ def build(out, start=None, end=None, limit=500, cursor=None):
             packet = receipt["payload"]
             if packet.get("synthetic") or packet.get("run_id") != out.name or packet.get("status") != "ok":
                 continue
-            if source == "ebpf" and packet["collector_id"] == "managed-scheduler-v1":
+            if source == "ebpf" and packet["collector_id"] in (
+                "managed-scheduler-v1", "managed-full-telemetry-v1", "managed-custom-v1"
+            ):
                 external_ebpf = True
             for row in packet["events"]:
                 try:
@@ -102,7 +104,7 @@ def build(out, start=None, end=None, limit=500, cursor=None):
             except (KeyError,TypeError,ValueError):
                 invalid += 1
     summary_path = out / "sched_summary.json"
-    if not external_ebpf and summary_path.exists():
+    if not external_ebpf and summary_path.exists() and (manifest.get("sources", {}).get("sched") or {}).get("status") != "failed":
         summary = json.loads(summary_path.read_text())
         anchor = {"wall_ns":summary.get("start_wall_ns"),"monotonic_ns":summary.get("start_monotonic_ns")}
         for row in records(out / "sched_events.jsonl"):

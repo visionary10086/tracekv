@@ -18,7 +18,7 @@ from app.provenance import DecisionInput, TraceProfile
 from app import integrations
 from contracts.platform import EbpfBatch, CacheBatch, StrategyRequest, StrategyAdvice
 from contracts.monitoring import MonitoringProfile
-from policy.interface import STRATEGIES, evaluate
+from policy.interface import GPU_STRATEGIES, STRATEGIES, evaluate
 from app.monitor import Monitor
 from policy.demo import recommend_policy
 
@@ -135,7 +135,8 @@ def integration_capabilities():
 
 @app.get("/api/v1/strategies", tags=["Cache strategy"])
 def strategies():
-    return {"interface_version": "1.0", "apply_modes": ["next_run"], "strategies": STRATEGIES}
+    return {"interface_version": "1.0", "apply_modes": ["next_run"], "strategies": STRATEGIES,
+            "gpu_strategies": GPU_STRATEGIES}
 
 
 @app.get("/api/v1/monitoring/strategies", tags=["KV monitoring"])
@@ -144,7 +145,8 @@ def monitoring_strategies():
     return catalog()
 
 
-@app.post("/api/v1/strategies/evaluate", tags=["Cache strategy"], response_model=StrategyAdvice)
+@app.post("/api/v1/strategies/evaluate", tags=["Cache strategy"], response_model=StrategyAdvice,
+          response_model_exclude_unset=True)
 def strategy_recommendation(request: StrategyRequest):
     try:
         from app.recommendations import register
@@ -256,27 +258,27 @@ async def stream_events(
     interval_ms: int = Query(1500, ge=300, le=10000),
     max_events: int | None = Query(None, ge=1, le=200),
 ):
+    def heartbeat():
+        samples = monitor.get_history()
+        active_run = next((r for r in jobs.list() if r.get("status") == "running"), {})
+        active_comp = next((c for c in comparisons.list() if c.get("status") == "running"), {})
+        active_opt = next((o for o in list_tasks(jobs.root) if o.get("status") == "running"), {})
+        return {
+            "type": "heartbeat",
+            "sample_count": len(samples),
+            "latest_sample": samples[-1] if samples else None,
+            "active_run_id": active_run.get("run_id"),
+            "active_run_phase": active_run.get("phase"),
+            "active_comparison_id": active_comp.get("comparison_id"),
+            "active_optimization_id": active_opt.get("optimization_id"),
+        }
+
     async def event_gen():
         sent = 0
         while True:
             if await request.is_disconnected():
                 break
-            samples = monitor.get_history()
-            runs_all = jobs.list()
-            comps_all = comparisons.list()
-            opts_all = list_tasks(jobs.root)
-            active_run = next((r for r in runs_all if r.get("status") == "running"), None)
-            active_comp = next((c for c in comps_all if c.get("status") == "running"), None)
-            active_opt = next((o for o in opts_all if o.get("status") == "running"), None)
-            payload = {
-                "type": "heartbeat",
-                "sample_count": len(samples),
-                "latest_sample": samples[-1] if samples else None,
-                "active_run_id": (active_run or {}).get("run_id"),
-                "active_run_phase": (active_run or {}).get("phase"),
-                "active_comparison_id": (active_comp or {}).get("comparison_id"),
-                "active_optimization_id": (active_opt or {}).get("optimization_id"),
-            }
+            payload = await asyncio.to_thread(heartbeat)
             yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
             sent += 1
             if max_events is not None and sent >= max_events:

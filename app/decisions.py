@@ -14,6 +14,7 @@ STRATEGY_NAMES = {item["id"]: item["name"] for item in STRATEGIES}
 
 CONFIG_FIELDS = (
     ("policy", "缓存策略"),
+    ("gpu_policy", "GPU 淘汰算法"),
     ("gpu_kv_blocks", "GPU KV 块预算"),
     ("cpu_kv_blocks", "CPU KV 块预算"),
     ("trace_profile", "采集档位"),
@@ -22,6 +23,7 @@ CONFIG_FIELDS = (
     ("warmup", "预热请求数"),
     ("max_tokens", "最大生成 token"),
     ("seed", "随机种子"),
+    ("batch_invariant", "确定性推理"),
     ("slo_ttft_ms", "TTFT SLO (ms)"),
     ("slo_e2e_ms", "E2E SLO (ms)"),
     ("slo_tpot_ms", "TPOT 估计 SLO (ms)"),
@@ -90,8 +92,9 @@ def build_config_diff(
     for field, label in CONFIG_FIELDS:
         if field not in baseline_config and field not in current_config:
             continue
-        before = baseline_config.get(field)
-        after = current_config.get(field)
+        default = "gpu_lru" if field == "gpu_policy" else None
+        before = baseline_config.get(field, default)
+        after = current_config.get(field, default)
         diffs.append({
             "field": field,
             "label": label,
@@ -311,7 +314,7 @@ def build_run_decision_record(
             decision_summary = assessment.get("reason") or "单次短负载不能证明策略收益，需多轮随机对照。"
             next_action = "run_comparison"
         apply_mode = "next_run"
-    elif diag_primary in CPU_CONTENTION_BOTTLENECKS and not next_patch:
+    elif diag_primary in CPU_CONTENTION_BOTTLENECKS:
         decision_code = "defer_for_cpu_contention"
         decision_label = "先做 CPU 竞争对照，暂缓调整缓存"
         decision_summary = "诊断证据指向 CPU 调度竞争或同步阻塞，建议先执行可控 CPU 竞争对照，暂缓更改 KV 缓存预算。"
@@ -372,7 +375,7 @@ def build_run_decision_record(
             "summary": decision_summary,
             "next_action": next_action,
             "apply_mode": apply_mode,
-            "recommended_next_config": next_patch or None,
+            "recommended_next_config": next_patch if decision_code.startswith("propose_") else None,
             "requires_comparison": True,
             "causality_established": False,
             "comparability_ok": comparability_ok,
@@ -390,7 +393,13 @@ def build_comparison_decision_record(
     base_cfg = cfg.get("base_config") or {}
     cells = summary.get("cells") or {}
     policies = cfg.get("policies") or sorted({c.get("policy") for c in cells.values() if c.get("policy")})
-    candidate_policy = "cpu_lru" if "cpu_lru" in policies else (policies[-1] if policies else "cpu_lru")
+    cpu_policies = [policy for policy in policies if policy in CPU_POLICIES]
+    eligible = [(key, cell) for key, cell in cells.items()
+                if cell.get("policy") in cpu_policies and cell.get("comparison_result") == "observed_improvement"
+                and cell.get("output_consistency") is True]
+    best_entry = max(eligible, key=lambda item: item[1].get("e2e_p95_improvement_pct") or 0, default=None)
+    candidate_policy = (best_entry[1]["policy"] if best_entry else
+                        cpu_policies[0] if cpu_policies else "gpu_only")
 
     baseline_eff = dict(base_cfg, policy="gpu_only", cpu_kv_blocks=0)
     candidate_eff = dict(
@@ -407,7 +416,7 @@ def build_comparison_decision_record(
         ((key, cell) for key, cell in candidate_cells if key == preferred_key),
         candidate_cells[0] if candidate_cells else (None, None),
     )
-    primary_key, primary_cell = primary_entry
+    primary_key, primary_cell = best_entry or primary_entry
 
     metric_changes: list[dict[str, Any]] = []
     for key, cell in candidate_cells:
@@ -512,6 +521,7 @@ def build_comparison_decision_record(
             "apply_mode": "next_run",
             "recommended_next_config": {
                 "policy": candidate_policy if decision_code == "adopt_candidate" else "gpu_only",
+                "gpu_policy": base_cfg.get("gpu_policy", "gpu_lru"),
                 "gpu_kv_blocks": base_cfg.get("gpu_kv_blocks"),
                 "cpu_kv_blocks": cfg.get("cpu_kv_blocks", 72) if decision_code == "adopt_candidate" else 0,
             } if base_cfg.get("gpu_kv_blocks") is not None else None,
@@ -692,7 +702,9 @@ def _norm_channel_state(raw: str | None, *, enabled: bool, is_running: bool) -> 
         return "running"
     if s in ("failed", "error"):
         return "warning"
-    if s in ("unavailable", "warning"):
+    if s == "warning":
+        return "warning"
+    if s == "unavailable":
         return "running" if is_running else "warning"
     if s in ("disabled", "off"):
         return "off"
@@ -711,17 +723,24 @@ def _build_collect_channels(
     any_sampling = any(p in ("sampling", "ebpf") for p in profiles)
     ebpf_enabled = "ebpf" in profiles
     srcs = sources or {}
-    ext_ebpf = bool(((telemetry or {}).get("sources") or {}).get("ebpf"))
+    ext = (telemetry or {}).get("sources", {}).get("ebpf") or {}
+    ext_ebpf = (ext.get("status") == "received" and (ext.get("event_count") or 0) > 0
+                and ext.get("collector_statuses") == ["ok"] and not ext.get("errors"))
 
     sched_raw = (srcs.get("sched") or {}).get("status")
-    if ebpf_enabled and ext_ebpf:
+    sched = srcs.get("sched") or {}
+    if sched_raw == "ok" and not sched.get("event_count"):
+        sched_raw = "unavailable"
+    if ebpf_enabled and ext_ebpf and sched_raw in (None, "unavailable"):
         sched_raw = "ok"
+    if sched.get("dropped_events") or ext.get("errors") or any(g.get("dropped_events") for g in ext.get("groups", [])):
+        sched_raw = "failed"
     ebpf_status = _norm_channel_state(sched_raw, enabled=ebpf_enabled, is_running=is_running)
 
     def _sampling_channel(key: str) -> str:
         raw = (srcs.get(key) or {}).get("status")
-        if raw is None and any_sampling and not srcs:
-            return "running" if is_running else "ok"
+        if raw == "ok" and (srcs[key].get("sample_count") == 0 or srcs[key].get("failed_sample_count")):
+            raw = "warning"
         return _norm_channel_state(raw, enabled=any_sampling, is_running=is_running)
 
     return {
@@ -730,6 +749,23 @@ def _build_collect_channels(
         "system": {"label": "主机 /proc", "status": _sampling_channel("system")},
         "kv": {"label": "vLLM /metrics", "status": _sampling_channel("kv")},
     }
+
+
+def _member_channels(members, profiles, running):
+    channels = _build_collect_channels(trace_profiles=profiles, is_running=running)
+    rows = [_build_collect_channels(trace_profiles=[m.get("trace_profile", "sampling")],
+                                    sources=m.get("source_status"), is_running=running)
+            for m in members if m.get("status") != "pending"]
+    for key, channel in channels.items():
+        states = {row[key]["status"] for row in rows} - {"off"}
+        if states:
+            channel["status"] = next(s for s in ("warning", "running", "ok") if s in states)
+    return channels
+
+
+def _collection_status(channels):
+    states = {channel["status"] for channel in channels.values()}
+    return next(s for s in ("warning", "running", "ok", "off") if s in states)
 
 
 def find_previous_completed_run(results_root: Path | str, run_id: str) -> Path | None:
@@ -869,7 +905,6 @@ def build_run_report_view(
             diff_mode = "previous_run"
             compared_baseline_run_id = base_manifest.get("run_id") or base_out.name
     eval_branch = _loop_eval_branch(decision.get("decision", ""))
-    collect_ok = trace_profile == "off" or any((v or {}).get("status") == "ok" for v in sources.values())
     recorded_reqs = manifest.get("recorded_requests", summary.get("requests", 0))
     planned_reqs = cfg.get("requests", 0)
     phase_labels = {
@@ -906,7 +941,7 @@ def build_run_report_view(
     else:
         loop_stages = {
             "collect": {
-                "status": "off" if trace_profile == "off" else ("ok" if collect_ok else "warning"),
+                "status": _collection_status(collect_channels),
                 "note": f"采集档位 {trace_profile}",
                 "channels": collect_channels,
             },
@@ -930,6 +965,8 @@ def build_run_report_view(
             "strategy_id": record.get("strategy_id"),
             "strategy_name": record.get("strategy_name"),
             "trace_profile": trace_profile,
+            "gpu_policy": cfg.get("gpu_policy", "gpu_lru"),
+            "gpu_cache": manifest.get("gpu_cache"),
             "gpu_kv_blocks": cfg.get("gpu_kv_blocks"),
             "cpu_kv_blocks": cfg.get("cpu_kv_blocks"),
             "successful_requests": summary.get("successful_requests"),
@@ -1011,10 +1048,10 @@ def build_comparison_report_view(comp_dir: Path | str) -> dict[str, Any] | None:
     is_running = manifest.get("status") in ("running", "external_running")
     running_member = next((m for m in manifest.get("members") or [] if m.get("status") == "running"), None)
     comp_traces = (manifest.get("config") or {}).get("trace_profiles") or ["sampling"]
-    comp_channels = _build_collect_channels(trace_profiles=comp_traces, is_running=is_running)
+    comp_channels = _member_channels([m for cell in cells.values() for m in cell.get("members", [])], comp_traces, is_running)
     loop_stages = {
         "collect": {
-            "status": "running" if is_running else "ok",
+            "status": _collection_status(comp_channels),
             "note": ", ".join(comp_traces),
             "channels": comp_channels,
         },
@@ -1047,6 +1084,7 @@ def build_comparison_report_view(comp_dir: Path | str) -> dict[str, Any] | None:
             "strategy_id": record.get("strategy_id"),
             "strategy_name": record.get("strategy_name"),
             "trace_profile": ", ".join((manifest.get("config") or {}).get("trace_profiles") or []),
+            "gpu_policy": ((manifest.get("config") or {}).get("base_config") or {}).get("gpu_policy", "gpu_lru"),
             "gpu_kv_blocks": ((manifest.get("config") or {}).get("base_config") or {}).get("gpu_kv_blocks"),
             "cpu_kv_blocks": (manifest.get("config") or {}).get("cpu_kv_blocks"),
             "successful_requests": total_succ,
@@ -1093,10 +1131,13 @@ def build_optimization_report_view(results_root: Path | str, task_id: str) -> di
     last_outcome = (last_round or {}).get("outcome") or ""
 
     opt_trace_profile = (state.get("best_config") or {}).get("trace_profile", "sampling")
-    opt_channels = _build_collect_channels(trace_profiles=[opt_trace_profile], is_running=is_running)
+    opt_channels = _member_channels(runs, [opt_trace_profile], is_running)
     if is_running:
         if last_round and last_outcome == "running":
             pairs = last_round.get("pairs") or []
+            candidate = last_round.get("candidate_config") or {}
+            candidate_note = (f"{candidate.get('gpu_policy', 'gpu_lru')} / {candidate['policy']}"
+                              if candidate.get("policy") else last_round.get("candidate_reason") or "自适应候选")
             completed_slots = sum(1 for p in pairs for role in p.get("order", []) if role in p)
             total_slots = sum(len(p.get("order", [])) for p in pairs)
             loop_stages = {
@@ -1106,7 +1147,7 @@ def build_optimization_report_view(results_root: Path | str, task_id: str) -> di
                     "channels": opt_channels,
                 },
                 "diagnose": {"status": "ok", "note": "已触发闭环推荐"},
-                "strategy": {"status": "ok", "note": (last_round.get("candidate_reason") or "自适应候选")},
+                "strategy": {"status": "ok", "note": candidate_note},
                 "controller": {"status": "running", "note": f"第 {current_round}/{max_rounds} 轮执行中"},
                 "evaluate": {"status": "pending", "note": "等待本轮成对结束"},
                 "report": {"status": "pending", "note": "运行中"},
@@ -1127,7 +1168,13 @@ def build_optimization_report_view(results_root: Path | str, task_id: str) -> di
             "next_action": "wait_completion",
         }
     else:
-        if last_outcome == "accept":
+        if opt_status_str != "completed" or (last_round and not last_round.get("evaluated", True)):
+            eval_st, dec_code, dec_label = "warning", "run_incomplete", state.get("stop_reason") or opt_status_str
+        elif (last_round or {}).get("reason") == "output_mismatch":
+            eval_st, dec_code, dec_label = "regression", "output_mismatch", "输出不一致，拒绝候选策略"
+        elif (last_round or {}).get("reason") == "no_gpu_eviction_observed":
+            eval_st, dec_code, dec_label = "insufficient_data", "insufficient_data", "对照中未触发 GPU 淘汰，保留基线"
+        elif last_outcome == "accept":
             eval_st = "accept"
             dec_code = "adopt_candidate"
             dec_label = "已采纳更优配置并更新最佳基线"
@@ -1146,7 +1193,7 @@ def build_optimization_report_view(results_root: Path | str, task_id: str) -> di
 
         report_file = hist_file.parent / "report.md"
         loop_stages = {
-            "collect": {"status": "ok" if runs else "warning", "note": f"共 {len(runs)} 次子实验", "channels": opt_channels},
+            "collect": {"status": _collection_status(opt_channels), "note": f"共 {len(runs)} 次子实验", "channels": opt_channels},
             "diagnose": {"status": "ok" if rounds else "warning", "note": f"完成 {current_round} 轮闭环"},
             "strategy": {"status": "proposed" if rounds else "keep", "note": (state.get("options") or {}).get("strategy") or "adaptive_lru"},
             "controller": {"status": opt_status_str, "note": state.get("stop_reason") or f"{current_round}/{max_rounds} 轮"},
@@ -1157,7 +1204,8 @@ def build_optimization_report_view(results_root: Path | str, task_id: str) -> di
             "decision": dec_code,
             "label": dec_label,
             "summary": (last_round or {}).get("reason") or state.get("stop_reason") or f"闭环任务状态：{opt_status_str}",
-            "next_action": "resume" if opt_status_str in ("paused", "interrupted") else "review_report",
+            "next_action": ("inspect_mismatch" if dec_code == "output_mismatch" else
+                            "resume" if opt_status_str in ("paused", "interrupted", "failed") else "review_report"),
         }
 
     best_cfg = state.get("best_config") or {}
@@ -1169,6 +1217,7 @@ def build_optimization_report_view(results_root: Path | str, task_id: str) -> di
             "status": opt_status_str,
             "strategy_id": (state.get("options") or {}).get("strategy") or "adaptive_lru",
             "strategy_name": strategy_display_name(best_cfg.get("policy")),
+            "gpu_policy": best_cfg.get("gpu_policy", "gpu_lru"),
             "trace_profile": best_cfg.get("trace_profile", "sampling"),
             "gpu_kv_blocks": best_cfg.get("gpu_kv_blocks"),
             "cpu_kv_blocks": best_cfg.get("cpu_kv_blocks"),
@@ -1197,7 +1246,7 @@ def build_recent_trend(
     """Build a baseline-indexed quantitative score trend across the most recent completed runs."""
     root = Path(results_root)
     capped = max(1, min(30, int(limit)))
-    allowed_groups = {"gpu_kv_blocks", "cpu_kv_blocks", "concurrency", "policy"}
+    allowed_groups = {"gpu_kv_blocks", "cpu_kv_blocks", "concurrency", "policy", "gpu_policy"}
     active_group_by = group_by if group_by in allowed_groups else None
     candidates: list[dict[str, Any]] = []
     excluded_reasons: dict[str, int] = {}
@@ -1232,6 +1281,7 @@ def build_recent_trend(
                 "run_id": manifest.get("run_id") or folder.name,
                 "created_at_utc": manifest.get("created_at_utc") or "",
                 "policy": cfg.get("policy") or "gpu_only",
+                "gpu_policy": cfg.get("gpu_policy", "gpu_lru"),
                 "strategy_name": strategy_display_name(cfg.get("policy")),
                 "trace_profile": cfg.get("trace_profile", "sampling"),
                 "gpu_kv_blocks": cfg.get("gpu_kv_blocks"),
@@ -1294,6 +1344,7 @@ def build_recent_trend(
             "created_at_utc": row["created_at_utc"],
             "short_label": f"#{idx} {row['policy']}",
             "policy": row["policy"],
+            "gpu_policy": row["gpu_policy"],
             "strategy_name": row["strategy_name"],
             "trace_profile": row["trace_profile"],
             "gpu_kv_blocks": row["gpu_kv_blocks"],
@@ -1379,6 +1430,7 @@ def load_launch_preset(results_root: Path | str) -> dict[str, Any]:
         "mode": "fixed_comparison",
         "run_config": {
             "policy": "gpu_only",
+            "gpu_policy": "gpu_lru",
             "requests": 6,
             "concurrency": 1,
             "warmup": 1,
@@ -1410,6 +1462,8 @@ def save_launch_preset(results_root: Path | str, payload: dict[str, Any]) -> dic
     opt_cfg = payload.get("optimization_options") or _default_optimization_options()
     if not isinstance(run_cfg, dict) or not isinstance(cmp_cfg, dict) or not isinstance(opt_cfg, dict):
         raise ValueError("run_config, comparison_config, and optimization_options must be JSON objects")
+    from app.optimization import Options
+    Options.model_validate(opt_cfg)
     preset = {
         "mode": mode,
         "updated_at_utc": utc_now(),

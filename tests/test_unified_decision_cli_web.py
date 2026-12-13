@@ -504,9 +504,11 @@ class UnifiedDecisionCliWebTests(unittest.TestCase):
 
         # Verify SchedulerSession defaults to telemetry_full.bt
         seen_scripts = []
+        seen_options = []
         started = threading.Event()
         def fake_collect(run_id, path, **kwargs):
             seen_scripts.append(kwargs.get("script_path"))
+            seen_options.append(kwargs)
             started.set()
             kwargs["stop_event"].wait(timeout=2)
             return CollectorResult(run_id, TimeAnchor(1000000000, 100), TimeAnchor(1000001000, 1100),
@@ -522,6 +524,10 @@ class UnifiedDecisionCliWebTests(unittest.TestCase):
             self.assertTrue(started.wait(timeout=2))
             session.stop()
         self.assertTrue(seen_scripts and str(seen_scripts[0]).endswith("telemetry_full.bt"))
+        self.assertTrue(seen_options[0]["target_only_output"])
+        self.assertEqual(session.state()["probes"], [
+            "scheduler", "cpu_runtime", "page_fault", "reclaim", "compaction", "futex",
+        ])
 
         # Verify analyze() fuses sched_events + sched_summary via correlator into bottleneck_diagnosis & decision_record
         cfg = validate_config({

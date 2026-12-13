@@ -1,7 +1,12 @@
 """Executable next-run recommendations, preserving GPU capacity and evidence."""
 from contracts.platform import StrategyRequest
 from contracts.schema import utc_now, validate_snapshot
-from contracts.cache import CPU_POLICIES
+from contracts.cache import CPU_POLICIES, GPU_POLICIES
+
+GPU_STRATEGIES = [
+    {"id": policy, "name": policy.replace("_", "-").upper(), "available": True}
+    for policy in GPU_POLICIES
+]
 
 STRATEGIES = [
     {"id": "gpu_only", "name": "GPU-only", "description": "KV 保留在 GPU；CPU 块预算为 0。", "available": True},
@@ -17,6 +22,8 @@ STRATEGIES += [
 def evaluate(request: StrategyRequest):
     snap = validate_snapshot(request.snapshot)
     current = request.current_config.model_dump()
+    if "gpu_policy" not in request.current_config.model_fields_set:
+        current.pop("gpu_policy")
     candidate = dict(current)
     memory = snap["system"].get("mem_available_mb")
     usage, hit = snap["kv"].get("usage_ratio"), snap["kv"].get("prefix_hit_ratio")

@@ -12,8 +12,8 @@ from contracts.schema import utc_now
 from contracts.cache import CPU_POLICIES
 from app.runtime import identity, alive
 from app.collectors import capability
-from app.provenance import build_decision, read_json
-from tools.run_experiment import validate_config, write_json, load_jsonl, analyze
+from app.provenance import build_decision, read_json, output_digest
+from tools.run_experiment import validate_config, write_json, analyze
 
 
 def validate_request(data):
@@ -41,8 +41,10 @@ def validate_request(data):
         raise ValueError("order_seed must be a nonnegative 32-bit integer")
     if isinstance(threshold,bool) or not isinstance(threshold,(int,float)) or not math.isfinite(threshold) or not 0<=threshold<=100:
         raise ValueError("effect_threshold_pct must be finite in [0,100]")
-    if "ebpf" in traces and not capability()["can_attempt"]:
-        raise ValueError("Requested eBPF profile unavailable: "+str(capability()["reason"]))
+    if "ebpf" in traces:
+        ebpf = capability()
+        if not ebpf["can_attempt"]:
+            raise ValueError("Requested eBPF profile unavailable: " + str(ebpf["reason"]))
     return dict(optimization_id=task,base_config=base,policies=policies,trace_profiles=traces,repetitions=repetitions,
                 cpu_kv_blocks=cpu,order_seed=seed,effect_threshold_pct=threshold)
 
@@ -54,7 +56,8 @@ def schedule(config):
         cells = list(itertools.product(config["policies"],config["trace_profiles"]))
         rng.shuffle(cells)
         for policy,trace in cells:
-            result.append({"repeat":repeat+1,"policy":policy,"trace_profile":trace,"status":"pending","run_id":None})
+            result.append({"repeat":repeat+1,"policy":policy,"trace_profile":trace,"status":"pending","run_id":None,
+                           "gpu_policy":config.get("base_config", {}).get("gpu_policy", "gpu_lru")})
     return result
 
 
@@ -69,14 +72,18 @@ def summarize_comparison(folder, result_root):
             out = Path(result_root)/member["run_id"]
             try:
                 run_manifest = json.loads((out/"manifest.json").read_text())
+                if run_manifest["config"].get("gpu_policy", "gpu_lru") != member.get("gpu_policy", "gpu_lru"):
+                    raise ValueError("Comparison GPU policy mismatch")
                 item["status"] = run_manifest["status"]
                 item["summary"] = json.loads((out/"request_summary.json").read_text()) if (out/"request_summary.json").exists() else None
                 item["source_status"] = run_manifest.get("sources",{})
                 item["identities"] = {k:run_manifest.get(k) for k in ("workload_sha256","config.json_sha256","tokenizer_config.json_sha256","model_weights_digest","model_revision","git_commit","git_worktree_dirty")}
-                records = load_jsonl(out/"requests.jsonl")
-                outputs[(member["repeat"],key)] = {(r.get("request_id"),r.get("case_id")):r.get("output_text") for r in records if r.get("success")}
+                if item["status"] == "completed" and item["summary"]:
+                    digest = output_digest(out / "requests.jsonl")
+                    if digest and digest[1] == run_manifest["config"]["requests"] == item["summary"]["successful_requests"]:
+                        outputs[(member["repeat"], key)] = digest
                 run_info.append(item)
-            except (OSError,ValueError) as exc:
+            except (OSError, ValueError, KeyError) as exc:
                 item["error"]=str(exc)
                 item["status"]="failed"
         if item["status"]=="completed":
@@ -108,15 +115,16 @@ def summarize_comparison(folder, result_root):
                 theirs=outputs.get((m["repeat"],"gpu_only/"+cell["trace_profile"]))
                 if ours is not None and theirs is not None:
                     consistency.append(bool(ours) and ours==theirs)
-            cell["output_consistency"]=all(consistency) if consistency else None
+            cell["output_consistency"] = (False if False in consistency else
+                                          True if consistency and len(consistency) == len(cell["members"]) else None)
             paired_complete=bool(baseline and cell["completed"]>=3 and baseline["completed"]>=3
                 and not cell["failed_or_interrupted"] and not baseline["failed_or_interrupted"]
                 and not cell["pending"] and not baseline["pending"])
-            enough=paired_complete and all(m.get("summary",{}).get("successful_requests",0)>=100 for m in cell["members"]+baseline["members"])
+            enough=paired_complete and all((m.get("summary") or {}).get("successful_requests",0)>=100 for m in cell["members"]+baseline["members"])
             if enough and cell["output_consistency"]:
                 ours=cell["descriptive_statistics"]["client_e2e_ms_p95"]["mean"]
                 theirs=baseline["descriptive_statistics"]["client_e2e_ms_p95"]["mean"]
-                gain=(theirs-ours)/theirs*100 if theirs else None
+                gain=(theirs-ours)/theirs*100 if theirs and ours is not None else None
                 cell["e2e_p95_improvement_pct"]=gain
                 threshold=manifest["config"]["effect_threshold_pct"]
                 if gain is not None:
@@ -155,7 +163,7 @@ def summarize_comparison(folder, result_root):
     source_sets["clean_worktree"]={"consistent":bool(run_info) and all(m["identities"].get("git_worktree_dirty") is False for m in run_info)}
     if any(not check["consistent"] for check in source_sets.values()):
         for cell in cells.values():
-            if cell["policy"] in CPU_POLICIES:
+            if cell["policy"] in CPU_POLICIES and cell["output_consistency"] is not False:
                 cell["comparison_result"]="incomparable_or_unverified_identity"
     decision_record=build_comparison_decision_record(manifest,summary)
     summary["decision_record"]=decision_record
@@ -259,12 +267,17 @@ class Comparisons:
         self.stop_event.set()
         return {"comparison_id":name,"status":"stopping"}
 
-    def get(self,name):
-        folder=self.resolve(name)
-        manifest=json.loads((folder/"manifest.json").read_text())
+    def _read_manifest(self, folder):
+        name = folder.name
+        manifest = read_json(folder / "manifest.json")
         if manifest["status"]=="running" and not (name==self.active_id and self.thread and self.thread.is_alive()):
             manifest["status"]="external_running" if alive(manifest.get("owner_identity")) else "interrupted"
             manifest["error"]="Controller ownership changed; member runs retain their individual process state."
+        return manifest
+
+    def get(self, name):
+        folder = self.resolve(name)
+        manifest = self._read_manifest(folder)
         result={"manifest":manifest, "decisions": {
             profile: f"/api/v1/comparisons/{name}/decisions/{profile}"
             for profile in ("off", "sampling", "ebpf")
@@ -286,6 +299,8 @@ class Comparisons:
         with self.lock:
             if path.exists():
                 saved = read_json(path)
+                if request and request.candidate_policy and request.candidate_policy != saved.get("candidate_policy", "cpu_lru"):
+                    raise ValueError("A decision already exists for a different policy")
                 if request and (saved["outcome"], saved["reason"]) != (request.outcome, request.reason):
                     raise ValueError("A different decision has already been recorded for this profile")
                 return saved
@@ -302,7 +317,10 @@ class Comparisons:
         found = []
         for path in sorted(self.root.iterdir(), reverse=True):
             if path.is_dir() and not path.is_symlink():
-                manifest = self.get(path.name)["manifest"]
+                try:
+                    manifest = self._read_manifest(self.resolve(path.name))
+                except (ValueError, OSError):
+                    continue
                 if optimization_id is None or manifest.get("optimization_id", path.name) == optimization_id:
                     found.append(manifest)
                     if len(found) == 100:

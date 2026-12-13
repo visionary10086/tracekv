@@ -100,7 +100,11 @@
               <select id="workload-path" class="glass-select"></select>
             </label>
             <label class="field-group">
-              <span class="field-label">默认策略 (policy)</span>
+              <span class="field-label">GPU 淘汰算法</span>
+              <select id="gpu-policy" class="glass-select"></select>
+            </label>
+            <label class="field-group">
+              <span class="field-label">CPU 卸载策略</span>
               <select id="policy" class="glass-select"></select>
             </label>
             <label class="field-group">
@@ -111,6 +115,7 @@
                 <option value="ebpf">ebpf（全栈 eBPF 内核 + 采样）</option>
               </select>
             </label>
+            <label><input type="checkbox" id="batch-invariant" /> 确定性推理（需要 Linux C 工具链）</label>
             <label class="field-group">
               <span class="field-label">GPU KV Blocks</span>
               <input id="gpu-kv-blocks" class="glass-input" type="number" value="64" min="1" max="100000">
@@ -212,7 +217,14 @@
             <span class="field-label">自动搜索策略 (strategy)</span>
             <select id="opt-strategy" class="glass-select">
               <option value="adaptive_lru" selected>adaptive_lru</option>
+              <option value="live_multi">CPU 算法热切换（固定当前 CPU 块数）</option>
+              <option value="gpu_multi">只比较 GPU 算法</option>
+              <option value="adaptive_multi">先比较 GPU，再优化 CPU</option>
             </select>
+          </label>
+          <label class="field-group" id="gpu-candidates-row" hidden>
+            <span class="field-label">GPU 候选顺序（逗号分隔）</span>
+            <input id="gpu-candidates" class="glass-input" type="text" autocomplete="off">
           </label>
         </div>
         <div id="batch-result" class="glass-inset" style="margin-top: 12px; font-size: 12.5px;">批次预设：将在主页启动后按固定轮次或持续优化执行。</div>

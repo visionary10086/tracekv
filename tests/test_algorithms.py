@@ -16,6 +16,17 @@ from policy.monitoring import evaluate
 
 
 class ReplacementTests(unittest.TestCase):
+    def test_switch_preserves_frequency_and_insertion_order(self):
+        p = ReplacementPolicy("lru")
+        for key in "ABC":
+            p.insert(key)
+        p.access(["A"])
+        p.access(["A"])
+        p.access(["B"])
+        self.assertEqual(p.switched("fifo").victims(set("ABC"), 1), ["A"])
+        self.assertEqual(p.switched("lru2").victims(set("ABC"), 2), ["C", "B"])
+        self.assertEqual(p.switched("lfu").entries["A"].frequency, 2)
+
     def test_fifo_keeps_insertion_order_and_lru_tracks_hits(self):
         for algorithm, expected in (("fifo", "A"), ("lru", "B"), ("lfu", "B")):
             with self.subTest(algorithm=algorithm):
@@ -184,7 +195,7 @@ class AlgorithmEntryPointTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         saved = json.loads((root / "evidence/20261206-algorithms.json").read_text())
         arms = {arm["policy"]: arm for arm in saved["arms"]}
-        self.assertEqual(set(arms), {"gpu_only", *CPU_POLICIES})
+        self.assertEqual(set(arms), {"gpu_only", "cpu_lru", "cpu_fifo", "cpu_lfu", "cpu_clock", "cpu_sieve", "cpu_random"})
         self.assertEqual(saved["verification"]["successful_requests"], 70)
         baseline = {(row["request_id"], row["case_id"]): row["output_sha256"] for row in arms["gpu_only"]["requests"]}
         for arm in arms.values():
@@ -250,6 +261,32 @@ class AlgorithmEntryPointTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("vllm"), "Native manager tests require the pinned vLLM environment")
 class NativeReplacementTests(unittest.TestCase):
+    def test_live_switch_preserves_blocks_and_rejects_busy_manager(self):
+        from tools.tracekv_offload import PolicyOffloadingManager
+        from vllm.v1.kv_offload.backends.cpu import CPUBackend
+        from tools.live_cache import serve_policy, switch
+        manager = PolicyOffloadingManager(CPUBackend(block_size=16, num_blocks=2), "lru")
+        keys = [b"A", b"B"]
+        manager.prepare_store(keys)
+        with self.assertRaises(BlockingIOError):
+            manager.switch_policy("fifo")
+        manager.complete_store(keys)
+        original = dict(manager.blocks)
+        manager.prepare_load(keys)
+        with self.assertRaises(BlockingIOError):
+            manager.switch_policy("clock")
+        manager.complete_load(keys)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "policy.sock")
+            serve_policy(path, manager)
+            for policy, algorithm in CPU_POLICIES.items():
+                self.assertEqual(switch(path, policy)["algorithm"], algorithm)
+                self.assertTrue(all(manager.blocks[k] is original[k] for k in keys))
+            ack = switch(path, "cpu_lru")
+            self.assertEqual(ack, switch(path, "cpu_lru") | {"previous": ack["previous"]})
+        manager.touch([b"A"])
+        self.assertEqual(manager.prepare_store([b"C"]).block_hashes_evicted, [b"B"])
+
     def test_pending_and_loading_blocks_are_protected_and_failed_store_rolls_back(self):
         from tools.tracekv_offload import PolicyOffloadingManager
         from vllm.v1.kv_offload.backends.cpu import CPUBackend

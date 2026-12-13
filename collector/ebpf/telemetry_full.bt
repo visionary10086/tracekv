@@ -9,7 +9,7 @@
  *   4. Synchronization: Thread Futex Mutex/Barrier Wait Stalls (FUTEX)
  *
  * Output formats (pipe-delimited):
- *   CLOCK|wall_ns=<realtime_ns>|mono_ns=<monotonic_ns>
+ *   Wall time is reconstructed from the collector's paired userspace clock anchor.
  *   HEADER|...
  *   SCHED|<switch_ns>|<wakeup_ns>|<tid>|<cpu>|<latency_ns>|<comm>
  *   RUNWAIT|<switch_ns>|<preempt_ns>|<tid>|<cpu>|<wait_ns>|<comm>
@@ -29,10 +29,15 @@
 #define TARGET_TGID 0
 #endif
 
+#ifndef TRACEKV_LOCAL_PIDS
+#define TRACEKV_LOCAL_PIDS 0
+#endif
+
 BEGIN
 {
-    printf("CLOCK|wall_ns=%llu|mono_ns=%llu\n",
-           (uint64)nsecs(realtime), (uint64)nsecs(monotonic));
+    if (TRACEKV_LOCAL_PIDS) {
+        @tracekv_pidns = (uint64)curtask->nsproxy->pid_ns_for_children;
+    }
     printf("HEADER|type|data\n");
     @matched = 0;
     @runwait_matched = 0;
@@ -55,6 +60,11 @@ tracepoint:sched:sched_wakeup
     if (args.comm == "bpftrace") {
         return;
     }
+    if (TRACEKV_LOCAL_PIDS) {
+        if (!@local_tid[args.pid]) {
+            return;
+        }
+    }
     if (@enqueue_ts[args.pid] == 0) {
         @enqueue_ts[args.pid] = nsecs(monotonic);
     } else {
@@ -66,6 +76,11 @@ tracepoint:sched:sched_wakeup_new
 {
     if (args.comm == "bpftrace") {
         return;
+    }
+    if (TRACEKV_LOCAL_PIDS) {
+        if (!@local_tid[args.pid]) {
+            return;
+        }
     }
     if (@enqueue_ts[args.pid] == 0) {
         @enqueue_ts[args.pid] = nsecs(monotonic);
@@ -85,7 +100,22 @@ tracepoint:sched:sched_switch
         return;
     }
 
-    $match_outgoing = (TARGET_TGID == 0) || (curtask->tgid == TARGET_TGID);
+    $scope_ok = 1;
+    $prev_tid = args.prev_pid;
+    $next_tid = args.next_pid;
+    if (TRACEKV_LOCAL_PIDS) {
+        $p = curtask->thread_pid;
+        $entry = (struct upid *)((uint64)$p + offsetof(struct pid, numbers) + sizeof(struct upid) * $p->level);
+        $prev_tid = (int32)0;
+        if (args.prev_pid && (uint64)$entry->ns == @tracekv_pidns && $scope_ok) {
+            $prev_tid = $entry->nr;
+            @local_tid[args.prev_pid] = $prev_tid;
+        } else {
+            delete(@local_tid[args.prev_pid]);
+        }
+        $next_tid = @local_tid[args.next_pid];
+    }
+    $match_outgoing = $prev_tid != 0 && ((TARGET_TGID == 0) || (curtask->tgid == TARGET_TGID));
     if ($match_outgoing) {
         /* Preempt-to-run record */
         if (args.prev_state == 0 && args.prev_pid != 0) {
@@ -99,12 +129,15 @@ tracepoint:sched:sched_switch
             $end_ts = nsecs(monotonic);
             $dur = $end_ts - $in_ts;
             printf("ONCPU|%llu|%d|%d|%llu|%s\n",
-                   $end_ts, args.prev_pid, cpu, $dur, args.prev_comm);
+                   $end_ts, $prev_tid, cpu, $dur, args.prev_comm);
             delete(@on_cpu_start[args.prev_pid]);
             @oncpu_matched++;
         }
     }
 
+    if (!$next_tid) {
+        return;
+    }
     if (args.next_pid != 0) {
         @on_cpu_start[args.next_pid] = nsecs(monotonic);
     }
@@ -115,7 +148,7 @@ tracepoint:sched:sched_switch
         $switch_ts = nsecs(monotonic);
         $latency = $switch_ts - $wakeup_ts;
         printf("SCHED|%llu|%llu|%d|%d|%llu|%s\n",
-               $switch_ts, $wakeup_ts, args.next_pid, cpu, $latency, args.next_comm);
+               $switch_ts, $wakeup_ts, $next_tid, cpu, $latency, args.next_comm);
         delete(@enqueue_ts[args.next_pid]);
         delete(@preempt_ts[args.next_pid]);
         @matched++;
@@ -126,7 +159,7 @@ tracepoint:sched:sched_switch
             $switch_ts = nsecs(monotonic);
             $wait = $switch_ts - $preempt_ts;
             printf("RUNWAIT|%llu|%llu|%d|%d|%llu|%s\n",
-                   $switch_ts, $preempt_ts, args.next_pid, cpu, $wait, args.next_comm);
+                   $switch_ts, $preempt_ts, $next_tid, cpu, $wait, args.next_comm);
             delete(@preempt_ts[args.next_pid]);
             @runwait_matched++;
         } else {
@@ -141,26 +174,46 @@ tracepoint:sched:sched_switch
 
 tracepoint:exceptions:page_fault_user
 {
-    if (comm == "bpftrace") {
+    $scope_ok = 1;
+    if (!$scope_ok || comm == "bpftrace") {
         return;
+    }
+    $event_tid = (int32)tid;
+    if (TRACEKV_LOCAL_PIDS) {
+        $p = curtask->thread_pid;
+        $entry = (struct upid *)((uint64)$p + offsetof(struct pid, numbers) + sizeof(struct upid) * $p->level);
+        if ((uint64)$entry->ns != @tracekv_pidns) {
+            return;
+        }
+        $event_tid = $entry->nr;
     }
     if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
         $now = nsecs(monotonic);
         printf("FAULT|%llu|%d|0x%lx|0x%lx|%lu|%s|user_page_fault\n",
-               $now, tid, args.address, args.ip, args.error_code, comm);
+               $now, $event_tid, args.address, args.ip, args.error_code, comm);
         @user_faults++;
     }
 }
 
 tracepoint:exceptions:page_fault_kernel
 {
-    if (comm == "bpftrace") {
+    $scope_ok = 1;
+    if (!$scope_ok || comm == "bpftrace") {
         return;
+    }
+    $event_tid = (int32)tid;
+    if (TRACEKV_LOCAL_PIDS) {
+        $p = curtask->thread_pid;
+        $entry = (struct upid *)((uint64)$p + offsetof(struct pid, numbers) + sizeof(struct upid) * $p->level);
+        if ((uint64)$entry->ns != @tracekv_pidns) {
+            return;
+        }
+        $event_tid = $entry->nr;
     }
     if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
         $now = nsecs(monotonic);
         printf("FAULT|%llu|%d|0x%lx|0x%lx|%lu|%s|kernel_page_fault\n",
-               $now, tid, args.address, args.ip, args.error_code, comm);
+               $now, $event_tid, args.address, args.ip, args.error_code, comm);
         @kernel_faults++;
     }
 }
@@ -169,8 +222,16 @@ tracepoint:exceptions:page_fault_kernel
 
 tracepoint:vmscan:mm_vmscan_direct_reclaim_begin
 {
-    if (comm == "bpftrace") {
+    $scope_ok = 1;
+    if (!$scope_ok || comm == "bpftrace") {
         return;
+    }
+    if (TRACEKV_LOCAL_PIDS) {
+        $p = curtask->thread_pid;
+        $entry = (struct upid *)((uint64)$p + offsetof(struct pid, numbers) + sizeof(struct upid) * $p->level);
+        if ((uint64)$entry->ns != @tracekv_pidns) {
+            return;
+        }
     }
     if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
         @reclaim_start[tid] = nsecs(monotonic);
@@ -179,8 +240,18 @@ tracepoint:vmscan:mm_vmscan_direct_reclaim_begin
 
 tracepoint:vmscan:mm_vmscan_direct_reclaim_end
 {
-    if (comm == "bpftrace") {
+    $scope_ok = 1;
+    if (!$scope_ok || comm == "bpftrace") {
         return;
+    }
+    $event_tid = (int32)tid;
+    if (TRACEKV_LOCAL_PIDS) {
+        $p = curtask->thread_pid;
+        $entry = (struct upid *)((uint64)$p + offsetof(struct pid, numbers) + sizeof(struct upid) * $p->level);
+        if ((uint64)$entry->ns != @tracekv_pidns) {
+            return;
+        }
+        $event_tid = $entry->nr;
     }
     if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
         $start = @reclaim_start[tid];
@@ -188,7 +259,7 @@ tracepoint:vmscan:mm_vmscan_direct_reclaim_end
             $end_ts = nsecs(monotonic);
             $dur = $end_ts - $start;
             printf("RECLAIM|%llu|%d|%llu|%d\n",
-                   $end_ts, tid, $dur, args.nr_reclaimed);
+                   $end_ts, $event_tid, $dur, args.nr_reclaimed);
             delete(@reclaim_start[tid]);
             @reclaim_matched++;
         }
@@ -197,8 +268,16 @@ tracepoint:vmscan:mm_vmscan_direct_reclaim_end
 
 tracepoint:compaction:mm_compaction_begin
 {
-    if (comm == "bpftrace") {
+    $scope_ok = 1;
+    if (!$scope_ok || comm == "bpftrace") {
         return;
+    }
+    if (TRACEKV_LOCAL_PIDS) {
+        $p = curtask->thread_pid;
+        $entry = (struct upid *)((uint64)$p + offsetof(struct pid, numbers) + sizeof(struct upid) * $p->level);
+        if ((uint64)$entry->ns != @tracekv_pidns) {
+            return;
+        }
     }
     if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
         @compact_start[tid] = nsecs(monotonic);
@@ -207,8 +286,18 @@ tracepoint:compaction:mm_compaction_begin
 
 tracepoint:compaction:mm_compaction_end
 {
-    if (comm == "bpftrace") {
+    $scope_ok = 1;
+    if (!$scope_ok || comm == "bpftrace") {
         return;
+    }
+    $event_tid = (int32)tid;
+    if (TRACEKV_LOCAL_PIDS) {
+        $p = curtask->thread_pid;
+        $entry = (struct upid *)((uint64)$p + offsetof(struct pid, numbers) + sizeof(struct upid) * $p->level);
+        if ((uint64)$entry->ns != @tracekv_pidns) {
+            return;
+        }
+        $event_tid = $entry->nr;
     }
     if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
         $start = @compact_start[tid];
@@ -216,7 +305,7 @@ tracepoint:compaction:mm_compaction_end
             $end_ts = nsecs(monotonic);
             $dur = $end_ts - $start;
             printf("COMPACT|%llu|%d|%llu|%d\n",
-                   $end_ts, tid, $dur, args.status);
+                   $end_ts, $event_tid, $dur, args.status);
             delete(@compact_start[tid]);
             @compact_matched++;
         }
@@ -227,7 +316,20 @@ tracepoint:compaction:mm_compaction_end
 
 tracepoint:syscalls:sys_enter_futex
 {
-    if (comm == "bpftrace") {
+    $scope_ok = 1;
+    if (!$scope_ok || comm == "bpftrace") {
+        return;
+    }
+    if (TRACEKV_LOCAL_PIDS) {
+        $p = curtask->thread_pid;
+        $entry = (struct upid *)((uint64)$p + offsetof(struct pid, numbers) + sizeof(struct upid) * $p->level);
+        if ((uint64)$entry->ns != @tracekv_pidns) {
+            return;
+        }
+    }
+    // Mask out the PRIVATE and CLOCK_REALTIME flags. Wake operations do not wait.
+    $op = args.op & 127;
+    if ($op != 0 && $op != 6 && $op != 9 && $op != 11 && $op != 13) {
         return;
     }
     if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
@@ -237,8 +339,18 @@ tracepoint:syscalls:sys_enter_futex
 
 tracepoint:syscalls:sys_exit_futex
 {
-    if (comm == "bpftrace") {
+    $scope_ok = 1;
+    if (!$scope_ok || comm == "bpftrace") {
         return;
+    }
+    $event_tid = (int32)tid;
+    if (TRACEKV_LOCAL_PIDS) {
+        $p = curtask->thread_pid;
+        $entry = (struct upid *)((uint64)$p + offsetof(struct pid, numbers) + sizeof(struct upid) * $p->level);
+        if ((uint64)$entry->ns != @tracekv_pidns) {
+            return;
+        }
+        $event_tid = $entry->nr;
     }
     if (TARGET_TGID == 0 || curtask->tgid == TARGET_TGID) {
         $start = @futex_start[tid];
@@ -246,7 +358,7 @@ tracepoint:syscalls:sys_exit_futex
             $end_ts = nsecs(monotonic);
             $dur = $end_ts - $start;
             printf("FUTEX|%llu|%d|%llu|%ld|%s\n",
-                   $end_ts, tid, $dur, args.ret, comm);
+                   $end_ts, $event_tid, $dur, args.ret, comm);
             delete(@futex_start[tid]);
             @futex_matched++;
         }
@@ -257,6 +369,9 @@ tracepoint:syscalls:sys_exit_futex
 
 tracepoint:sched:sched_process_exit
 {
+    if (TRACEKV_LOCAL_PIDS) {
+        delete(@local_tid[args.pid]);
+    }
     if (@enqueue_ts[args.pid] != 0) {
         delete(@enqueue_ts[args.pid]);
         @exit_cleanup++;
@@ -285,6 +400,10 @@ tracepoint:sched:sched_process_exit
 
 END
 {
+    if (TRACEKV_LOCAL_PIDS) {
+        clear(@local_tid);
+        clear(@tracekv_pidns);
+    }
     printf("STAT|matched|%llu\n", @matched);
     printf("STAT|runwait_matched|%llu\n", @runwait_matched);
     printf("STAT|oncpu_matched|%llu\n", @oncpu_matched);

@@ -4,7 +4,17 @@ from dataclasses import dataclass
 import random
 
 
-ALGORITHMS = ("fifo", "lru", "lfu", "clock", "sieve", "random")
+from contracts.cache import CPU_POLICIES
+
+ALGORITHMS = tuple(CPU_POLICIES.values())
+
+
+def lru2(entry):
+    # Unreferenced and single-hit blocks leave before repeatedly loaded blocks.
+    return entry.previous_access, entry.last_access
+
+
+RANKERS = {"lfu": lambda entry: (entry.frequency, entry.last_access), "lru2": lru2}
 
 
 @dataclass
@@ -12,6 +22,8 @@ class Entry:
     frequency: int
     last_access: int
     visited: bool
+    inserted: int
+    previous_access: int = 0
 
 
 class ReplacementPolicy:
@@ -30,7 +42,7 @@ class ReplacementPolicy:
         if key in self.entries:
             return
         self.sequence += 1
-        self.entries[key] = Entry(0, self.sequence, self.algorithm == "clock")
+        self.entries[key] = Entry(0, self.sequence, self.algorithm == "clock", self.sequence)
         if self.algorithm == "clock" and self.free_slots:
             self.ring[self.free_slots.popleft()] = key
         elif self.algorithm in ("clock", "sieve"):
@@ -45,11 +57,29 @@ class ReplacementPolicy:
             entry = self.entries.get(key)
             if entry is None:
                 continue
+            if entry.frequency:
+                entry.previous_access = entry.last_access
             entry.frequency += 1
             entry.last_access = self.sequence
             entry.visited = True
             if self.algorithm == "lru":
                 self.entries.move_to_end(key)
+
+    def switched(self, algorithm):
+        """Build new eviction metadata before committing a change of policy."""
+        from dataclasses import replace
+        new = ReplacementPolicy(algorithm)
+        new.sequence = self.sequence
+        new.rng.setstate(self.rng.getstate())
+        order = sorted(self.entries, key=lambda key: self.entries[key].inserted)
+        if algorithm == "lru":
+            order.sort(key=lambda key: self.entries[key].last_access)
+        for key in order:
+            entry = self.entries[key]
+            new.entries[key] = replace(entry, visited=algorithm == "clock" or entry.frequency > 0)
+        if algorithm in ("clock", "sieve"):
+            new.ring = list(order)
+        return new
 
     def remove(self, key):
         if key not in self.entries:
@@ -75,10 +105,9 @@ class ReplacementPolicy:
             return None
         if self.algorithm in ("fifo", "lru"):
             return candidates[:count]
-        if self.algorithm == "lfu":
-            return sorted(candidates, key=lambda key: (
-                self.entries[key].frequency, self.entries[key].last_access
-            ))[:count]
+        if self.algorithm in RANKERS:
+            rank = RANKERS[self.algorithm]
+            return sorted(candidates, key=lambda key: rank(self.entries[key]))[:count]
         if self.algorithm == "random":
             return self.rng.sample(candidates, count)
         selected = []

@@ -45,6 +45,7 @@ def _cmd_runs(args) -> int:
         cfg = r.get("config") or {}
         print(
             f"{r.get('run_id')} | status={r.get('status')} | policy={cfg.get('policy')} "
+            f"| gpu_policy={cfg.get('gpu_policy', 'gpu_lru')} "
             f"| trace={cfg.get('trace_profile', 'sampling')} | requests={r.get('recorded_requests', 0)}/{cfg.get('requests', '?')}"
         )
     return 0
@@ -108,6 +109,7 @@ def _cmd_evaluate(args) -> int:
     cfg = manifest["config"]
     current_config = {
         "policy": cfg["policy"],
+        "gpu_policy": cfg.get("gpu_policy", "gpu_lru"),
         "gpu_kv_blocks": cfg["gpu_kv_blocks"],
         "cpu_kv_blocks": cfg["cpu_kv_blocks"],
     }

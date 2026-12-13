@@ -20,6 +20,7 @@ def correlate(out, manifest, monitoring):
     timeline = build(out, stamp(start), stamp(end), limit=maxsize)
     result["invalid_records"] = timeline["invalid_records"]
     bins = defaultdict(lambda: {"kernel": [], "cache": [], "requests": []})
+    target_windows = set()
     thresholds = monitoring["profile"]["thresholds"]
     seen = set()
     for event in timeline["events"]:
@@ -28,9 +29,10 @@ def correlate(out, manifest, monitoring):
         result["source_counts"][source] = result["source_counts"].get(source, 0) + 1
         if source == "ebpf" and data.get("scope") == "target_threads":
             seen.add("target_ebpf")
+            target_windows.add(index)
             duration = number(data.get("value"))
             limit_ms = {"wakeup_to_run_latency": 5, "runnable_wait": 8,
-                        "direct_reclaim": 10, "compaction": 15}.get(metric)
+                        "direct_reclaim": 10, "compaction": 15, "blocked": 25}.get(metric)
             if limit_ms and duration is not None and duration >= limit_ms * 1_000_000:
                 bins[index]["kernel"].append({
                     "metric": metric, "value_ms": duration / 1_000_000, "threshold_ms": limit_ms,
@@ -57,14 +59,16 @@ def correlate(out, manifest, monitoring):
             ttft = number(data.get("ttft_ms"))
             if ttft is None or ttft < 0:
                 continue
-            seen.add("ttft")
             first_token = min(end, event["epoch_s"] + ttft / 1000)
             if first_token < start:
                 continue
+            seen.add("ttft")
             last = math.floor((first_token - start) / width)
             for i in range(index, min(last + 1, math.ceil((end - start) / width))):
                 bins[i]["requests"].append({"request_id": data.get("request_id"), "ttft_ms": ttft})
     result["missing"] = sorted({"target_ebpf", "kv", "ttft"} - seen)
+    result["aligned_windows"] = sum(1 for i in target_windows
+                                    if bins[i]["cache"] and bins[i]["requests"])
     for index, evidence in sorted(bins.items()):
         if not evidence["kernel"] or not evidence["cache"]:
             continue

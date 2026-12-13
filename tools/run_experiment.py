@@ -24,7 +24,9 @@ from collector.correlator import diagnose_system_bottlenecks, generate_aligned_s
 from contracts.schema import utc_now
 from tools.results import results_root
 from contracts.monitoring import MonitoringProfile
-from contracts.cache import CPU_POLICIES
+from contracts.cache import CPU_POLICIES, GPU_POLICIES
+from policy.gpu import read_counters
+from policy.block_reuse import summarize as summarize_block_reuse
 from tools.benchmark import get_resource, load_cases, request_one, summarize
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,10 +61,10 @@ def validate_config(config):
         "served_name": "tracekv-model", "vllm_version": "0.11.2",
         "workload_path": "workloads/smoke.jsonl", "policy": "gpu_only",
         "requests": 6, "warmup": 1, "concurrency": 1, "max_tokens": 32,
-        "gpu_kv_blocks": 64, "cpu_kv_blocks": 0,
+        "gpu_policy": "gpu_lru", "gpu_kv_blocks": 64, "cpu_kv_blocks": 0,
         "max_model_len": 1024, "max_num_seqs": 4, "port": 8000, "sample_interval_ms": 1000,
         "timeout": 120, "startup_timeout": 600,
-        "trace_profile": "sampling", "seed": 0,
+        "trace_profile": "sampling", "seed": 0, "batch_invariant": False,
         "slo_ttft_ms": None, "slo_e2e_ms": None, "slo_tpot_ms": None,
         "monitoring_profile": {},
     }
@@ -80,6 +82,8 @@ def validate_config(config):
         val = cfg[key]
         if type(val) is not int or not lo <= val <= hi:
             raise ValueError(f"{key} must be an integer in [{lo}, {hi}]")
+    if type(cfg["batch_invariant"]) is not bool:
+        raise ValueError("batch_invariant must be a boolean")
     if cfg["trace_profile"] not in ("off", "sampling", "ebpf"):
         raise ValueError("trace_profile must be off, sampling or ebpf")
     if type(cfg["seed"]) is not int or not 0 <= cfg["seed"] <= 2147483647:
@@ -90,6 +94,8 @@ def validate_config(config):
             raise ValueError(key + " must be a positive finite number or null")
     if cfg["policy"] != "gpu_only" and cfg["policy"] not in CPU_POLICIES:
         raise ValueError("Unknown cache policy")
+    if cfg["gpu_policy"] not in GPU_POLICIES:
+        raise ValueError("Unknown GPU cache policy")
     if (cfg["policy"] == "gpu_only") != (cfg["cpu_kv_blocks"] == 0):
         raise ValueError("gpu_only requires zero CPU blocks; CPU cache policies require positive CPU blocks")
     for key in ("served_name", "vllm_version", "model_path", "workload_path"):
@@ -207,7 +213,8 @@ def analyze(out, monitoring_profile=None):
     sched_events_path = out / "sched_events.jsonl"
     sched_summary_path = out / "sched_summary.json"
     ebpf_aligned = []
-    if sched_events_path.is_file() and sched_summary_path.is_file():
+    sched_failed = manifest.get("sources", {}).get("sched", {}).get("status") == "failed"
+    if not sched_failed and sched_events_path.is_file() and sched_summary_path.is_file():
         bucket_sec = max(0.1, manifest["config"]["sample_interval_ms"] / 1000)
         ebpf_aligned = generate_aligned_snapshots(
             manifest["run_id"],
@@ -280,6 +287,10 @@ def analyze(out, monitoring_profile=None):
     from app.decisions import build_run_decision_record, write_decision_record
     assessment = assess(out, manifest, summary)
     analysis = {"run_id": manifest["run_id"], "status": manifest["status"],
+                "gpu_cache": manifest.get("gpu_cache"),
+                "block_reuse": summarize_block_reuse(out / "kv_block_events.jsonl",
+                    manifest.get("measurement_start_ns"), manifest.get("measurement_end_ns"),
+                    manifest["config"].get("cpu_kv_blocks")),
                 "summary": summary, "source_status": manifest.get("sources", {}),
                 "limitations": limits, "error": manifest.get("error"),
                 "telemetry": telemetry, "telemetry_revision": telemetry["revision"], "slo": slo,
@@ -307,6 +318,7 @@ def analyze(out, monitoring_profile=None):
     write_json(out / "summary.json", {
         "run_id": manifest["run_id"], "status": manifest["status"],
         "config": manifest["config"], "requests": summary,
+        "gpu_cache": manifest.get("gpu_cache"),
         "source_status": manifest.get("sources", {}),
         "diagnosis": diagnosis, "limitations": limits, "telemetry": telemetry,
         "stage_histograms": stage_summary, "recommendation_assessment": assessment,
@@ -317,7 +329,7 @@ def analyze(out, monitoring_profile=None):
     return analysis
 
 
-def execute(out, cfg):
+def execute(out, cfg, live=None):
     from tools.launch_vllm import loopback_host
     host = loopback_host()
     proxy_exceptions = os.environ.get("no_proxy", os.environ.get("NO_PROXY", ""))
@@ -326,7 +338,9 @@ def execute(out, cfg):
     manifest = json.loads((out / "manifest.json").read_text())
     manifest["loopback_host"] = host
     stop = threading.Event()
-    server = None
+    server = live["server"] if live else None
+    trace_dir = live["dir"] if live else out / "server"
+    offsets = {}
     collector = None
     lease = PortLease(cfg["port"])
     gpu_lease = PortLease("managed-gpu")
@@ -358,21 +372,26 @@ def execute(out, cfg):
     if not sampling_enabled:
         for source in ("gpu", "system", "kv", "sched"):
             manifest["sources"][source] = {"status": "disabled", "error": "Disabled by trace_profile=off"}
-    manifest["instrumentation_note"] = "Profile controls platform GPU/system/vLLM sampling and optional eBPF; request logging and CPU offload event hooks are common to all profiles."
+    elif cfg["trace_profile"] == "sampling":
+        manifest["sources"]["sched"] = {"status": "disabled", "error": "eBPF not requested in sampling profile"}
+    manifest["instrumentation_note"] = "Profile controls platform GPU/system/vLLM sampling and optional eBPF; request logging, GPU block counters and CPU offload hooks are common to all profiles."
     coverage = {}
     measurement_start = None
     log = None
     try:
-        lease.acquire(out.name)
-        gpu_lease.acquire(out.name)
-        if cfg["trace_profile"] == "ebpf" and not capability()["can_attempt"]:
-            raise RuntimeError("eBPF required: " + capability()["reason"])
+        if not live:
+            lease.acquire(out.name)
+            gpu_lease.acquire(out.name)
+        if cfg["trace_profile"] == "ebpf":
+            ebpf = capability()
+            if not ebpf["can_attempt"]:
+                raise RuntimeError("eBPF required: " + str(ebpf["reason"]))
         if stop.is_set():
             raise InterruptedError("Experiment cancelled before startup")
         if platform.system() != "Linux":
             raise RuntimeError("Managed inference experiments require Linux")
         with socket.socket() as probe:
-            if probe.connect_ex((host, cfg["port"])) == 0:
+            if server is None and probe.connect_ex((host, cfg["port"])) == 0:
                 raise RuntimeError("vLLM port occupied; this runner will not stop an existing server")
         cases = load_cases(Path(cfg["workload_path"]))
         manifest["workload_sha256"] = hashlib.sha256(Path(cfg["workload_path"]).read_bytes()).hexdigest()
@@ -383,7 +402,7 @@ def execute(out, cfg):
         version = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True)
         manifest["git_commit"] = version.stdout.strip() or None
         diff = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True)
-        manifest["git_worktree_dirty"] = bool(diff.stdout.strip())
+        manifest["git_worktree_dirty"] = bool(diff.stdout.strip()) if diff.returncode == 0 else None
         model = Path(cfg["model_path"])
         for filename in ("config.json", "tokenizer_config.json"):
             file = model / filename
@@ -405,6 +424,7 @@ def execute(out, cfg):
                    "--served-name", cfg["served_name"], "--port", str(cfg["port"]),
                    "--max-model-len", str(cfg["max_model_len"]), "--max-num-seqs", str(cfg["max_num_seqs"]),
                    "--num-gpu-blocks-override", str(cfg["gpu_kv_blocks"]), "--enforce-eager",
+                   "--gpu-policy", cfg["gpu_policy"],
                    "--out", str(out / "server")]
         if cfg["policy"] in CPU_POLICIES:
             command += ["--cpu-kv-blocks", str(cfg["cpu_kv_blocks"]),
@@ -413,18 +433,27 @@ def execute(out, cfg):
         manifest["server_command"] = command
         env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
                    VLLM_NO_USAGE_STATS="1", DO_NOT_TRACK="1", OMP_NUM_THREADS="4", TRACEKV_RUN_ID=out.name,
-                   TOKENIZERS_PARALLELISM="false")
+                   TOKENIZERS_PARALLELISM="false",
+                   VLLM_BATCH_INVARIANT="1" if cfg["batch_invariant"] else "0")
         log = (out / "logs/server-launcher.log").open("w")
-        cache_root = Path("/opt/tracekv/cache")
+        cache_root = Path(os.environ.get("TRACEKV_RUNTIME_CACHE_ROOT", "/opt/tracekv/cache"))
         if cache_root.is_dir():
             env.update(XDG_CACHE_HOME=str(cache_root), HF_HOME=str(cache_root / "huggingface"),
                        TRITON_CACHE_DIR=str(cache_root / "triton"), VLLM_CACHE_ROOT=str(cache_root / "vllm"),
                        CUDA_CACHE_PATH=str(cache_root / "cuda"))
         manifest["runtime_environment"] = {key: env[key] for key in (
-            "OMP_NUM_THREADS", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE",
+            "OMP_NUM_THREADS", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "VLLM_BATCH_INVARIANT",
             "XDG_CACHE_HOME", "HF_HOME", "TRITON_CACHE_DIR", "VLLM_CACHE_ROOT", "CUDA_CACHE_PATH") if key in env}
-        server = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
-                                  start_new_session=True, env=env)
+        env.pop("TRACEKV_POLICY_SOCKET", None)
+        if live:
+            env["TRACEKV_POLICY_SOCKET"] = live["socket"]
+            manifest["cache_preparation"] = "resident model, shared warm cache, cyclic warmup"
+            manifest["server_command"] = live.setdefault("command", command)
+        if server is None:
+            server = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
+                                      start_new_session=True, env=env)
+            if live:
+                live["server"] = server
         manifest["server_pid"] = server.pid
         manifest["server_identity"] = identity(server.pid)
         manifest["phase"] = "starting_server"
@@ -443,6 +472,20 @@ def execute(out, cfg):
                 if time.monotonic() >= deadline:
                     raise TimeoutError("vLLM startup timed out")
                 stop.wait(1)
+        receipt = json.loads((trace_dir / "gpu_policy.json").read_text(encoding="utf-8"))
+        if receipt["gpu_policy"] != cfg["gpu_policy"] or receipt["blocks"] != cfg["gpu_kv_blocks"]:
+            raise RuntimeError("vLLM GPU cache policy or block budget differs from the scheduled configuration")
+        manifest["gpu_cache"] = receipt
+        if live:
+            from tools.live_cache import switch
+            manifest["live_policy"] = switch(live["socket"], cfg["policy"])
+            for filename in ("kv_transfers.jsonl", "kv_cpu_occupancy.jsonl", "kv_block_events.jsonl"):
+                source = trace_dir / filename
+                offsets[filename] = source.stat().st_size if source.exists() else 0
+            append_json(out / "kv_cpu_occupancy.jsonl", dict(run_id=out.name, operation="window_start",
+                        monotonic_ns=time.monotonic_ns(), capacity_blocks=cfg["cpu_kv_blocks"],
+                        occupied_blocks=manifest["live_policy"]["occupied_blocks"], evicted_blocks=0,
+                        eviction_policy=manifest["live_policy"]["algorithm"]))
         manifest["phase"] = "warmup"
         write_json(out / "manifest.json", manifest)
         for i in range(cfg["warmup"]):
@@ -455,6 +498,7 @@ def execute(out, cfg):
 
         if cfg["trace_profile"] == "ebpf":
             collector = SchedulerSession(out, server.pid).start()
+            collector.wait_ready(stop)
             manifest["sources"]["sched"] = collector.state()
 
         def sample():
@@ -464,7 +508,7 @@ def execute(out, cfg):
                 append_json(out / filename, dict(value[domain], run_id=out.name, timestamp=value["timestamp"],
                                                 window_ms=value["window_ms"], source=value["sources"][domain]))
             for source, state in value["source_status"].items():
-                if source == "sched" and collector is not None:
+                if source == "sched":
                     continue
                 count = coverage.setdefault(source, {"sample_count": 0, "failed_sample_count": 0,
                     "first_sample_utc": None, "last_sample_utc": None})
@@ -478,8 +522,10 @@ def execute(out, cfg):
 
         if sampling_enabled:
             sample()  # counter baseline before the formal measurement
+        gpu_start = read_counters(trace_dir)
         manifest["measurement_started_at_utc"] = utc_now()
         measurement_start = time.monotonic()
+        manifest["measurement_start_ns"] = time.monotonic_ns()
         manifest["phase"] = "measuring"
         write_json(out / "manifest.json", manifest)
 
@@ -540,7 +586,10 @@ def execute(out, cfg):
                     except Exception:
                         pass
         manifest["measurement_finished_at_utc"] = utc_now()
+        manifest["measurement_end_ns"] = time.monotonic_ns()
         manifest["measurement_seconds"] = time.monotonic() - measurement_start
+        gpu_end = read_counters(trace_dir)
+        manifest["gpu_cache"].update({key: value - gpu_start[key] for key, value in gpu_end.items()})
         manifest["status"] = "completed" if all(r["success"] for r in records) else "failed"
         if manifest["status"] == "failed":
             manifest["error"] = "One or more requests failed"
@@ -568,19 +617,27 @@ def execute(out, cfg):
                 sample()
             except Exception as exc:
                 manifest["final_sample_error"] = str(exc)
-        # Normalize worker-owned event files after writers have stopped.
+        # A live session keeps the server and reads only this window.
         try:
-            stop_server(server)
+            if not live:
+                stop_server(server)
+            elif server and manifest["status"] == "completed":
+                ack = switch(live["socket"], cfg["policy"])
+                if ack["version"] != manifest["live_policy"]["version"]:
+                    raise RuntimeError("Policy changed during measurement")
         except Exception as exc:
             manifest.update(status="failed",error="Server cleanup failed: "+str(exc))
         if log:
             log.close()
-        for filename in ("kv_transfers.jsonl", "kv_cpu_occupancy.jsonl"):
-            source = out / "server" / filename
-            if source.exists():
+        for filename in ("kv_transfers.jsonl", "kv_cpu_occupancy.jsonl", "kv_block_events.jsonl"):
+            source = trace_dir / filename
+            if source.exists() and (not live or filename in offsets):
                 try:
-                    for item in load_jsonl(source):
-                        append_json(out / filename, dict(item, run_id=out.name))
+                    with source.open("rb") as stream:
+                        stream.seek(offsets.get(filename, 0))
+                        for line in stream:
+                            if line.strip():
+                                append_json(out / filename, dict(json.loads(line), run_id=out.name))
                 except (OSError,ValueError) as exc:
                     manifest["normalization_error"]=str(exc)
                     manifest["status"]="failed"
@@ -590,6 +647,10 @@ def execute(out, cfg):
         write_json(out / "manifest.json", manifest)
         try:
             analyze(out)
+        except Exception as exc:
+            manifest.update(status="failed", error=f"Analysis failed: {exc}")
+            write_json(out / "manifest.json", manifest)
+            raise
         finally:
             gpu_lease.release()
             lease.release()

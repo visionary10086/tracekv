@@ -1,0 +1,217 @@
+"""Replacement indexes for the vLLM V1 GPU prefix cache."""
+from collections import OrderedDict
+import heapq
+from struct import Struct
+
+
+COUNTERS = Struct("<QQQ")
+
+
+def read_counters(folder):
+    values = COUNTERS.unpack((folder / "gpu_counters.bin").read_bytes())
+    return dict(zip(("prefix_block_hits", "allocated_blocks", "evicted_blocks"), values))
+
+
+class LFU:
+    def __init__(self, capacity):
+        self.capacity = capacity
+        self.frequency = {}
+        self.available = {}
+        self.heap = []
+        self.sequence = 0
+
+    def hit(self, key):
+        self.frequency[key] = self.frequency.get(key, 0) + 1
+
+    def pin(self, key):
+        del self.available[key]
+
+    def release(self, key):
+        self.sequence += 1
+        entry = (self.frequency.get(key, 0), self.sequence, key)
+        self.available[key] = entry
+        heapq.heappush(self.heap, entry)
+        if len(self.heap) > 2 * self.capacity:
+            self.heap = list(self.available.values())
+            heapq.heapify(self.heap)
+
+    def victim(self):
+        while self.heap:
+            entry = heapq.heappop(self.heap)
+            key = entry[2]
+            if self.available.get(key) == entry:
+                del self.available[key]
+                self.frequency.pop(key, None)
+                return key
+        raise RuntimeError("No evictable LFU block")
+
+
+class Clock:
+    def __init__(self, capacity):
+        self.ring = OrderedDict()
+        self.pinned = set()
+
+    def hit(self, key):
+        self.ring[key] = True
+        self.pinned.add(key)
+
+    def pin(self, key):
+        self.pinned.add(key)
+
+    def release(self, key):
+        self.ring.setdefault(key, True)
+        self.pinned.discard(key)
+
+    def victim(self):
+        for _ in range(2 * len(self.ring)):
+            key, visited = self.ring.popitem(last=False)
+            if key in self.pinned:
+                self.ring[key] = visited
+            elif visited:
+                self.ring[key] = False
+            else:
+                return key
+        raise RuntimeError("No evictable CLOCK block")
+
+
+class SegmentedLRU:
+    def __init__(self, capacity):
+        self.limit = max(1, capacity * 4 // 5)
+        self.probation = OrderedDict()
+        self.protected = OrderedDict()
+        self.promote = set()
+
+    def hit(self, key):
+        self.promote.add(key)
+
+    def pin(self, key):
+        if key in self.protected:
+            del self.protected[key]
+        else:
+            del self.probation[key]
+
+    def release(self, key):
+        if key not in self.promote:
+            self.probation[key] = None
+            return
+        self.promote.remove(key)
+        self.protected[key] = None
+        if len(self.protected) > self.limit:
+            oldest, _ = self.protected.popitem(last=False)
+            self.probation[oldest] = None
+
+    def victim(self):
+        key, _ = (self.probation or self.protected).popitem(last=False)
+        return key
+
+
+INDEXES = {"gpu_lfu": LFU, "gpu_clock": Clock, "gpu_slru": SegmentedLRU}
+
+
+class GPUFreeQueue:
+    """Keep vLLM's free list authoritative and select only unreferenced blocks."""
+
+    def __init__(self, native, policy, capacity, publish):
+        self.native = native
+        self.policy = policy
+        self.capacity = capacity
+        self.publish = publish
+        self.hits = self.allocations = self.evictions = 0
+        self.reset()
+
+    def reset(self):
+        self.index = None if self.policy == "gpu_lru" else INDEXES[self.policy](self.capacity)
+        self.empty = OrderedDict()
+        self.cached = {}
+        if self.index:
+            self._track(self.native.get_all_free_blocks())
+
+    @property
+    def num_free_blocks(self):
+        return self.native.num_free_blocks
+
+    def get_all_free_blocks(self):
+        return self.native.get_all_free_blocks()
+
+    def _track(self, blocks):
+        for block in blocks:
+            key = block.block_id
+            if block.block_hash is None:
+                self.empty[key] = block
+            else:
+                self.cached[key] = block
+                self.index.release(key)
+
+    def append_n(self, blocks):
+        self.native.append_n(blocks)
+        if self.index:
+            self._track(blocks)
+
+    def append(self, block):
+        self.append_n([block])
+
+    def remove(self, block):
+        self.native.remove(block)
+        if self.index:
+            key = block.block_id
+            if key in self.cached:
+                del self.cached[key]
+                self.index.pin(key)
+            else:
+                del self.empty[key]
+
+    def record_hits(self, groups):
+        for group in groups:
+            for block in group:
+                if not block.is_null and block.block_hash is not None:
+                    self.hits += 1
+                    if self.index:
+                        self.index.hit(block.block_id)
+        self.publish(self.hits, self.allocations, self.evictions)
+
+    def _take_free(self):
+        if self.empty:
+            _, block = self.empty.popitem(last=False)
+        else:
+            block = self.cached.pop(self.index.victim())
+        if block.ref_cnt or block.is_null:
+            raise RuntimeError("GPU replacement index selected an unavailable block")
+        self.native.remove(block)
+        return block
+
+    def popleft_n(self, n):
+        if not 0 <= n <= self.num_free_blocks:
+            raise ValueError("Invalid GPU block allocation")
+        if self.index:
+            blocks = [self._take_free() for _ in range(n)]
+        else:
+            blocks = self.native.popleft_n(n)
+        self.allocations += len(blocks)
+        self.evictions += sum(block.block_hash is not None for block in blocks)
+        self.publish(self.hits, self.allocations, self.evictions)
+        return blocks
+
+    def popleft(self):
+        return self.popleft_n(1)[0]
+
+
+def install_queue(pool, policy, publish):
+    if not pool.enable_caching:
+        raise RuntimeError("GPU policies require vLLM prefix caching")
+    queue = GPUFreeQueue(pool.free_block_queue, policy, pool.num_gpu_blocks - 1, publish)
+    native_touch = pool.touch
+    native_reset = pool.reset_prefix_cache
+
+    def touch(blocks):
+        native_touch(blocks)
+        queue.record_hits(blocks)
+
+    def reset_prefix_cache():
+        if not native_reset():
+            return False
+        queue.reset()
+        return True
+
+    pool.free_block_queue = queue
+    pool.touch = touch
+    pool.reset_prefix_cache = reset_prefix_cache

@@ -5,12 +5,29 @@ from typing import Literal
 
 from pydantic import Field, field_validator
 
+from contracts.cache import CPU_POLICIES, CachePolicy
+from app.timeline import records
 from contracts.platform import Contract
 from contracts.schema import utc_now
 from policy.monitoring import epoch
 
 
+def output_digest(path):
+    outputs = {}
+    for row in records(path):
+        if not isinstance(row, dict) or row.get("success") is not True or not isinstance(row.get("output_text"), str) or not row["output_text"]:
+            return None
+        key = (row.get("request_id"), row.get("case_id"))
+        if type(key[0]) is not int or not isinstance(key[1], str) or key in outputs:
+            return None
+        outputs[key] = row["output_text"]
+    if not outputs or {key[0] for key in outputs} != set(range(len(outputs))):
+        return None
+    return hashlib.sha256(json.dumps(sorted(outputs.items()), ensure_ascii=False).encode()).hexdigest(), len(outputs)
+
+
 class DecisionInput(Contract):
+    candidate_policy: CachePolicy | None = None
     outcome: Literal["accept", "rollback"]
     reason: str = Field(min_length=1, max_length=2000)
 
@@ -52,8 +69,17 @@ def diagnosis_record(manifest, monitoring, system, samples):
     rules = {item["id"]: item for item in monitoring["findings"]}
     for item in rules.values():
         members = item.get("rules", [item["id"]])
-        checks = [dict(check, rule_id=member, source=metric_source(check["metric"]))
-                  for member in members for check in rules[member]["conditions"]]
+        checks = []
+        for member in members:
+            rule = rules[member]
+            if "series" in rule:
+                series = rule["series"]
+                source = {"ttft_ms": "requests.jsonl", "reload_ms": "kv_transfers.jsonl"}.get(series, "snapshots.jsonl")
+                checks.append({"rule_id": member, "metric": series, "source": source,
+                               "status": rule["status"], "observations": rule})
+            else:
+                checks.extend(dict(check, rule_id=member, source=metric_source(check["metric"]))
+                              for check in rule.get("conditions", []))
         missing = {c["metric"] for c in checks if c["status"] == "insufficient_data"}
         for member in members:
             if member in ("prefix_reuse", "cache_churn") and rules[member]["status"] == "insufficient_data":
@@ -86,6 +112,7 @@ def snapshot_run(jobs, comparison_id, member, optimization_id=None):
     if (manifest.get("run_id") != folder.name or manifest.get("comparison_id") != comparison_id
             or (optimization_id is not None and manifest.get("optimization_id") != optimization_id)
             or config.get("policy") != member["policy"] or config.get("trace_profile") != member["trace_profile"]
+            or ("gpu_policy" in member and config.get("gpu_policy", "gpu_lru") != member["gpu_policy"])
             or manifest.get("status") != "completed"):
         raise ValueError("Run identity, configuration or status does not match the comparison")
     diagnosis_path = folder / "diagnosis_record.json"
@@ -123,9 +150,22 @@ def build_decision(jobs, folder, profile, decision):
     if summary.get("status") != "completed" or summary.get("comparison_id") != folder.name:
         raise ValueError("Final comparison summary is required")
     pairs = {}
-    roles = {"gpu_only": "baseline", "cpu_lru": "candidate"}
+    available = {m["policy"] for m in manifest["members"]
+                 if m["trace_profile"] == profile and m["policy"] in CPU_POLICIES}
+    candidate = decision.candidate_policy
+    if candidate is None and len(available) == 1:
+        candidate = next(iter(available))
+    if candidate not in available:
+        raise ValueError("Specify candidate_policy from the CPU policies in this profile")
+    cell = summary.get("cells", {}).get(f"{candidate}/{profile}")
+    if not cell:
+        raise ValueError("Missing candidate evidence")
+    if decision.outcome == "accept" and (cell.get("comparison_result") != "observed_improvement"
+                                         or cell.get("output_consistency") is not True):
+        raise ValueError("Acceptance requires verified improvement and identical outputs")
+    roles = {"gpu_only": "baseline", candidate: "candidate"}
     for member in manifest["members"]:
-        if member["trace_profile"] != profile:
+        if member["trace_profile"] != profile or member["policy"] not in roles:
             continue
         pair = pairs.setdefault(member["repeat"], {})
         role = roles[member["policy"]]
@@ -140,11 +180,15 @@ def build_decision(jobs, folder, profile, decision):
         changes = {key: {"baseline": before.get(key), "candidate": after.get(key)}
                    for key in sorted(before.keys() | after.keys())
                    if key not in before or key not in after or before[key] != after[key]}
+        if decision.outcome == "accept":
+            digests = [output_digest(jobs.resolve(run["run_id"]) / "requests.jsonl") for run in pair.values()]
+            if not digests[0] or digests[0] != digests[1] or digests[0][1] != before["requests"]:
+                raise ValueError("Missing or changed paired outputs")
         rounds.append(dict(pair, repeat=repeat, config_diff=changes))
     return {"schema_version": 1, "decision_id": f"{folder.name}/{profile}",
             "optimization_id": manifest.get("optimization_id", folder.name),
             "comparison_id": folder.name, "trace_profile": profile, "recorded_at_utc": utc_now(),
             "origin": "manual", **decision.model_dump(),
             "selected_role": "candidate" if decision.outcome == "accept" else "baseline",
-            "comparison_result": summary["cells"][f"cpu_lru/{profile}"]["comparison_result"],
+            "candidate_policy": candidate, "comparison_result": cell["comparison_result"],
             "evaluation_rule": summary["evaluation_rule"], "rounds": rounds}

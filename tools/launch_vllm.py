@@ -39,6 +39,9 @@ def cpu_lru_config(cpu_blocks, output, eviction_policy="lru", seed=0):
 
 
 def main():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from policy.replacement import ALGORITHMS
+    from contracts.cache import GPU_POLICIES
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, help="Local model directory or explicit Hugging Face model ID")
     parser.add_argument("--revision", help="Pin a remote model to its commit SHA")
@@ -49,8 +52,9 @@ def main():
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.65)
     parser.add_argument("--max-num-seqs", type=int, default=4)
     parser.add_argument("--num-gpu-blocks-override", type=int, help="Fix the GPU KV block budget for an experiment")
+    parser.add_argument("--gpu-policy", choices=GPU_POLICIES, help="GPU prefix cache replacement policy")
     parser.add_argument("--cpu-kv-blocks", type=int, help="Enable traced CPU KV offloading with this LRU block budget")
-    parser.add_argument("--cpu-eviction-policy", choices=("fifo", "lru", "lfu", "clock", "sieve", "random"), default="lru")
+    parser.add_argument("--cpu-eviction-policy", choices=ALGORITHMS, default="lru")
     parser.add_argument("--cache-policy-seed", type=int, default=0)
     parser.add_argument("--enforce-eager", action="store_true", help="Avoid CUDA graph capture for initial low-memory checks")
     parser.add_argument("--out", required=True, type=Path)
@@ -65,6 +69,8 @@ def main():
         parser.error("KV block budgets must be positive")
     if args.cpu_kv_blocks is not None and args.expected_version != "0.11.2":
         parser.error("Traced CPU LRU requires vLLM 0.11.2")
+    if args.gpu_policy and args.expected_version != "0.11.2":
+        parser.error("GPU cache policies require vLLM 0.11.2")
     if args.cpu_kv_blocks is None and args.cpu_eviction_policy != "lru":
         parser.error("--cpu-eviction-policy requires --cpu-kv-blocks")
     if not 0 <= args.cache_policy_seed <= 2147483647:
@@ -88,16 +94,21 @@ def main():
         command += ["--num-gpu-blocks-override", str(args.num_gpu_blocks_override)]
     env = None
     if args.cpu_kv_blocks is not None:
-        command += ["--enable-prefix-caching", "--kv-transfer-config",
+        command += ["--kv-transfer-config",
                     json.dumps(cpu_lru_config(args.cpu_kv_blocks, args.out, args.cpu_eviction_policy, args.cache_policy_seed))]
+    if args.cpu_kv_blocks is not None or args.gpu_policy:
+        command += ["--enable-prefix-caching"]
         env = os.environ.copy()
         python_paths = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
         if env.get("PYTHONPATH"):
             python_paths.append(env["PYTHONPATH"])
         env["PYTHONPATH"] = os.pathsep.join(python_paths)
+    if args.gpu_policy:
+        command += ["--scheduler-cls", "tracekv_gpu.TraceKVGPUScheduler", "--no-async-scheduling"]
+        env.update(TRACEKV_GPU_POLICY=args.gpu_policy, TRACEKV_GPU_TRACE_DIR=str(args.out.resolve()))
     args.out.mkdir(parents=True, exist_ok=False)
     manifest = {"started_at_utc": datetime.now(timezone.utc).isoformat(),
-                "vllm_version": version, "python": sys.version, "command": command,
+                "vllm_version": version, "python": sys.version, "command": command, "gpu_policy": args.gpu_policy,
                 "note": "Conservative smoke-test settings, not a performance-optimized configuration. "
                         "For a local model, separately record its source revision/checksums."}
     (args.out / "server_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")

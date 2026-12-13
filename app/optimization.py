@@ -15,9 +15,9 @@ from uuid import uuid4
 from pydantic import Field, StrictInt, model_validator
 
 from app.jobs import Jobs
-from app.provenance import read_json, snapshot_run
+from app.provenance import output_digest, read_json, snapshot_run
 from app.runtime import alive, identity, signal_verified
-from app.timeline import records
+from contracts.cache import CPU_POLICIES, GPU_POLICIES, GpuPolicy
 from contracts.platform import Contract
 from contracts.schema import utc_now
 from policy.optimization import monitors, strategies
@@ -34,29 +34,40 @@ class Options(Contract):
     budgets: list[StrictInt] = Field(default_factory=lambda: [72, 96], min_length=1)
     threshold: float = Field(5, ge=0, le=100)
     strategy: str = "adaptive_lru"
+    live: bool = False
+    policies: list[str] = Field(default_factory=lambda: list(CPU_POLICIES))
+    gpu_policies: list[GpuPolicy] = Field(default_factory=list)
     monitors: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def search_defaults(cls, data):
+        if not isinstance(data, dict) or data.get("strategy") != "adaptive_multi" or data.get("live"):
+            return data
+        values = dict(data)
+        if "gpu_policies" in values:
+            values.setdefault("policies", [])
+        elif "policies" not in values:
+            values["gpu_policies"] = list(GPU_POLICIES)
+        if values.get("gpu_policies") and values.get("policies", CPU_POLICIES):
+            values.setdefault("max_rounds", 6)
+        return values
 
     @model_validator(mode="after")
     def validate_choices(self):
         if self.strategy not in strategies or set(self.monitors) - monitors.keys():
             raise ValueError("Unknown strategy or monitoring algorithm")
+        if len(set(self.policies)) != len(self.policies) or set(self.policies) - CPU_POLICIES.keys():
+            raise ValueError("Expected unique CPU cache policies")
+        if len(set(self.gpu_policies)) != len(self.gpu_policies):
+            raise ValueError("Expected unique GPU cache policies")
+        if self.gpu_policies and (self.live or self.strategy == "adaptive_lru"):
+            raise ValueError("GPU search requires a restartable multi-policy strategy")
+        if not self.policies and not self.gpu_policies:
+            raise ValueError("Select at least one GPU or CPU cache policy")
         if any(not 1 <= b <= 100000 for b in self.budgets):
             raise ValueError("CPU block budgets must be in 1..100000")
         return self
-
-
-def output_digest(path):
-    outputs = {}
-    for row in records(path):
-        if not row.get("success") or not isinstance(row.get("output_text"), str):
-            return None
-        key = (row.get("request_id"), row.get("case_id"))
-        if None in key or key in outputs:
-            return None
-        outputs[key] = row["output_text"]
-    if not outputs:
-        return None
-    return hashlib.sha256(json.dumps(sorted(outputs.items()), ensure_ascii=False).encode()).hexdigest(), len(outputs)
 
 
 @contextmanager
@@ -118,9 +129,14 @@ class Controller:
         self.runner = runner
         self.home = self.jobs.root / ".optimizations"
         self.thread = None
+        self.live = None
 
     def start(self, config, options, *, background=False):
         config = validate_config(config)
+        if options.live:
+            if config["policy"] not in CPU_POLICIES or options.strategy != "adaptive_multi":
+                raise ValueError("Live optimization requires a CPU cache and adaptive_multi")
+            options = options.model_copy(update={"budgets": [config["cpu_kv_blocks"]]})
         task = "opt-" + uuid4().hex
         self.path = self.home / task / "history.json"
         self.state = {"schema_version": 2, "optimization_id": task, "status": "created",
@@ -177,7 +193,11 @@ class Controller:
             raise ValueError("This history is viewable but has no compatible recovery checkpoint")
         if state["status"] not in ("paused", "interrupted", "failed"):
             raise RuntimeError("Only paused, failed or interrupted tasks can resume")
-        validate_config(state["best_config"])
+        state["best_config"] = validate_config(state["best_config"])
+        state["options"].setdefault("gpu_policies", [])
+        for step in state["rounds"]:
+            for role in ("baseline_config", "candidate_config"):
+                step[role].setdefault("gpu_policy", "gpu_lru")
         for run in state["runs"]:
             folder = self.jobs.resolve(run["run_id"])
             meta = read_json(folder / "manifest.json")
@@ -208,6 +228,13 @@ class Controller:
     def _launch(self, out):
         if self.runner:
             self.runner(out)
+            return
+        if self.options.live:
+            from tools.live_cache import LiveSession
+            if self.live is None:
+                self.live = LiveSession()
+            ack = self.live.measure(out, self.check)
+            self.state["runs"][-1]["live_policy"] = ack
             return
         with (out / "logs/runner.log").open("a") as log:
             proc = subprocess.Popen([sys.executable, "-m", "tools.run_experiment", "--run-dir", str(out)],
@@ -245,7 +272,8 @@ class Controller:
             if len(runs) >= self.options.max_runs:
                 raise StopTask("completed", "experiment_budget_reached")
             out, _ = create_run(cfg, self.jobs.root, origin="optimizer", optimization_id=task)
-            runs.append(dict(slot, run_id=out.name, policy=cfg["policy"], trace_profile=cfg["trace_profile"],
+            runs.append(dict(slot, run_id=out.name, policy=cfg["policy"], gpu_policy=cfg["gpu_policy"],
+                             trace_profile=cfg["trace_profile"],
                              started_at_utc=utc_now(), status="running"))
             self.save()
             try:
@@ -259,11 +287,12 @@ class Controller:
             finally:
                 runs[-1]["finished_at_utc"] = utc_now()
         snapshot = snapshot_run(self.jobs, None, runs[-1], optimization_id=task)
-        if snapshot["config"] != cfg:
+        if validate_config(snapshot["config"]) != cfg:
             raise ValueError("Recorded configuration differs from the scheduled configuration")
         digest = output_digest(out / "requests.jsonl")
         snapshot["output_digest"], snapshot["output_count"] = digest or (None, 0)
         analysis = read_json(out / "analysis.json")
+        snapshot["gpu_cache"] = analysis.get("gpu_cache")
         monitoring = analysis["kv_monitoring"]
         snapshot["host_available_mb_min"] = monitoring["metrics"]["host_available_mb_min"]["value"]
         snapshot["host_memory_floor_mb"] = monitoring["profile"]["thresholds"]["host_available_mb_low"]
@@ -271,6 +300,7 @@ class Controller:
         runs[-1]["checksums"] = {name: entry["sha256"] for name, entry in snapshot["artifacts"].items()
                                  if name in ("manifest.json", "requests.jsonl", "request_summary.json")}
         runs[-1]["checksums"]["analysis.json"] = hashlib.sha256((out / "analysis.json").read_bytes()).hexdigest()
+        runs[-1]["source_status"] = analysis.get("source_status", {})
         runs[-1]["status"] = "completed"
         return snapshot
 
@@ -278,13 +308,32 @@ class Controller:
         analysis = read_json(self.jobs.resolve(source["run_id"]) / "analysis.json")
         analysis["monitor_results"] = deepcopy(source["monitor_results"])
         best = self.state["best_config"]
+        rounds = self.state["rounds"]
+        tried = [self.state["initial"]["config"], *(step["candidate_config"] for step in rounds)]
+        gpu_policy = best["gpu_policy"]
+        analysis["search"] = {
+            "live": self.options.live,
+            "policies": list(self.options.policies),
+            "gpu_policies": list(self.options.gpu_policies),
+            "tested_gpu": {cfg.get("gpu_policy", "gpu_lru") for cfg in tried},
+            "tested": {(cfg["policy"], cfg["cpu_kv_blocks"]) for cfg in tried
+                       if cfg.get("gpu_policy", "gpu_lru") == gpu_policy},
+            "mismatched": {step["candidate_config"]["policy"] for step in rounds
+                           if step.get("reason") == "output_mismatch"
+                           and step["candidate_config"]["gpu_policy"] == gpu_policy},
+        }
         candidate, reason = self.policy.propose(deepcopy(best), analysis, list(self.options.budgets))
         if candidate is None:
             raise StopTask("completed", reason)
         candidate = validate_config(dict(best, **candidate))
+        if self.options.live and (candidate["policy"] not in CPU_POLICIES or
+                                  any(candidate[k] != best[k] for k in best if k != "policy")):
+            raise ValueError("Only CPU eviction policy can change in a live session")
         changes = {k: {"baseline": best[k], "candidate": v} for k, v in candidate.items() if best[k] != v}
-        if changes.keys() - {"policy", "gpu_kv_blocks", "cpu_kv_blocks"}:
+        if changes.keys() - {"policy", "gpu_policy", "gpu_kv_blocks", "cpu_kv_blocks"}:
             raise ValueError("Candidate changed non-cache settings")
+        if "gpu_policy" in changes and (len(changes) != 1 or candidate["gpu_policy"] not in self.options.gpu_policies):
+            raise ValueError("GPU trials must change only the selected GPU policy")
         if ("cpu_kv_blocks" in changes and candidate["cpu_kv_blocks"]
                 and candidate["cpu_kv_blocks"] not in self.options.budgets):
             raise ValueError("Candidate exceeds allowed CPU budgets")
@@ -298,6 +347,8 @@ class Controller:
                 "baseline_config": best, "candidate_config": candidate, "config_diff": changes,
                 "pairs": pairs, "outcome": "running"}
         self.state["rounds"].append(step)
+        if "gpu_policy" not in changes and analysis.get("block_reuse"):
+            step["block_reuse"] = analysis["block_reuse"]
         self.save()
         return step
 
@@ -311,28 +362,44 @@ class Controller:
         rounds = state["rounds"]
         while True:
             self.check()
-            if rounds and rounds[-1].get("outcome") != "accept":
+            if rounds and not rounds[-1].get("evaluated") and rounds[-1].get("outcome") != "accept":
                 step = rounds[-1]
                 step.update(outcome="running")
                 step.pop("reason", None)
             else:
                 if len(rounds) >= self.options.max_rounds:
                     raise StopTask("completed", "round_budget_reached")
-                source = rounds[-1]["pairs"][-1]["candidate"] if rounds else state["initial"]
+                source = state["initial"]
+                if rounds:
+                    previous = rounds[-1]
+                    role = "candidate" if previous["outcome"] == "accept" else "baseline"
+                    source = previous["pairs"][-1][role]
                 step = self.propose(source)
             for pair in step["pairs"]:
                 for role in pair["order"]:
                     if role not in pair:
-                        pair[role] = self.measure(step[role + "_config"], role, step["round"], pair["repeat"])
+                        pair[role] = self.measure(validate_config(step[role + "_config"]), role, step["round"], pair["repeat"])
                         self.save()
+                        if self.live and (not pair[role]["output_digest"] or
+                                          pair[role]["output_digest"] != state["initial"]["output_digest"]):
+                            from tools.live_cache import switch
+                            step.update(outcome="inconclusive", reason="output_mismatch", evaluated=True,
+                                        applied=switch(self.live.path, state["best_config"]["policy"]))
+                            raise StopTask("completed", "output_mismatch")
             self.check()
             decision, reason, gains = self.policy.evaluate(deepcopy(step["pairs"]), self.options.threshold)
             if decision not in ("accept", "rollback", "inconclusive", "stop"):
                 raise ValueError("Unknown strategy decision")
-            step.update(outcome=decision, reason=reason, paired_ttft_p95_gain_pct=gains)
-            if decision != "accept":
+            if self.live:
+                from tools.live_cache import switch
+                selected = step["candidate_config"] if decision == "accept" else state["best_config"]
+                step["applied"] = switch(self.live.path, selected["policy"])
+            step.update(outcome=decision, reason=reason, paired_ttft_p95_gain_pct=gains, evaluated=True)
+            if decision == "accept":
+                state["best_config"] = step["candidate_config"]
+            elif not (self.policy.continue_on_rejection and
+                      (decision == "rollback" or reason == "output_mismatch")):
                 raise StopTask("completed", reason)
-            state["best_config"] = step["candidate_config"]
             self.save()
 
     def _run(self, lease, background):
@@ -348,6 +415,9 @@ class Controller:
                     raise
                 logging.exception("Optimization failed")
             finally:
+                if self.live:
+                    self.live.close()
+                    self.live = None
                 with locked(self.path.parent):
                     state = self.state
                     if (self.path.parent / "cancel.flag").exists():

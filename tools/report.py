@@ -17,13 +17,16 @@ def cross_layer_lines(cross):
     lines = ["", "## 跨层诊断", "", "- 状态 " + cross["status"],
              "- 缺失证据 " + (", ".join(cross["missing"]) or "无"),
              "- 同一时间窗内的观测需要受控对照验证。"]
+    if "aligned_windows" in cross:
+        lines.append(f"- 同时观测到目标线程事件、KV 指标和请求等待首 token 的时间窗数 {cross['aligned_windows']}。")
     for finding in cross["findings"]:
         evidence = finding["evidence"]
         kernel = max(evidence["kernel"], key=lambda row: row["value_ms"])
         metrics = ", ".join(sorted({row["metric"] for row in evidence["cache"]}))
+        requests = ", ".join(f"{row['request_id']} ({row['ttft_ms']:.1f} ms)" for row in evidence["requests"])
         lines.append(f"- {finding['window_start_utc']} 至 {finding['window_end_utc']} "
                      f"线程 {kernel['tid']} 的 {kernel['metric']} 峰值 {kernel['value_ms']:.2f} ms，"
-                     f"同窗 KV 指标 {metrics}，首 token 等待区间涉及 {len(evidence['requests'])} 个请求。")
+                     f"同窗 KV 指标 {metrics}，重叠请求及首 token 延迟 {requests or '无'}。")
     return lines
 
 
@@ -84,15 +87,25 @@ def optimization_report(folder, state):
     best = state["best_config"]
     lines = ["# TraceKV 自适应优化报告", "", f"- 任务 {state['optimization_id']}",
              f"- 状态 {state['status']}，停止原因 {state.get('stop_reason', '运行中')}",
-             f"- 保留配置 {best['policy']}，GPU 块 {best['gpu_kv_blocks']}，CPU 块 {best['cpu_kv_blocks']}",
+             f"- 保留配置 {best.get('gpu_policy', 'gpu_lru')} / {best['policy']}，GPU 块 {best['gpu_kv_blocks']}，CPU 块 {best['cpu_kv_blocks']}",
              f"- 接受门槛为每组成对实验首 token P95 改善超过 {state['minimum_ttft_gain_pct']}%。"]
+    if state.get("options", {}).get("live"):
+        lines += ["- 热切换模式共用已预热的缓存，前一窗口可能影响下一窗口。结果仅适用于本次连续负载。"]
     bars = []
     for step in state["rounds"]:
+        evidence = step.get("block_reuse", {})
+        reason = step["candidate_reason"]
+        if reason == "compare_gpu_eviction_at_fixed_capacity":
+            reason = (f"固定容量与 CPU 配置，对照 GPU 淘汰算法 "
+                      f"{step['baseline_config']['gpu_policy']} → {step['candidate_config']['gpu_policy']}")
+        elif evidence.get("observed_evictions") is not None:
+            reason += (f"（CPU 块加载 {evidence['loads']} 次，淘汰 {evidence['observed_evictions']} 块，"
+                       f"其中淘汰后再次查找未命中 {evidence['post_eviction_misses']} 次）")
         lines += ["", f"## 第 {step['round']} 轮", "", f"- 建议来源 {step['source_run_id']}",
-                  f"- 尝试原因 {step['candidate_reason']}", "- 配置变更 " + json.dumps(step["config_diff"], ensure_ascii=False),
+                  f"- 尝试原因 {reason}", "- 配置变更 " + json.dumps(step["config_diff"], ensure_ascii=False),
                   f"- 结论 {step['outcome']}，依据 {step.get('reason', '等待实验完成')}",
-                  "| 重复 | 角色 | run_id | TTFT P95 ms | SLO 达标吞吐 req/s | 可用主机内存最低 MB |",
-                  "| --- | --- | --- | --- | --- | --- |"]
+                  "| 重复 | 角色 | run_id | GPU 算法 | 命中块次 | 淘汰块次 | TTFT P95 ms | 输出吞吐 token/s | 与同组基线输出一致 | SLO 达标吞吐 req/s | 可用主机内存最低 MB |",
+                  "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
         for pair in step["pairs"]:
             for role in ("baseline", "candidate"):
                 if role not in pair:
@@ -102,7 +115,20 @@ def optimization_report(folder, state):
                 p95 = metrics.get("client_ttft_ms_p95")
                 bars.append((f"轮 {step['round']} / 重复 {pair['repeat']} / {role}", p95))
                 goodput = metrics.get("slo", {}).get("goodput_requests_per_second")
-                lines.append(f"| {pair['repeat']} | {role} | {run['run_id']} | {p95} | {goodput} | {run['host_available_mb_min']} |")
+                match = "—"
+                if role == "candidate":
+                    base = pair.get("baseline", {})
+                    if base.get("output_digest") and run.get("output_digest"):
+                        match = "是" if run["output_digest"] == base["output_digest"] else "否"
+                gpu = run.get("gpu_cache") or {}
+                lines.append(f"| {pair['repeat']} | {role} | {run['run_id']} | "
+                             f"{run.get('config', {}).get('gpu_policy', 'gpu_lru')} | "
+                             f"{gpu.get('prefix_block_hits', '—')} | {gpu.get('evicted_blocks', '—')} | {p95} | "
+                             f"{metrics.get('successful_output_tokens_per_second')} | {match} | "
+                             f"{goodput} | {run['host_available_mb_min']} |")
+        if step.get("applied"):
+            ack = step["applied"]
+            lines += ["", f"- 本轮结束时使用 {ack['algorithm']}，策略版本 {ack['version']}，引擎 PID {ack['pid']}。"]
     links = []
     for run in state["runs"]:
         name = run["run_id"]
@@ -166,9 +192,13 @@ def run_report(out, manifest, analysis):
     monitoring, diagnosis = analysis.get("kv_monitoring"), analysis["diagnosis"]
     limits, telemetry = analysis["limitations"], analysis["telemetry"]
     assessment = analysis.get("recommendation_assessment")
+    gpu = analysis.get("gpu_cache") or {}
     lines = ["# TraceKV 实验报告", "", f"- run_id: {manifest['run_id']}",
              f"- 状态: {manifest['status']}", f"- 策略: {manifest['config']['policy']}",
-             "- 缓存准备: 新服务启动后执行固定工作负载预热；未逐请求重置缓存。",
+             f"- GPU 淘汰算法 {manifest['config'].get('gpu_policy', 'gpu_lru')}，引擎 PID {gpu.get('pid', '未记录')}",
+             f"- 正式测量窗口内 GPU 前缀命中 {gpu.get('prefix_block_hits', '—')} 块次，"
+             f"分配 {gpu.get('allocated_blocks', '—')} 块次，淘汰 {gpu.get('evicted_blocks', '—')} 块次",
+             "- 缓存准备 " + ("常驻服务共享缓存，按窗口预热。" if manifest.get("live_policy") else "新服务启动后执行固定工作负载预热。"),
              f"- 成功/已记录请求: {summary['successful_requests']}/{summary['requests']}",
              f"- 计划请求数: {manifest['config']['requests']}",
              f"- TTFT P95 (ms): {summary['client_ttft_ms_p95']}",

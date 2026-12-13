@@ -720,6 +720,7 @@ class TestUnifiedSchedulerAndCorrelator(unittest.TestCase):
             {"metric": "runnable_wait", "timestamp_ns": mono_anchor + 10_000_000, "value": 1500000, "is_target": True},
             {"metric": "on_cpu", "timestamp_ns": mono_anchor + 20_000_000, "value": 3000000, "is_target": True},
             {"metric": "direct_reclaim", "timestamp_ns": mono_anchor + 30_000_000, "value": 25000000, "is_target": False},
+            {"metric": "direct_reclaim", "timestamp_ns": mono_anchor + 40_000_000, "value": 3000000, "is_target": True},
         ]
         summary = {
             "kernel_clock_anchor": {"wall_ns": wall_anchor, "monotonic_ns": mono_anchor},
@@ -746,10 +747,11 @@ class TestUnifiedSchedulerAndCorrelator(unittest.TestCase):
             self.assertGreater(len(snaps), 0)
             has_rw = any(s["sched"]["runwait_p99_us"] is not None for s in snaps if "sched" in s)
             has_oncpu = any(s["sched"]["on_cpu_p99_us"] is not None for s in snaps if "sched" in s)
-            has_reclaim = any(s.get("system", {}).get("direct_reclaim_stall_ms") is not None for s in snaps)
+            reclaim_ms = [s["system"]["direct_reclaim_stall_ms"] for s in snaps
+                          if "direct_reclaim_stall_ms" in s.get("system", {})]
             self.assertTrue(has_rw)
             self.assertTrue(has_oncpu)
-            self.assertTrue(has_reclaim)
+            self.assertEqual(reclaim_ms, [3.0])
         finally:
             os.unlink(ev_name)
             os.unlink(sum_name)

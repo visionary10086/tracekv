@@ -1,4 +1,4 @@
-"""Platform lifecycle adapter for the existing scheduler collector; no privilege escalation."""
+"""Managed eBPF telemetry for one inference experiment."""
 import json
 import os
 from pathlib import Path
@@ -16,20 +16,25 @@ def capability():
         permitted |= bool(bits & (1 << 21)) or bool(bits & (1 << 38) and bits & (1 << 39))
     except (OSError, StopIteration, ValueError):
         pass
+    mode = "direct" if permitted and binary else None
+    reason = None
     missing = []
-    if not binary:
-        missing.append("bpftrace_binary")
-    if not permitted:
-        missing.extend(["CAP_BPF", "CAP_PERFMON"])
-    reason = None if binary and permitted else (
-        "bpftrace is not installed" if not binary else "Collector needs root or appropriate BPF/perf capabilities")
     suggested = None
     if not binary:
+        missing.append("bpftrace_binary")
+        reason = "bpftrace is not installed"
         suggested = "sudo apt-get update && sudo apt-get install -y bpftrace"
     elif not permitted:
-        suggested = f"sudo setcap cap_bpf,cap_perfmon,cap_sys_resource=ep {binary}"
-    return {"bpftrace_found": bool(binary), "privilege_available": permitted,
-            "can_attempt": bool(binary and permitted), "reason": reason,
+        from collector.managed import check_service
+        try:
+            check_service()
+            mode = "systemd"
+        except OSError as exc:
+            missing.append("tracekv-ebpf.socket")
+            reason = f"TraceKV 受管采集入口不可用，{exc}"
+            suggested = "sudo sh collector/ebpf/install.sh"
+    return {"bpftrace_found": bool(binary), "privilege_available": permitted or mode == "systemd",
+            "access_mode": mode, "can_attempt": mode is not None, "reason": reason,
             "attachment_verified": False,
             "missing_capabilities": missing,
             "suggested_command": suggested,
@@ -63,13 +68,20 @@ def tree_tids(root_pid):
 
 
 class SchedulerSession:
+    FULL_PROBES = ("scheduler", "cpu_runtime", "page_fault", "reclaim", "compaction", "futex")
+
     def __init__(self, out, server_pid, script_path=None):
         self.out = Path(out)
+        self.server_pid = server_pid
+        self.access_mode = None
         self.tids = tree_tids(server_pid)
         self.script_path = Path(script_path) if script_path else None
+        self.probe_set = "custom" if script_path else "full"
         self.stop_event = threading.Event()
+        self.ready_event = threading.Event()
         self.thread = None
         self.result = None
+        self.published_events = None
         self.error = None
         self.anchor = {"wall_ns": time.time_ns(), "monotonic_ns": time.monotonic_ns()}
 
@@ -77,21 +89,33 @@ class SchedulerSession:
         caps = capability()
         if not caps["can_attempt"]:
             raise RuntimeError(caps["reason"])
+        self.access_mode = caps.get("access_mode", "direct")
+        if self.access_mode == "systemd" and self.script_path:
+            raise ValueError("The managed collector only accepts the installed TraceKV probe")
         if not self.tids:
             raise RuntimeError("No verified inference process-tree threads found")
         def run():
             from collector import cpu_scheduler
-            full_script = getattr(cpu_scheduler, "_TELEMETRY_FULL_PATH", None)
-            chosen_script = self.script_path or (full_script if full_script and Path(full_script).is_file() else None)
+            chosen_script = self.script_path or cpu_scheduler._TELEMETRY_FULL_PATH
+            if not chosen_script.is_file():
+                self.error = f"Required eBPF probe script is missing: {chosen_script}"
+                return
             kwargs = {
                 "duration_seconds": None,
                 "stop_event": self.stop_event,
+                "ready_event": self.ready_event,
                 "target_pids": self.tids,
+                "target_only_output": True,
+                "script_path": chosen_script,
             }
-            if chosen_script is not None:
-                kwargs["script_path"] = chosen_script
             try:
-                self.result = cpu_scheduler.run_collector(self.out.name, self.out / "sched_events.jsonl", **kwargs)
+                path = self.out / "sched_events.jsonl"
+                if self.access_mode == "systemd":
+                    from collector.managed import collect
+                    self.result = collect(self.out.name, path, self.server_pid, self.tids,
+                                          self.ready_event, self.stop_event)
+                else:
+                    self.result = cpu_scheduler.run_collector(self.out.name, path, **kwargs)
                 self.error = self.result.error
                 if not self.stop_event.is_set() and not self.error:
                     self.error = "Collector exited before the experiment requested shutdown"
@@ -101,6 +125,16 @@ class SchedulerSession:
         self.thread.start()
         return self
 
+    def wait_ready(self, cancel, timeout=30):
+        deadline = time.monotonic() + timeout
+        while not self.ready_event.wait(timeout=.1):
+            if self.error or not self.thread.is_alive():
+                raise RuntimeError(self.error or "eBPF collector exited before attaching")
+            if cancel.is_set():
+                raise RuntimeError("Experiment cancelled")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("eBPF probe attachment timed out")
+
     def stop(self):
         self.stop_event.set()
         if self.thread:
@@ -108,6 +142,7 @@ class SchedulerSession:
             if self.thread.is_alive():
                 self.error = "Collector did not terminate within its shutdown deadline"
         if self.result:
+            self.tids = sorted(set(self.tids) | set(self.result.target_tids or []))
             from collector.cpu_scheduler import stats_to_dict
             summary = stats_to_dict(self.result)
             (self.out / "sched_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -115,9 +150,11 @@ class SchedulerSession:
         return self.state()
 
     def state(self):
-        count = self.result.target_stats.event_count if self.result and self.result.target_stats else None
+        count = self.published_events
         return {"status": "failed" if self.error else ("ok" if self.result else "starting"),
                 "error": self.error, "event_count": count, "scope": "target_threads",
+                "probe_set": self.probe_set, "access_mode": self.access_mode,
+                "probes": list(self.FULL_PROBES) if self.probe_set == "full" else [],
                 "target_tids": self.tids, "target_tracking": "process-tree TID snapshot at collector start",
                 "dropped_events": self.result.stats.dropped_events_count if self.result and self.result.stats.kernel_matched_count is not None else None}
 
@@ -129,13 +166,17 @@ class SchedulerSession:
         events = []
         path = self.out / "sched_events.jsonl"
         if path.exists():
-            for line in path.read_text().splitlines():
-                try:
-                    raw = json.loads(line)
-                    if raw.get("is_target") and anchor["monotonic_ns"] <= raw["timestamp_ns"] < end:
-                        events.append({key: raw.get(key) for key in ("metric", "timestamp_ns", "tid", "pid", "comm", "cpu", "request_id", "value", "unit")})
-                except (ValueError, KeyError):
-                    continue
+            with path.open(encoding="utf-8") as source:
+                for line in source:
+                    try:
+                        raw = json.loads(line)
+                        if raw.get("is_target") and anchor["monotonic_ns"] <= raw["timestamp_ns"] < end:
+                            events.append({key: raw[key] for key in ("metric", "timestamp_ns", "tid", "pid", "comm", "cpu", "request_id", "value", "unit") if raw.get(key) is not None})
+                    except (ValueError, KeyError):
+                        continue
+        self.published_events = len(events)
+        if not events and not self.error:
+            self.error = "No eBPF events observed for target threads"
         # Disjoint event-time windows avoid overlapping batches for one collector.
         events.sort(key=lambda row: row["timestamp_ns"])
         chunks, chunk = [], []
@@ -152,9 +193,10 @@ class SchedulerSession:
         for index, rows in enumerate(chunks):
             right = chunks[index+1][0]["timestamp_ns"] if index+1 < len(chunks) else max(end, left+1)
             packet = EbpfBatch(run_id=self.out.name, batch_id=f"managed-{index:06d}",
-                collector_id="managed-scheduler-v1", clock=anchor, scope="target_threads",
+                collector_id="managed-full-telemetry-v1" if self.probe_set == "full" else "managed-custom-v1",
+                clock=anchor, scope="target_threads",
                 target_tids=self.tids, window_start_ns=left, window_end_ns=right,
                 dropped_events=summary.get("dropped_events_count") if index == 0 else 0,
-                status="ok" if rows or not self.error else "failed", error=self.error, events=rows)
+                status="failed" if self.error else "ok", error=self.error[:2000] if self.error else None, events=rows)
             accept(self.out, "ebpf", packet)
             left = right

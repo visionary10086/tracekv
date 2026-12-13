@@ -560,13 +560,13 @@ def generate_aligned_snapshots(
         w_oncpu_tgt.sort()
 
         # Direct memory reclaim stall (ms)
-        w_reclaim = [ms for t, ms, _ in reclaim_events if w_start <= t < w_end]
+        w_reclaim = [ms for t, ms, is_tgt in reclaim_events if w_start <= t < w_end and (not has_target_events or is_tgt)]
         reclaim_stall_ms = round(sum(w_reclaim), 2) if w_reclaim else None
         if reclaim_stall_ms is not None:
             system_section["direct_reclaim_stall_ms"] = reclaim_stall_ms
 
         # Memory Compaction stall (ms)
-        w_compact = [ms for t, ms, _ in compact_events if w_start <= t < w_end]
+        w_compact = [ms for t, ms, is_tgt in compact_events if w_start <= t < w_end and (not has_target_events or is_tgt)]
         compact_stall_ms = round(sum(w_compact), 2) if w_compact else None
         if compact_stall_ms is not None:
             system_section["compaction_stall_ms"] = compact_stall_ms
@@ -588,8 +588,8 @@ def generate_aligned_snapshots(
         w_futex = [ms for t, ms, is_tgt in futex_events if w_start <= t < w_end and (not has_target_events or is_tgt)]
         futex_stall_ms = round(sum(w_futex), 2) if w_futex else None
 
-        rw_tgt_p99 = _percentile(w_rw_tgt, 99) if w_rw_tgt else (_percentile(w_rw, 99) if w_rw else None)
-        oncpu_tgt_p99 = _percentile(w_oncpu_tgt, 99) if w_oncpu_tgt else (_percentile(w_oncpu, 99) if w_oncpu else None)
+        rw_tgt_p99 = _percentile(w_rw_tgt if has_target_events else w_rw, 99)
+        oncpu_tgt_p99 = _percentile(w_oncpu_tgt if has_target_events else w_oncpu, 99)
 
         # Multi-subsystem structured telemetry sections
         memory_stalls_section: dict[str, Any] = {

@@ -35,9 +35,21 @@
                 "cpu_lfu",
                 "cpu_clock",
                 "cpu_sieve",
-                "cpu_random"
+                "cpu_random",
+                "cpu_lru2"
               ],
               "title": "Policy",
+              "type": "string"
+            },
+            "gpu_policy": {
+              "default": "gpu_lru",
+              "enum": [
+                "gpu_lru",
+                "gpu_lfu",
+                "gpu_clock",
+                "gpu_slru"
+              ],
+              "title": "Gpu Policy",
               "type": "string"
             },
             "gpu_kv_blocks": {
@@ -689,9 +701,21 @@
                 "cpu_lfu",
                 "cpu_clock",
                 "cpu_sieve",
-                "cpu_random"
+                "cpu_random",
+                "cpu_lru2"
               ],
               "title": "Policy",
+              "type": "string"
+            },
+            "gpu_policy": {
+              "default": "gpu_lru",
+              "enum": [
+                "gpu_lru",
+                "gpu_lfu",
+                "gpu_clock",
+                "gpu_slru"
+              ],
+              "title": "Gpu Policy",
               "type": "string"
             },
             "gpu_kv_blocks": {
@@ -741,7 +765,8 @@
             "cpu_lfu",
             "cpu_clock",
             "cpu_sieve",
-            "cpu_random"
+            "cpu_random",
+            "cpu_lru2"
           ],
           "title": "Strategy Id",
           "type": "string"

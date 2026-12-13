@@ -27,7 +27,7 @@
       ]
     }
   },
-  "policies": ["gpu_only", "cpu_fifo", "cpu_lru", "cpu_lfu", "cpu_clock", "cpu_sieve", "cpu_random"],
+  "policies": ["gpu_only", "cpu_fifo", "cpu_lru", "cpu_lfu", "cpu_clock", "cpu_sieve", "cpu_random", "cpu_lru2"],
   "trace_profiles": ["sampling"],
   "repetitions": 1,
   "cpu_kv_blocks": 72,

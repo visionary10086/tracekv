@@ -15,7 +15,7 @@ ARTIFACTS = {
     "diagnosis_record.json", "report.html",
     "decision_record.json", "kv_monitoring.json", "next_detection.json", "monitoring_profile.json",
     "manifest.json", "requests.jsonl", "request_summary.json", "analysis.json", "warmup.jsonl",
-    "report.md", "snapshots.jsonl", "aligned_snapshots.jsonl", "kv_samples.jsonl",
+    "report.md", "snapshots.jsonl", "aligned_snapshots.jsonl", "kv_samples.jsonl", "kv_block_events.jsonl",
     "gpu_samples.jsonl", "system_samples.jsonl", "kv_transfers.jsonl", "kv_cpu_occupancy.jsonl",
     "summary.json", "bottleneck_diagnosis.json", "telemetry_summary.json", "sched_events.jsonl", "sched_summary.json", "stage_summary.json",
     "logs/runner.log", "logs/server-launcher.log", "server/server.log",
@@ -143,9 +143,11 @@ class Jobs:
                         manifest["phase"]="stopping"
                         manifest["can_stop"]=False
                     runs.append(manifest)
+                    if len(runs) == 100:
+                        break
             except (OSError, ValueError):
                 continue
-        return runs[:100]
+        return runs
 
     def close(self):
         with self.lock:

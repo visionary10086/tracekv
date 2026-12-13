@@ -17,9 +17,33 @@
 
     /opt/tracekv/venv/bin/python -m tools.serve_platform
 
-打开 http://localhost:8010/monitor ，查看 GPU / CPU / PSI / I/O / KV 实时指标与曲线，启动与停止真实推理实验，
+从项目父目录用 PowerShell 启动时，可显式指定仓库路径。在另一个 PowerShell 窗口打开页面，退出服务时回到启动窗口按 Ctrl+C。
+
+```powershell
+$repo = (Resolve-Path '.\tracekv-kv-monitor-strategies').Path
+wsl.exe --cd "$repo" --exec /opt/tracekv/venv/bin/python -m tools.serve_platform --port 8010
+```
+
+```powershell
+Start-Process 'http://127.0.0.1:8010/monitor'
+```
+
+如果 8010 已由 TraceKV 使用，可直接打开页面。打开 http://127.0.0.1:8010/monitor ，查看 GPU / CPU / PSI / I/O / KV 实时指标与曲线，启动与停止真实推理实验，
 检查逐请求记录、原始采样及报告。页面离线可用，无需 Node 构建。
 本版提供 eBPF 接入、可选受管采集与自动重复对照；真实内核挂载取决于本机工具和权限，具体范围见 [平台使用说明](docs/Linux监测平台_使用与验收.md)。
+
+### 普通用户使用 eBPF
+
+在启用 systemd 的 Ubuntu 或 WSL 中，用运行 Web 的账号进入仓库根目录，首次执行以下安装命令。
+
+```sh
+sudo apt-get install bpftrace
+sudo sh collector/ebpf/install.sh
+```
+
+之后用普通用户运行 `/opt/tracekv/venv/bin/python -m tools.cli serve --port 8010`。在实验工作台选择 `ebpf`，预热完成后才会启动内核采集。`GET /api/v1/integrations` 中的 `ebpf.access_mode=systemd` 和 `can_attempt=true` 表示入口就绪，实际挂载结果见本次实验的 `manifest.json`。
+
+本机套接字只对安装时指定的账号开放。受管服务只执行安装到 `/usr/local/lib/tracekv` 的固定探针，采集范围限于该账号启动的推理会话。更新探针或受管服务后，重新执行安装脚本。停用入口可执行 `sudo systemctl disable --now tracekv-ebpf.socket`。
 
 ## 统一实验命令
 
@@ -27,6 +51,8 @@
 
     /opt/tracekv/venv/bin/python -m tools.run_experiment --config configs/smoke-gpu-only.json
     /opt/tracekv/venv/bin/python -m tools.run_experiment --config configs/smoke-cpu-lru.json
+
+在实验配置中设置 `"trace_profile": "ebpf"`，受管实验会在预热后启动 `telemetry_full.bt`，同时采集 CPU 调度与运行时间、缺页、直接回收、内存规整和 Futex 等待事件。原始事件只保存目标推理线程的数据，汇总写入 `sched_summary.json`，并进入时间对齐、瓶颈诊断和决策记录。`manifest.json` 的 `sources.sched` 记录探针集合、事件数和失败原因；此档位需要 Linux 上的 `bpftrace` 及挂载权限。
 
 启动时打印 run_id 与结果目录；可用 --results-dir 指定结果根目录。示例使用本机默认模型路径，其他机器需在 JSON 中设置 model_path。失败与停止也保留清单和报告。
 
@@ -39,6 +65,27 @@
     python -m tools.optimize --config configs/smoke-gpu-only.json --max-rounds 1
     python -m tools.report results/<run_id>
     python -m tools.report results/.optimizations/<optimization_id>
+
+### 固定容量热切换
+
+    python -m tools.cli optimize --config configs/live-cpu.json --live --strategy adaptive_multi --policies cpu_lru2 cpu_lfu cpu_sieve
+
+`adaptive_multi` 会在允许的 CPU 算法中决定先试哪一个。正式测量期间，`kv_block_events.jsonl` 按块记录写入、回读、淘汰和每次前缀查询的首个未命中块。可以在 `analysis.json` 的 `block_reuse` 中核对计数和排序理由。
+
+| 实际观察到的现象 | 优先试验 |
+| --- | --- |
+| 窗口前后两半都是同一小批块贡献了至少一半的回读 | LFU |
+| 至少一半的块只回读一次，同时有反复回读的块刚被淘汰又被需要 | LRU-2 |
+| 大部分重复回读间隔很短 | LRU。如果准备写入的 CPU 时间达到窗口时长的 2%，先试 CLOCK |
+| 回读集中在新写入的块上，且未观察到淘汰后的再次未命中 | FIFO |
+| 至少观察到 8 个完整的块驻留周期，其中至少 75% 的块从写入到淘汰都没被回读 | SIEVE |
+| 样本足够，但没有出现上述规律 | Random，作为对照 |
+
+监测建议关闭卸载时，普通优化任务会在相同 GPU 预算下自动安排 GPU-only 对照。已测试过该配置时，控制器继续检查允许的 CPU 候选。热切换任务固定使用同一个 CPU 缓存服务，遇到这项建议时会保存停止原因 `gpu_only_comparison_requires_restart`。主机内存不足会阻止新的 CPU 候选，跨层干扰会暂停选型。样本不足或读取旧实验时保留配置中的试验顺序。候选仍需通过重复对照才能成为最佳配置。
+
+也可在实验工作台选 CPU 缓存策略和正数块预算，再选“CPU 算法热切换”。每次连续运行只加载一次模型。初始策略为基线，控制器在请求窗口之间等待迁移结束，切换淘汰算法并核对引擎返回的版本。LRU-2 优先淘汰未被重复加载的块，其余按倒数第二次加载的先后排序。
+
+此模式固定启动时的 CPU、GPU 块数，忽略候选容量列表。窗口共享缓存，回退只恢复算法，不能找回已淘汰的块。暂停或结束会释放服务，恢复任务时重新加载。示例每窗口 10 条请求用于检查流程，正式收益验证仍需独立冷启动对照。
 
 优化器运行一次基线后，从实测规则结果选择候选。用 `--cpu-budgets 72 96` 限定 CPU 块预算，用 `--max-rounds` 限定候选次数。每次对同一负载随机安排基线和候选顺序，以各轮 TTFT P95 评价。正式评价请在配置中设定至少 100 个请求，可配置 SLO。默认至少三组成对实验，每组改善均超过 5%，且请求输出、模型、工作负载、代码版本、主机内存和 SLO 检查通过，才接受候选。小样本用于验证流程。每个任务的 `history.json` 保存最佳配置、每次选择的理由、运行 ID 和配置差异。
 

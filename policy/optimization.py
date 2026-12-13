@@ -2,21 +2,24 @@
 from dataclasses import dataclass
 from typing import Callable
 
+from contracts.cache import CPU_POLICIES
+
 
 @dataclass(frozen=True)
 class Strategy:
     propose: Callable[[dict, dict, list[int]], tuple[dict | None, str]]
     evaluate: Callable[[list[dict], float], tuple[str, str, list[float]]]
+    continue_on_rejection: bool = False
 
 
 strategies: dict[str, Strategy] = {}
 monitors: dict[str, Callable[[dict], dict]] = {}
 
 
-def register_strategy(name, propose, evaluate):
+def register_strategy(name, propose, evaluate, *, continue_on_rejection=False):
     if not name or name in strategies or not callable(propose) or not callable(evaluate):
         raise ValueError("Invalid or duplicate optimization strategy")
-    strategies[name] = Strategy(propose, evaluate)
+    strategies[name] = Strategy(propose, evaluate, continue_on_rejection)
 
 
 def register_monitor(name, analyze):
@@ -48,6 +51,42 @@ def propose(config, analysis, budgets):
     return None, "no_supported_candidate"
 
 
+def propose_multi(config, analysis, budgets):
+    """Compare GPU eviction at fixed capacity, then tune CPU offload on the winner."""
+    search = analysis["search"]
+    monitoring = analysis["kv_monitoring"]
+    decision = analysis.get("decision_record", {}).get("final_decision", {})
+    if decision.get("decision") == "defer_for_cpu_contention" or analysis["diagnosis"].get("cross_layer", {}).get("findings"):
+        return None, "repeat_with_host_contention_controlled"
+    patch = monitoring["next_detection"]["cache_config_patch"]
+    if search["policies"] and patch.get("policy") == "gpu_only" and config["policy"] != "gpu_only":
+        if search.get("live"):
+            return None, "gpu_only_comparison_requires_restart"
+        if ("gpu_only", 0) not in search["tested"] and "gpu_only" not in search["mismatched"]:
+            return dict(config, policy="gpu_only", cpu_kv_blocks=0), "monitoring_recommends_disabling_offload"
+    free = monitoring["metrics"]["host_available_mb_min"]["value"]
+    can_offload = free is not None and free >= monitoring["profile"]["thresholds"]["host_available_mb_for_offload"]
+    if not search.get("live") and (config["policy"] == "gpu_only" or can_offload):
+        for gpu_policy in search.get("gpu_policies", []):
+            if gpu_policy not in search["tested_gpu"]:
+                return dict(config, gpu_policy=gpu_policy), "compare_gpu_eviction_at_fixed_capacity"
+        if not search["policies"]:
+            return None, "candidates_exhausted"
+    if not can_offload:
+        return None, "insufficient_host_memory_evidence_or_headroom"
+    desired = patch.get("cpu_kv_blocks") or config["cpu_kv_blocks"] or min(budgets)
+    reuse = analysis.get("block_reuse", {})
+    preferred = reuse.get("preferred", {}) if reuse.get("status") == "ranked" else {}
+    order = [policy for policy in preferred if policy in search["policies"]]
+    order.extend(policy for policy in search["policies"] if policy not in preferred)
+    for blocks in sorted(set(budgets), key=lambda b: (abs(b - desired), b)):
+        for policy in order:
+            if (policy, blocks) not in search["tested"] and policy not in search["mismatched"]:
+                reason = preferred.get(policy, "compare_cache_algorithms")
+                return dict(config, policy=policy, cpu_kv_blocks=blocks), reason
+    return None, "candidates_exhausted"
+
+
 def evaluate_pairs(pairs, threshold):
     gains = []
     identity = pairs[0]["baseline"]["identities"]
@@ -63,8 +102,15 @@ def evaluate_pairs(pairs, threshold):
                 return "inconclusive", "insufficient_successful_requests", gains
         if not base["output_digest"] or base["output_digest"] != candidate["output_digest"]:
             return "inconclusive", "output_mismatch", gains
+        if base["config"].get("gpu_policy", "gpu_lru") != candidate["config"].get("gpu_policy", "gpu_lru"):
+            for run in (base, candidate):
+                observed = run.get("gpu_cache") or {}
+                if observed.get("gpu_policy") != run["config"].get("gpu_policy", "gpu_lru"):
+                    return "inconclusive", "gpu_policy_unverified", gains
+            if not any(run["gpu_cache"].get("evicted_blocks") for run in (base, candidate)):
+                return "rollback", "no_gpu_eviction_observed", gains
         before, after = base["request_summary"], candidate["request_summary"]
-        if candidate["config"]["policy"] == "cpu_lru":
+        if candidate["config"]["policy"] in CPU_POLICIES:
             available = candidate["host_available_mb_min"]
             if available is None:
                 return "inconclusive", "candidate_host_memory_unobserved", gains
@@ -85,3 +131,4 @@ def evaluate_pairs(pairs, threshold):
 
 
 register_strategy("adaptive_lru", propose, evaluate_pairs)
+register_strategy("adaptive_multi", propose_multi, evaluate_pairs, continue_on_rejection=True)

@@ -1,7 +1,7 @@
 """Versioned, strict contracts for cache-policy and collector integration."""
 from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, model_validator
-from contracts.cache import CachePolicy
+from contracts.cache import CachePolicy, GpuPolicy
 
 Count = Annotated[StrictInt, Field(ge=0)]
 Positive = Annotated[StrictInt, Field(gt=0)]
@@ -14,6 +14,7 @@ class Contract(BaseModel):
 
 class StrategyConfig(Contract):
     policy: CachePolicy = "gpu_only"
+    gpu_policy: GpuPolicy = "gpu_lru"
     gpu_kv_blocks: Annotated[StrictInt, Field(ge=1, le=100000)] = 64
     cpu_kv_blocks: Annotated[StrictInt, Field(ge=0, le=100000)] = 0
 

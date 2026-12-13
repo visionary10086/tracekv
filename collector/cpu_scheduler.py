@@ -760,6 +760,7 @@ def process_stream(
     random_seed: int | None = 42,
     target_pids: list[int] | None = None,
     target_comm: str | None = None,
+    target_only_output: bool = False,
 ) -> CollectorResult:
     """Read lines from *stream*, parse events, optionally write JSONL to *output*.
 
@@ -857,7 +858,7 @@ def process_stream(
                 continue
             result.stats.runwait_event_count += 1
             # Write RUNWAIT events to JSONL output with metric tag and resolved TGID
-            if output is not None:
+            if output is not None and (not target_only_output or tracker.matches(rw.tid, rw.comm)):
                 rw_wall_ns = (
                     to_wall_ns(rw.switch_ns, result.kernel_clock_anchor)
                     if hasattr(result, "kernel_clock_anchor") and result.kernel_clock_anchor
@@ -892,7 +893,7 @@ def process_stream(
                     oncpu_comm = parts[5].strip()
                     if oncpu_dur_ns >= 0 and oncpu_tid >= 0:
                         result.stats.oncpu_event_count += 1
-                        if output is not None:
+                        if output is not None and (not target_only_output or tracker.matches(oncpu_tid, oncpu_comm)):
                             oncpu_wall = (
                                 to_wall_ns(oncpu_end_ns, result.kernel_clock_anchor)
                                 if hasattr(result, "kernel_clock_anchor") and result.kernel_clock_anchor
@@ -940,7 +941,7 @@ def process_stream(
                         result.stats.user_fault_count += 1
                     else:
                         result.stats.kernel_fault_count += 1
-                    if output is not None:
+                    if output is not None and (not target_only_output or tracker.matches(f_tid, f_comm)):
                         f_wall_ns = (
                             to_wall_ns(f_ts_ns, result.kernel_clock_anchor)
                             if hasattr(result, "kernel_clock_anchor") and result.kernel_clock_anchor
@@ -974,7 +975,7 @@ def process_stream(
                     r_tid = int(parts[2])
                     r_dur_ns = int(parts[3])
                     result.stats.reclaim_event_count += 1
-                    if output is not None:
+                    if output is not None and (not target_only_output or tracker.matches(r_tid, "")):
                         r_wall_ns = (
                             to_wall_ns(r_end_ns, result.kernel_clock_anchor)
                             if hasattr(result, "kernel_clock_anchor") and result.kernel_clock_anchor
@@ -1008,7 +1009,7 @@ def process_stream(
                     c_tid = int(parts[2])
                     c_dur_ns = int(parts[3])
                     result.stats.compaction_event_count += 1
-                    if output is not None:
+                    if output is not None and (not target_only_output or tracker.matches(c_tid, "")):
                         c_wall_ns = (
                             to_wall_ns(c_end_ns, result.kernel_clock_anchor)
                             if hasattr(result, "kernel_clock_anchor") and result.kernel_clock_anchor
@@ -1043,7 +1044,7 @@ def process_stream(
                     fu_dur_ns = int(parts[3])
                     fu_comm = parts[5].strip()
                     result.stats.futex_event_count += 1
-                    if output is not None:
+                    if output is not None and (not target_only_output or tracker.matches(fu_tid, fu_comm)):
                         fu_wall_ns = (
                             to_wall_ns(fu_end_ns, result.kernel_clock_anchor)
                             if hasattr(result, "kernel_clock_anchor") and result.kernel_clock_anchor
@@ -1111,7 +1112,7 @@ def process_stream(
                     if k < max_samples:
                         target_reservoir[k] = event.latency_ns
 
-            if output is not None:
+            if output is not None and (not target_only_output or is_target):
                 output.write(
                     event_to_jsonl(
                         event,
@@ -1232,6 +1233,8 @@ def run_collector(
     target_pid: int | None = None,
     target_pids: list[int] | None = None,
     target_comm: str | None = None,
+    ready_event: threading.Event | None = None,
+    target_only_output: bool = False,
 ) -> CollectorResult:
     """Launch bpftrace and collect scheduler latency events in real-time.
 
@@ -1268,6 +1271,8 @@ def run_collector(
         List of target thread IDs (legacy parameter name).
     target_comm:
         Thread command name to match; this does not prove process identity.
+    target_only_output:
+        Persist only target-thread events while retaining aggregate stream statistics.
 
     Returns
     -------
@@ -1291,10 +1296,17 @@ def run_collector(
         )
 
     script = str(script_path or _SCRIPT_PATH)
-    cmd = [bt]
-    if target_pids and len(target_pids) == 1:
-        cmd.extend(["-D", f"TARGET_TGID={target_pids[0]}"])
-    cmd.append(script)
+    options = ["-B", "none"] if ready_event is not None else []
+    cmd = [bt, *options, script]
+    local_ids = ready_event is not None and Path(script) == _TELEMETRY_FULL_PATH
+    if local_ids or (target_pids and len(target_pids) == 1 and Path(script).is_file()):
+        # bpftrace 0.20 has no -D. Prepend definitions to the probe text.
+        source = Path(script).read_text(encoding="utf-8")
+        if source.startswith("#!"):
+            source = source.partition("\n")[2]
+        definitions = ("#define TRACEKV_LOCAL_PIDS 1" if local_ids else
+                       f"#define TARGET_TGID {int(target_pids[0])}")
+        cmd = [bt, *options, "-e", f"{definitions}\n{source}"]
 
     env = os.environ.copy()
     env.setdefault("BPFTRACE_MAX_MAP_KEYS", str(max_map_keys))
@@ -1408,32 +1420,43 @@ def run_collector(
 
         # Stream stdout in REAL-TIME on the main thread (avoids pipe deadlock!)
         assert proc.stdout is not None
+
+        def observed_stdout():
+            for line in proc.stdout:
+                if ready_event is not None and line.startswith(_HEADER_PREFIX):
+                    ready_event.set()
+                yield line
+
         try:
             stream_result = process_stream(
-                proc.stdout,
+                observed_stdout(),
                 run_id,
                 output=output_file,
                 max_samples=max_samples,
                 target_pids=target_pids,
                 target_comm=target_comm,
+                target_only_output=target_only_output,
             )
         except KeyboardInterrupt:
             _send_sigint()
             stream_result = process_stream(
-                proc.stdout,
+                observed_stdout(),
                 run_id,
                 output=output_file,
                 max_samples=max_samples,
                 target_pids=target_pids,
                 target_comm=target_comm,
+                target_only_output=target_only_output,
             )
 
         # Merge results
+        result.kernel_clock_anchor = stream_result.kernel_clock_anchor
         result.stats = stream_result.stats
         result.target_stats = stream_result.target_stats
         result.scope = stream_result.scope
         result.target_pids = stream_result.target_pids
         result.target_comm = stream_result.target_comm
+        result.target_tids = stream_result.target_tids
         result.end_anchor = stream_result.end_anchor
 
         try:

@@ -68,6 +68,38 @@ class OptimizerTests(unittest.TestCase):
                                  run["artifacts"]["requests.jsonl"]["sha256"])
                 self.assertEqual(read_json(folder / "manifest.json")["optimization_id"], result["optimization_id"])
 
+    def test_multi_search_keeps_incumbent_and_skips_mismatched_policy(self):
+        def run(out):
+            self.fixture(out)
+            manifest = read_json(out / "manifest.json")
+            if manifest["config"]["policy"] == "cpu_lru":
+                output = out / "requests.jsonl"
+                output.write_text(output.read_text().replace('"output_text": "ok"', '"output_text": "changed"'))
+
+        path = optimize(self.config, self.root, runner=run, strategy="adaptive_multi",
+                        policies=["cpu_lru", "cpu_fifo"], budgets=[72], max_rounds=2)
+        state = read_json(path)
+        self.assertEqual([r["candidate_config"]["policy"] for r in state["rounds"]], ["cpu_lru", "cpu_fifo"])
+        self.assertEqual(state["rounds"][0]["reason"], "output_mismatch")
+        self.assertEqual(state["rounds"][1]["baseline_config"]["policy"], "gpu_only")
+        self.assertEqual(state["best_config"]["policy"], "cpu_fifo")
+
+    def test_monitor_schedules_gpu_only_then_next_cpu_policy_after_rollback(self):
+        def run(out):
+            self.fixture(out)
+            analysis = read_json(out / "analysis.json")
+            analysis["kv_monitoring"]["next_detection"]["cache_config_patch"] = {"policy": "gpu_only"}
+            write_json(out / "analysis.json", analysis)
+
+        path = optimize(dict(self.config, policy="cpu_lru", cpu_kv_blocks=72), self.root, runner=run,
+                        strategy="adaptive_multi", policies=["cpu_sieve"], budgets=[72], max_rounds=2)
+        state = read_json(path)
+        self.assertEqual([(r["candidate_config"]["policy"], r["candidate_config"]["cpu_kv_blocks"])
+                          for r in state["rounds"]], [("gpu_only", 0), ("cpu_sieve", 72)])
+        self.assertEqual(state["rounds"][0]["outcome"], "rollback")
+        self.assertEqual(state["best_config"]["policy"], "cpu_lru")
+        self.assertEqual(len(state["runs"]), 13)
+
     def test_failure_preserves_previous_configuration_and_run_id(self):
         def fail(out):
             if read_json(out / "manifest.json")["config"]["cpu_kv_blocks"]:

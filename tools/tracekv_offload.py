@@ -1,8 +1,12 @@
 """Traced vLLM 0.11.2 CPU caching with protected block replacement."""
 
 import json
+import os
+import threading
+from functools import wraps
 from pathlib import Path
-from time import monotonic_ns
+from time import monotonic_ns, thread_time_ns
+from itertools import tee, islice
 
 from vllm.v1.kv_offload.cpu import CPUOffloadingSpec
 from vllm.v1.kv_offload.mediums import GPULoadStoreSpec
@@ -11,27 +15,66 @@ from vllm.v1.kv_offload.lru_manager import LRUOffloadingManager
 from policy.replacement import ALGORITHMS, ReplacementPolicy
 
 
+def serialized(method):
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        with self.lock:
+            return method(self, *args, **kwargs)
+    return call
+
+
 class PolicyOffloadingManager(LRUOffloadingManager):
     def __init__(self, backend, algorithm, enable_events=False, seed=0):
         super().__init__(backend, enable_events)
         self.replacement = ReplacementPolicy(algorithm, seed)
+        self.lock = threading.RLock()
+        self.version = 0
+
+    @serialized
+    def switch_policy(self, algorithm):
+        if algorithm not in ALGORITHMS:
+            raise ValueError("Unsupported cache policy")
+        if any(not b.is_ready or b.ref_cnt for b in self.blocks.values()):
+            raise BlockingIOError("KV transfers in progress")
+        if self.blocks.keys() != self.replacement.entries.keys():
+            raise RuntimeError("Cache metadata mismatch")
+        previous = self.replacement.algorithm
+        if previous != algorithm:
+            new = self.replacement.switched(algorithm)
+            if algorithm == "lru":
+                for key in new.entries:
+                    self.blocks.move_to_end(key)
+            self.replacement = new
+            self.version += 1
+        return dict(previous=previous, algorithm=algorithm, version=self.version,
+                    occupied_blocks=len(self.blocks), pid=os.getpid())
+
+    @serialized
+    def prepare_load(self, block_hashes):
+        return super().prepare_load(block_hashes)
+
+    @serialized
 
     def touch(self, block_hashes):
         # The connector calls touch during both lookup and store preparation.
         # Count actual CPU loads below so store callbacks cannot inflate LFU.
-        pass
+        if self.replacement.algorithm == "lru":
+            super().touch(block_hashes)
 
+    @serialized
     def complete_load(self, block_hashes):
         keys = list(block_hashes)
         super().complete_load(keys)
         self.replacement.access(reversed(keys))
 
+    @serialized
     def prepare_store(self, block_hashes):
         keys = list(block_hashes)
         new_keys = [key for key in keys if key not in self.blocks]
         needed = max(0, len(new_keys) - self.backend.get_num_free_blocks())
         eligible = {key for key, block in self.blocks.items() if block.ref_cnt == 0 and block.is_ready}
-        victims = self.replacement.victims(eligible, needed)
+        victims = ([] if self.replacement.algorithm == "lru" else
+                   self.replacement.victims(eligible, needed))
         if victims is None:
             return None
         for key in reversed(victims):
@@ -44,6 +87,7 @@ class PolicyOffloadingManager(LRUOffloadingManager):
                 self.replacement.insert(key)
         return result
 
+    @serialized
     def complete_store(self, block_hashes, success=True):
         keys = list(block_hashes)
         super().complete_store(keys, success)
@@ -96,26 +140,52 @@ class TracedLRU:
         self.manager = manager
         self.capacity = capacity
         self.path = path
+        self.block_path = path.with_name("kv_block_events.jsonl")
         self.algorithm = algorithm
         self.record("initialize")
 
     def __getattr__(self, name):
         return getattr(self.manager, name)
 
+    def block_event(self, operation, keys=(), **fields):
+        append_event(self.block_path, monotonic_ns=monotonic_ns(), operation=operation,
+                     keys=[key.hex() if isinstance(key, bytes) else str(key) for key in keys], **fields)
+
+    def lookup(self, block_hashes):
+        # Native lookup examines a prefix and stops on its first miss.
+        work, observed = tee(block_hashes)
+        hits = self.manager.lookup(work)
+        first_miss = next(islice(observed, hits, hits + 1), None)
+        if first_miss is not None:
+            self.block_event("miss", [first_miss])
+        return hits
+
+    def complete_load(self, block_hashes):
+        keys = list(block_hashes)
+        self.manager.complete_load(keys)
+        if keys:
+            self.block_event("load", keys)
+
     def record(self, operation, evicted=0, evicted_keys=()):
         append_event(self.path, monotonic_ns=monotonic_ns(), operation=operation,
                      capacity_blocks=self.capacity, occupied_blocks=len(self.manager.blocks),
-                     evicted_blocks=evicted, eviction_policy=self.algorithm,
+                     evicted_blocks=evicted, eviction_policy=self.manager.replacement.algorithm if hasattr(self.manager, "replacement") else self.algorithm,
                      evicted_cache_keys=[key.hex() if isinstance(key, bytes) else str(key) for key in evicted_keys])
 
     def prepare_store(self, block_hashes):
+        start = thread_time_ns()
         result = self.manager.prepare_store(block_hashes)
+        spent = thread_time_ns() - start
         if result is not None and result.block_hashes_to_store:
+            self.block_event("reserve", result.block_hashes_evicted, manager_cpu_ns=spent)
             self.record("reserve_store", len(result.block_hashes_evicted), result.block_hashes_evicted)
         return result
 
     def complete_store(self, block_hashes, success=True):
-        self.manager.complete_store(block_hashes, success)
+        keys = list(block_hashes)
+        self.manager.complete_store(keys, success)
+        if success and keys:
+            self.block_event("store", keys)
         if not success:
             self.record("rollback_store")
 
@@ -133,13 +203,17 @@ class TraceKVCPUOffloadingSpec(CPUOffloadingSpec):
     def get_manager(self):
         if self.traced_manager is None:
             manager = super().get_manager()
-            if self.algorithm != "lru":
+            control = os.environ.get("TRACEKV_POLICY_SOCKET")
+            if self.algorithm != "lru" or control:
                 manager = PolicyOffloadingManager(manager.backend, self.algorithm, manager.events is not None,
                                                   self.extra_config.get("tracekv_seed", 0))
                 self._manager = manager
             self.traced_manager = TracedLRU(
                 manager, self.num_cpu_blocks, self.trace_dir / "kv_cpu_occupancy.jsonl", self.algorithm
             )
+            if control:
+                from tools.live_cache import serve_policy
+                serve_policy(control, manager)
         return self.traced_manager
 
     def get_handlers(self, kv_caches):
