@@ -17,6 +17,7 @@ from pydantic import Field, StrictInt, model_validator
 from app.jobs import Jobs
 from app.provenance import output_digest, read_json, snapshot_run
 from app.runtime import alive, identity, signal_verified
+from collector.quality import comparable
 from contracts.cache import CPU_POLICIES, GPU_POLICIES, GpuPolicy
 from contracts.platform import Contract
 from contracts.schema import utc_now
@@ -298,13 +299,16 @@ class Controller:
         snapshot["host_memory_floor_mb"] = monitoring["profile"]["thresholds"]["host_available_mb_low"]
         snapshot["monitor_results"] = {name: monitors[name](deepcopy(analysis)) for name in self.options.monitors}
         runs[-1]["checksums"] = {name: entry["sha256"] for name, entry in snapshot["artifacts"].items()
-                                 if name in ("manifest.json", "requests.jsonl", "request_summary.json")}
+                                 if name in ("manifest.json", "requests.jsonl", "request_summary.json",
+                                             "sched_summary.json", "sched_events.jsonl")}
         runs[-1]["checksums"]["analysis.json"] = hashlib.sha256((out / "analysis.json").read_bytes()).hexdigest()
         runs[-1]["source_status"] = analysis.get("source_status", {})
         runs[-1]["status"] = "completed"
         return snapshot
 
     def propose(self, source):
+        if source["config"].get("trace_profile") == "ebpf" and not comparable([source.get("collector", {})]):
+            raise StopTask("completed", "inconclusive_ebpf_evidence")
         analysis = read_json(self.jobs.resolve(source["run_id"]) / "analysis.json")
         analysis["monitor_results"] = deepcopy(source["monitor_results"])
         best = self.state["best_config"]
@@ -387,7 +391,11 @@ class Controller:
                                         applied=switch(self.live.path, state["best_config"]["policy"]))
                             raise StopTask("completed", "output_mismatch")
             self.check()
-            decision, reason, gains = self.policy.evaluate(deepcopy(step["pairs"]), self.options.threshold)
+            if step["baseline_config"].get("trace_profile") == "ebpf" and not comparable(
+                    pair[role].get("collector", {}) for pair in step["pairs"] for role in ("baseline", "candidate")):
+                decision, reason, gains = "inconclusive", "ebpf_quality_or_profile_mismatch", []
+            else:
+                decision, reason, gains = self.policy.evaluate(deepcopy(step["pairs"]), self.options.threshold)
             if decision not in ("accept", "rollback", "inconclusive", "stop"):
                 raise ValueError("Unknown strategy decision")
             if self.live:

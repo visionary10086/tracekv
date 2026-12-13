@@ -662,11 +662,14 @@
         qsa(".collect-chip", node).forEach((chip) => {
           const chKey = chip.getAttribute("data-channel") || "";
           chip.classList.remove("ch-ok", "ch-running", "ch-warn", "ch-off", "ch-muted");
-          const rawEntry = chMap[chKey] || liveSources[keyMap[chKey]] || liveSources[chKey];
+          const liveCollector = chKey === "ebpf" && isRunning ? opts.collector : null;
+          const rawEntry = liveCollector || chMap[chKey] || liveSources[keyMap[chKey]] || liveSources[chKey];
           const rawSt = String(typeof rawEntry === "string" ? rawEntry : rawEntry?.status || "").toLowerCase();
           let chCls = "ch-muted";
           let chLabel = "待命";
-          if (rawSt === "ok" || rawSt === "active" || rawSt === "ready") {
+          if (liveCollector?.phase === "verifying") {
+            chLabel = "等待目标事件";
+          } else if (rawSt === "ok" || rawSt === "active" || rawSt === "ready") {
             chCls = isRunning ? "ch-running" : "ch-ok";
             chLabel = isRunning ? "采集中" : "已采集";
           } else if (rawSt === "running") {
@@ -1350,10 +1353,25 @@
         }
       }
 
+      const selectedRun = state.runs.find((r) => r.run_id === ctxRunId);
+      const collector = selectedRun?.sources?.sched || hist.source_status?.sched;
       const srcBox = qs("#sources");
       if (srcBox) {
-        const srcStatus = latestSample?.source_status || hist.source_status || {};
+        const srcStatus = { ...(latestSample?.source_status || hist.source_status || {}) };
+        if (collector) srcStatus.sched = collector;
         const badges = Object.entries(srcStatus).map(([k, v]) => {
+          if (k === "sched" && v?.phase) {
+            const labels = { checking: "检查环境", waiting_for_model: "等待模型", attaching: "挂载中",
+              verifying: "等待目标事件", running: "采集中", stopping: "停止中", completed: "已完成",
+              failed: "采集失败", cancelled: "已取消", not_started: "未开始" };
+            const degraded = v.quality?.status === "degraded";
+            const tone = degraded || v.status === "failed" ? "pill-warn" : v.status === "ok" ? "pill-ok" : "pill-running";
+            const label = degraded ? "证据不足" : labels[v.phase] || v.phase;
+            const count = v.event_count == null ? "" : " · " + v.event_count + " 条";
+            const badge = el("span", { class: "pill " + tone, text: "eBPF " + (v.probe_set || "") + " · " + label + count });
+            badge.title = v.error || v.quality?.issues?.join("、") || (v.probes || []).join(" / ");
+            return badge;
+          }
           const st = typeof v === "string" ? v : v?.status || "unknown";
           return el("span", { class: `pill ${st === "ok" || st === "active" ? "pill-ok" : ""}`.trim(), text: `${k}: ${st}` });
         });
@@ -1399,12 +1417,14 @@
           isRunning,
           isCompleted: String(rv.basic?.status).toLowerCase() === "completed",
           activePhase: runningRun?.phase || runningComp?.phase || "",
+          collector: runningRun?.sources?.sched,
           liveSources: latestSample?.source_status || hist.source_status || null,
         });
       } else {
         renderLoopStages({}, {
           isRunning,
           activePhase: runningComp?.phase || "",
+          collector: runningRun?.sources?.sched,
           liveSources: latestSample?.source_status || hist.source_status || null,
         });
       }
@@ -2015,6 +2035,7 @@
       policy,
       gpu_policy: qs("#gpu-policy")?.value || "gpu_lru",
       trace_profile: qs("#trace-profile")?.value || "sampling",
+      ebpf: { probe_set: qs("#probe-set")?.value || "full" },
       gpu_kv_blocks: Number(qs("#gpu-kv-blocks")?.value || 64),
       cpu_kv_blocks: policy === "gpu_only" ? 0 : Math.max(1, Number.isFinite(cpuBlocksRaw) ? cpuBlocksRaw : 72),
       requests: Number(qs("#requests")?.value || 6),
@@ -2124,6 +2145,7 @@
     setVal("#policy", rc.policy);
     setVal("#gpu-policy", rc.gpu_policy || "gpu_lru");
     setVal("#trace-profile", rc.trace_profile);
+    setVal("#probe-set", rc.ebpf?.probe_set || "full");
     setVal("#gpu-kv-blocks", rc.gpu_kv_blocks);
     setVal("#cpu-kv-blocks", rc.cpu_kv_blocks);
     setVal("#requests", rc.requests);
@@ -2231,7 +2253,7 @@
     const ebpf = integ.ebpf || {};
     const ebpfBadge = qs("#ebpf-meta");
     if (ebpfBadge) {
-      ebpfBadge.textContent = ebpf.can_attempt ? "eBPF: 就绪" : "eBPF: 受限 (悬停查看)";
+      ebpfBadge.textContent = ebpf.busy ? "eBPF 使用中" : ebpf.can_attempt ? "eBPF 入口就绪" : "eBPF 受限";
       const cmdHint = ebpf.suggested_command ? ` | 建议命令: ${ebpf.suggested_command}` : "";
       ebpfBadge.title = `${ebpf.message || ""}${cmdHint}`;
     }
@@ -2245,6 +2267,24 @@
     state.preset = preset;
     applyPresetToForm(preset);
     syncCpuBlocksState(false);
+    const syncProbes = () => {
+      const batch = qs("#mode-switcher .seg-btn.active")?.dataset.mode === "fixed_comparison";
+      const enabled = qs("#trace-profile").value === "ebpf" ||
+        (batch && collectBatchConfig().trace_profiles.includes("ebpf"));
+      qs("#probe-set-row").hidden = !enabled;
+      const select = qs("#probe-set");
+      const available = ebpf.probe_sets || ["full"];
+      for (const option of select.options) option.disabled = !available.includes(option.value);
+      const missing = ebpf.missing_tracepoints?.[select.value] || [];
+      const hint = !ebpf.can_attempt ? ebpf.message : ebpf.protocol_version === 1 ?
+        "旧版服务仅支持全量采集。更新请执行 sudo sh collector/ebpf/install.sh" :
+        missing.length ? "当前内核缺少 " + missing.join("、") : "同组对照使用相同探针，预热结束后开始采集。";
+      setText("#probe-hint", hint);
+    };
+    syncProbes();
+    qs("#trace-profile").addEventListener("change", syncProbes);
+    qs("#probe-set").addEventListener("change", syncProbes);
+    qs("#batch-traces")?.addEventListener("input", syncProbes);
     const syncGpuSearch = () => {
       const mode = qs("#opt-strategy").value;
       qs("#gpu-candidates-row").hidden = !["gpu_multi", "adaptive_multi"].includes(mode);
@@ -2262,6 +2302,7 @@
         qsa("#mode-switcher .seg-btn").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         syncWorkbenchModeUi(btn.dataset.mode || "single");
+        syncProbes();
       });
     });
 

@@ -52,9 +52,13 @@ def capabilities():
     cap = capability()
     mode = "本机受管采集入口" if cap.get("access_mode") == "systemd" else "直接采集"
     message = f"{mode}已就绪，选择 ebpf 后将在预热结束时挂载探针。" if cap["can_attempt"] else "采集未就绪，" + str(cap["reason"])
+    if cap.get("protocol_version") == 1:
+        message += " 旧版服务仅支持全量采集。按需选择探针前请更新服务。"
+    if cap.get("busy"):
+        message = "本机受管采集服务正在使用中。"
     return {"interface_version":"1.0","cache":{"ingest_ready":True,"source":"vLLM/cache module"},
             "ebpf":dict(cap,ingest_ready=True,automatic_start="when_requested_and_capable",
-                        status="ready_to_attempt" if cap["can_attempt"] else "unavailable",
+                        status="busy" if cap.get("busy") else "ready_to_attempt" if cap["can_attempt"] else "unavailable",
                         message=message),
             "trace_profiles":["off","sampling","ebpf"],"contracts_url":"/api/v1/interfaces","docs_url":"/docs"}
 

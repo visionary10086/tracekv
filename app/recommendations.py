@@ -74,6 +74,10 @@ def assess(out,manifest,summary):
         same &= manifest["config"].get("gpu_policy", "gpu_lru") == old_manifest["config"].get("gpu_policy", "gpu_lru")
         identity_keys=("model_weights_digest","workload_sha256","config.json_sha256","tokenizer_config.json_sha256","git_commit")
         result["identity_checks"]={k:bool(manifest.get(k)) and manifest.get(k)==old_manifest.get(k) for k in identity_keys}
+        if manifest["config"].get("trace_profile") == "ebpf":
+            from collector.quality import comparable
+            result["identity_checks"]["ebpf"] = comparable(
+                run.get("sources", {}).get("sched") or {} for run in (manifest, old_manifest))
         result["identity_checks"]["clean_worktree"]=manifest.get("git_worktree_dirty") is False and old_manifest.get("git_worktree_dirty") is False
         same &= all(result["identity_checks"].values())
         result["comparable_configuration"]=bool(same)

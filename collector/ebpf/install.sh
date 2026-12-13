@@ -15,7 +15,7 @@ test -d /run/systemd/system
 dest=/usr/local/lib/tracekv
 units=/etc/systemd/system
 install -d -o root -g root -m 0755 "$dest"
-install -o root -g root -m 0644 ebpf_service.py telemetry_full.bt "$dest/"
+install -o root -g root -m 0644 protocol.py probe_registry.py telemetry_full.bt ebpf_service.py "$dest/"
 install -o root -g root -m 0644 tracekv-ebpf@.service "$units/"
 tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT

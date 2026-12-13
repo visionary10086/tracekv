@@ -296,6 +296,12 @@ def build_run_decision_record(
         decision_summary = f"当前实验状态为 {status or 'unknown'}，保留配置与已采样本供排查。"
         next_action = "inspect_failure"
         apply_mode = "none"
+    elif ((manifest.get("sources", {}).get("sched") or {}).get("quality") or {}).get("status") == "degraded":
+        decision_code = "insufficient_data"
+        decision_label = "eBPF 采集证据不足，保留当前配置"
+        decision_summary = "请检查各探针计数与解析错误，补齐同一配置的采集记录后再比较策略。"
+        next_action = "inspect_telemetry"
+        apply_mode = "none"
     elif assessment:
         assess_status = assessment.get("status")
         if assess_status == "incomparable_configuration":
@@ -733,9 +739,13 @@ def _build_collect_channels(
         sched_raw = "unavailable"
     if ebpf_enabled and ext_ebpf and sched_raw in (None, "unavailable"):
         sched_raw = "ok"
-    if sched.get("dropped_events") or ext.get("errors") or any(g.get("dropped_events") for g in ext.get("groups", [])):
+    if ((sched.get("quality") or {}).get("status") == "degraded" or sched.get("dropped_events")
+            or ext.get("errors") or any(g.get("dropped_events") for g in ext.get("groups", []))):
         sched_raw = "failed"
     ebpf_status = _norm_channel_state(sched_raw, enabled=ebpf_enabled, is_running=is_running)
+    if ebpf_enabled and is_running and sched_raw not in ("failed", "error") and not ext_ebpf:
+        if sched_raw in (None, "unavailable", "starting") or sched.get("target_observed") is False:
+            ebpf_status = "pending"
 
     def _sampling_channel(key: str) -> str:
         raw = (srcs.get(key) or {}).get("status")
@@ -759,13 +769,13 @@ def _member_channels(members, profiles, running):
     for key, channel in channels.items():
         states = {row[key]["status"] for row in rows} - {"off"}
         if states:
-            channel["status"] = next(s for s in ("warning", "running", "ok") if s in states)
+            channel["status"] = next(s for s in ("warning", "running", "pending", "ok") if s in states)
     return channels
 
 
 def _collection_status(channels):
     states = {channel["status"] for channel in channels.values()}
-    return next(s for s in ("warning", "running", "ok", "off") if s in states)
+    return next(s for s in ("warning", "running", "pending", "ok", "off") if s in states)
 
 
 def find_previous_completed_run(results_root: Path | str, run_id: str) -> Path | None:
@@ -843,6 +853,10 @@ def build_run_report_view(
     sources = manifest.get("sources") or {}
     for src_name, src_state in sources.items():
         s_status = (src_state or {}).get("status")
+        quality = (src_state or {}).get("quality") or {}
+        if src_name == "sched" and quality.get("status") == "degraded":
+            issues.append(_issue("warning", "source:sched", "eBPF 证据不足，暂停自动采纳",
+                                 "、".join(quality["issues"]), quality.get("dropped_events")))
         if s_status == "failed":
             issues.append(_issue("warning", f"source:{src_name}", f"采集源 {src_name} 失败", src_state.get("error") or "采样过程中断。", s_status))
         elif s_status == "unavailable" and trace_profile != "off" and status != "running":
@@ -911,6 +925,7 @@ def build_run_report_view(
         "queued": "队列准备中",
         "starting_server": "加载模型中…",
         "warmup": "预热请求中…",
+        "attaching": "正在启动内核探针…",
         "measuring": f"采集中 {recorded_reqs}/{planned_reqs}",
         "stopping": "停止并保存数据…",
         "finished": "实验已结束",

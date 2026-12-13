@@ -7,6 +7,7 @@ from pydantic import Field, field_validator
 
 from contracts.cache import CPU_POLICIES, CachePolicy
 from app.timeline import records
+from collector.quality import comparable
 from contracts.platform import Contract
 from contracts.schema import utc_now
 from policy.monitoring import epoch
@@ -123,6 +124,8 @@ def snapshot_run(jobs, comparison_id, member, optimization_id=None):
         raise ValueError("Diagnosis does not belong to the selected run")
     sources = {"manifest.json", "requests.jsonl", "request_summary.json", "snapshots.jsonl", "kv_monitoring.json",
                "kv_transfers.jsonl", "kv_cpu_occupancy.jsonl", "diagnosis_record.json"}
+    if config.get("trace_profile") == "ebpf":
+        sources.update(("sched_summary.json", "sched_events.jsonl"))
     artifacts = {}
     for name in sorted(sources):
         path = folder / name
@@ -135,6 +138,7 @@ def snapshot_run(jobs, comparison_id, member, optimization_id=None):
     if "requests.jsonl" not in artifacts or "request_summary.json" not in artifacts:
         raise ValueError("Raw requests and request summary are required for a decision")
     return {"run_id": folder.name, "config": config, "artifacts": artifacts,
+            "collector": manifest.get("sources", {}).get("sched") or {},
             "identities": {key: manifest.get(key) for key in ("git_commit", "git_worktree_dirty",
                            "model_weights_digest", "config.json_sha256", "tokenizer_config.json_sha256", "workload_sha256")},
             "request_summary": read_json(folder / "request_summary.json"),
@@ -174,6 +178,9 @@ def build_decision(jobs, folder, profile, decision):
         pair[role] = snapshot_run(jobs, folder.name, member)
     if not pairs or any(set(pair) != {"baseline", "candidate"} for pair in pairs.values()):
         raise ValueError("Both policies are required in every repeat of the selected profile")
+    if profile == "ebpf" and decision.outcome == "accept" and not comparable(
+            run["collector"] for pair in pairs.values() for run in pair.values()):
+        raise ValueError("Incomplete or inconsistent eBPF evidence")
     rounds = []
     for repeat, pair in sorted(pairs.items()):
         before, after = pair["baseline"]["config"], pair["candidate"]["config"]

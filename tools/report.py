@@ -211,6 +211,21 @@ def run_report(out, manifest, analysis):
              f"- 错误: {manifest.get('error') or '无'}",
              "- 短负载结果仅用于链路验收；小样本分位数不能作为性能收益结论。", "", "## 数据与限制", ""]
     lines += ["- " + item for item in limits]
+    sched = manifest.get("sources", {}).get("sched") or {}
+    if manifest["config"].get("trace_profile") == "ebpf" and sched:
+        quality = sched.get("quality") or {}
+        lines += ["", "## 内核采集", "",
+                  f"- 采集方式 {sched.get('access_mode') or '未知'}，探针组合 {sched.get('probe_set', '未知')}",
+                  f"- 会话状态 {sched.get('phase', sched.get('status'))}，测量窗口内目标事件 {sched.get('event_count', '未知')}",
+                  f"- 质量判定 {quality.get('status', '未知')}，完整采集流计数见 sched_summary.json"]
+        if sched.get("error"):
+            lines.append("- 采集错误 " + sched["error"])
+        if quality.get("probes"):
+            lines += ["", "以下计数覆盖从启动到停止的完整采集流，包含测量窗口外的事件。", "",
+                      "| 探针 | 状态 | 内核输出 | 解析成功 | 估计丢失 |", "| --- | --- | ---: | ---: | ---: |"]
+            for name, group in quality["probes"].items():
+                values = [str(group[k]) if group[k] is not None else "—" for k in ("kernel", "parsed", "lost")]
+                lines.append(f"| {name} | {group['status']} | " + " | ".join(values) + " |")
     lines += ["", "## 调查提示", "",
               "- 提示类型: " + diagnosis["primary_bottleneck"],
               "- " + diagnosis["summary"],

@@ -14,6 +14,11 @@ def correlate(out, manifest, monitoring):
     result = {"version": 1, "status": "insufficient_data", "run_id": out.name,
               "causality_established": False, "window_ms": width * 1000,
               "findings": [], "missing": [], "source_counts": {}}
+    sched = manifest.get("sources", {}).get("sched") or {}
+    if (sched.get("quality") or {}).get("status") == "degraded":
+        result["missing"].append("reliable_target_ebpf")
+        result["quality_issues"] = sched["quality"]["issues"]
+        return result
     if start is None or end is None or end <= start:
         result["missing"].append("measurement_window")
         return result

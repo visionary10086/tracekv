@@ -15,4 +15,5 @@ venv/
 work/
 .tmp/
 results/*/
+results/.launch_preset.json
 !results/20261101-wsl-02/

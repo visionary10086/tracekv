@@ -45,7 +45,9 @@ sudo sh collector/ebpf/install.sh
 
 本机套接字只对安装时指定的账号开放。受管服务只执行安装到 `/usr/local/lib/tracekv` 的固定探针，采集范围限于该账号启动的推理会话。更新探针或受管服务后，重新执行安装脚本。停用入口可执行 `sudo systemctl disable --now tracekv-ebpf.socket`。
 
-采集进程的权限边界、探针组合、数据质量检查和优化控制器接入见 [独立特权采集进程完善方案](docs/ebpf-collector-plan.md)。
+新版服务支持 `full`（全量）、`light`（调度与 CPU）、`memory`（缺页、回收与规整）和 `sync`（调度、CPU 与 Futex）。可在实验工作台选择，或在 JSON 配置中加入 `"trace_profile": "ebpf", "ebpf": {"probe_set": "light"}`。不指定组合时默认使用 `full`。
+
+升级旧版时，在没有运行中采集任务的情况下重新执行 `sudo sh collector/ebpf/install.sh`，然后重启普通用户 Web 服务。旧版入口仅支持 `full`。新版的 `GET /api/v1/integrations` 返回 `ebpf.protocol_version=2` 及当前内核可用的 `probe_sets`。采集阶段、目标事件和计数核对结果见 `manifest.json` 的 `sources.sched` 与 `sched_summary.json`。设计与验收清单见 [独立特权采集进程完善方案](docs/ebpf-collector-plan.md)。
 
 ## 统一实验命令
 

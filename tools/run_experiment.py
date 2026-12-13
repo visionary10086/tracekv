@@ -18,7 +18,8 @@ from uuid import uuid4
 
 from app.monitor import Monitor
 from app.runtime import identity, PortLease
-from app.collectors import capability, SchedulerSession
+from app.collectors import capability, require_profile, SchedulerSession
+from collector.ebpf.probe_registry import PROFILES
 from tools.slo import evaluate as evaluate_slo
 from collector.correlator import diagnose_system_bottlenecks, generate_aligned_snapshots
 from contracts.schema import utc_now
@@ -65,6 +66,7 @@ def validate_config(config):
         "max_model_len": 1024, "max_num_seqs": 4, "port": 8000, "sample_interval_ms": 1000,
         "timeout": 120, "startup_timeout": 600,
         "trace_profile": "sampling", "seed": 0, "batch_invariant": False,
+        "ebpf": {"probe_set": "full"},
         "slo_ttft_ms": None, "slo_e2e_ms": None, "slo_tpot_ms": None,
         "monitoring_profile": {},
     }
@@ -86,6 +88,12 @@ def validate_config(config):
         raise ValueError("batch_invariant must be a boolean")
     if cfg["trace_profile"] not in ("off", "sampling", "ebpf"):
         raise ValueError("trace_profile must be off, sampling or ebpf")
+    options = cfg["ebpf"]
+    if (not isinstance(options, dict) or set(options) - {"probe_set"}
+            or not isinstance(options.get("probe_set", "full"), str)
+            or options.get("probe_set", "full") not in PROFILES):
+        raise ValueError("Expected ebpf.probe_set in " + ", ".join(PROFILES))
+    cfg["ebpf"] = {"probe_set": options.get("probe_set", "full")}
     if type(cfg["seed"]) is not int or not 0 <= cfg["seed"] <= 2147483647:
         raise ValueError("seed must be an integer in [0, 2147483647]")
     for key in ("slo_ttft_ms", "slo_e2e_ms", "slo_tpot_ms"):
@@ -213,7 +221,10 @@ def analyze(out, monitoring_profile=None):
     sched_events_path = out / "sched_events.jsonl"
     sched_summary_path = out / "sched_summary.json"
     ebpf_aligned = []
-    sched_failed = manifest.get("sources", {}).get("sched", {}).get("status") == "failed"
+    sched = manifest.get("sources", {}).get("sched", {})
+    sched_failed = sched.get("status") == "failed" or (sched.get("quality") or {}).get("status") == "degraded"
+    if sched_failed:
+        limits.append("内核采集异常或计数不完整，已保留原始记录，本次诊断不采用这些指标。")
     if not sched_failed and sched_events_path.is_file() and sched_summary_path.is_file():
         bucket_sec = max(0.1, manifest["config"]["sample_interval_ms"] / 1000)
         ebpf_aligned = generate_aligned_snapshots(
@@ -348,6 +359,8 @@ def execute(out, cfg, live=None):
 
     def cancel(*_):
         stop.set()
+        if collector is not None:
+            collector.stop_event.set()
         if server is not None:
             try:
                 os.killpg(server.pid, signal.SIGTERM)
@@ -383,9 +396,14 @@ def execute(out, cfg, live=None):
             lease.acquire(out.name)
             gpu_lease.acquire(out.name)
         if cfg["trace_profile"] == "ebpf":
-            ebpf = capability()
-            if not ebpf["can_attempt"]:
-                raise RuntimeError("eBPF required: " + str(ebpf["reason"]))
+            profile = cfg.get("ebpf", {}).get("probe_set", "full")
+            manifest["sources"]["sched"] = {"status": "starting", "phase": "checking", "probe_set": profile}
+            try:
+                require_profile(capability(), profile)
+            except RuntimeError as exc:
+                manifest["sources"]["sched"].update(status="failed", phase="failed", error=str(exc))
+                raise RuntimeError("eBPF required: " + str(exc)) from exc
+            manifest["sources"]["sched"]["phase"] = "waiting_for_model"
         if stop.is_set():
             raise InterruptedError("Experiment cancelled before startup")
         if platform.system() != "Linux":
@@ -497,12 +515,24 @@ def execute(out, cfg, live=None):
                 raise RuntimeError("Warmup request failed; inspect warmup.jsonl")
 
         if cfg["trace_profile"] == "ebpf":
-            collector = SchedulerSession(out, server.pid).start()
+            if not manifest.get("server_identity") or server.poll() is not None:
+                raise RuntimeError("Cannot confirm inference launcher identity")
+            collector = SchedulerSession(out, server.pid, profile=profile, expected_identity=manifest["server_identity"])
+            manifest["phase"] = "attaching"
+            manifest["sources"]["sched"] = collector.state()
+            write_json(out / "manifest.json", manifest)
+            collector.start()
             collector.wait_ready(stop)
             manifest["sources"]["sched"] = collector.state()
 
         def sample():
             value = monitor.sample()
+            if collector is not None:
+                current = collector.state()
+                value["source_status"]["sched"] = {k: current[k] for k in
+                    ("status", "phase", "probe_set", "target_observed", "event_count", "error")}
+            else:
+                value["source_status"]["sched"] = manifest["sources"]["sched"]
             append_json(out / "snapshots.jsonl", value)
             for domain, filename in (("kv", "kv_samples.jsonl"), ("gpu", "gpu_samples.jsonl"), ("system", "system_samples.jsonl")):
                 append_json(out / filename, dict(value[domain], run_id=out.name, timestamp=value["timestamp"],
@@ -550,6 +580,7 @@ def execute(out, cfg, live=None):
         pool = ThreadPoolExecutor(max_workers=cfg["concurrency"])
         pending = {}
         next_index = 0
+        next_progress = 0
         try:
             while next_index < cfg["requests"] or pending:
                 if stop.is_set():
@@ -571,7 +602,11 @@ def execute(out, cfg, live=None):
                     records.append(record)
                     append_json(out / "requests.jsonl", record)
                 manifest["recorded_requests"] = len(records)
-                write_json(out / "manifest.json", manifest)
+                if done or time.monotonic() >= next_progress:
+                    if collector is not None:
+                        manifest["sources"]["sched"] = collector.state()
+                    write_json(out / "manifest.json", manifest)
+                    next_progress = time.monotonic() + 1
         finally:
             if stop.is_set() or pending:
                 stop_server(server)
@@ -596,22 +631,35 @@ def execute(out, cfg, live=None):
     except Exception as exc:
         manifest["status"] = "interrupted" if stop.is_set() else "failed"
         manifest["error"] = str(exc)
+        if collector is not None and not collector.ready_event.is_set():
+            collector.error = collector.error or str(exc)
     finally:
         sampler_stop.set()
         if sampling_thread:
             sampling_thread.join(timeout=8)
         if measurement_start and "measurement_finished_at_utc" not in manifest:
             manifest["measurement_finished_at_utc"] = utc_now()
+            manifest["measurement_end_ns"] = time.monotonic_ns()
             manifest["measurement_seconds"] = time.monotonic() - measurement_start
         if collector is not None:
             try:
-                manifest["sources"]["sched"] = collector.stop()
+                collector.stop_event.set()
+                manifest["sources"]["sched"] = collector.state()
+                write_json(out / "manifest.json", manifest)
+            except OSError as exc:
+                collector.error = collector.error or str(exc)
+            try:
+                manifest["sources"]["sched"] = collector.stop(cancelled=stop.is_set(),
+                    start_ns=manifest.get("measurement_start_ns"), end_ns=manifest.get("measurement_end_ns"))
             except Exception as exc:
                 collector.error = str(exc)
-                manifest["sources"]["sched"] = {"status":"failed","error":str(exc)}
+                manifest["sources"]["sched"] = collector.state()
             if collector.error and manifest.get("status") == "completed":
                 manifest["status"] = "failed"
                 manifest["error"] = "Required collector failed: " + collector.error
+        elif manifest["sources"]["sched"].get("status") == "starting":
+            manifest["sources"]["sched"].update(status="unavailable", phase="not_started",
+                                                error=manifest.get("error") or "Measurement not started")
         if sampling_enabled and server and server.poll() is None and measurement_start:
             try:
                 sample()

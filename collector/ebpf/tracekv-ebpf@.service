@@ -15,4 +15,5 @@ RestrictAddressFamilies=AF_UNIX AF_NETLINK
 LimitMEMLOCK=infinity
 UMask=0077
 TimeoutStopSec=10
+RuntimeMaxSec=24h
 KillMode=control-group

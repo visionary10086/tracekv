@@ -34,7 +34,7 @@ class Monitor:
             "gpu": {"status": "ok" if gpu["source"] != "unavailable" else "unavailable",
                     "error": None if gpu["source"] != "unavailable" else "GPU telemetry unavailable or unsupported"},
             "kv": {"status": "unavailable", "error": "vLLM metrics URL not configured"},
-            "sched": {"status": "unavailable", "error": "eBPF live collection not connected in this milestone"},
+            "sched": {"status": "disabled", "error": "No managed inference session in this host sample"},
         }
         if self.adapter:
             try:

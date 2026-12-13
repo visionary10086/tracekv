@@ -145,6 +145,8 @@ class CollectorStats:
     kernel_reclaim_matched: int | None = None
     kernel_compact_matched: int | None = None
     kernel_futex_matched: int | None = None
+    kernel_counts: dict[str, int] = field(default_factory=dict)
+    filtered_count: int = 0
     min_ns: int | None = None
     max_ns: int | None = None
     sum_ns: int = 0
@@ -533,14 +535,45 @@ class ThreadTracker:
         target_pids: list[int] | set[int] | None = None,
         target_comm: str | None = None,
         auto_expand: bool = True,
+        session_leader: int | None = None,
+        scoped_stream: bool = False,
     ):
         self.target_pids: list[int] | None = list(target_pids) if target_pids is not None else None
         self.target_comm: str | None = target_comm
         self.auto_expand: bool = auto_expand
+        self.session_leader = session_leader
+        self.scoped_stream = scoped_stream
+        self._checked_until: dict[int, float] = {}
         self._target_tids: set[int] = set(self.target_pids) if self.target_pids else set()
         self._tid_to_tgid: dict[int, int] = {}
-        if self.target_pids and self.auto_expand:
+        if self.target_pids and self.auto_expand and session_leader is None:
             self.refresh()
+
+    def _in_session(self, tid):
+        """Recheck live thread ownership. Never infer a TGID from a TID."""
+        if tid <= 0:
+            return False
+        now = time.monotonic()
+        if self._checked_until.get(tid, 0) > now:
+            return True
+        self._tid_to_tgid.pop(tid, None)
+        try:
+            task = Path(f"/proc/{tid}")
+            if task.stat().st_uid != os.getuid() or os.getsid(tid) != self.session_leader:
+                return False
+            owner = self.resolve_tgid_from_proc(tid)
+            if owner is not None:
+                self._tid_to_tgid[tid] = owner
+            self._checked_until[tid] = now + 1
+        except (FileNotFoundError, ProcessLookupError):
+            # Only the privileged fixed probe already enforced UID, SID and PID
+            # namespace at event time. A short-lived thread can exit before read.
+            if not self.scoped_stream:
+                return False
+        except OSError:
+            return False
+        self._target_tids.add(tid)
+        return True
 
     def refresh(self) -> None:
         """Scan /proc/<pid>/task for all target PIDs to update active TIDs and TGID map."""
@@ -567,7 +600,9 @@ class ThreadTracker:
             return False
 
         pid_match = True
-        if self.target_pids is not None:
+        if self.session_leader is not None:
+            pid_match = self._in_session(tid)
+        elif self.target_pids is not None:
             if tid in self._target_tids:
                 pid_match = True
             elif self.auto_expand:
@@ -598,7 +633,7 @@ class ThreadTracker:
             status_path = Path(f"/proc/{tid}/status")
             if not status_path.exists():
                 return None
-            for line in status_path.read_text(encoding="utf-8").splitlines():
+            for line in status_path.read_text(encoding="utf-8", errors="replace").splitlines():
                 if line.startswith("Tgid:"):
                     return int(line.split(":")[1].strip())
         except (OSError, ValueError, IndexError):
@@ -641,6 +676,8 @@ def event_to_jsonl(
     pid_val = None
     if tracker is not None:
         is_target = tracker.matches(event.tid, event.comm)
+        if is_target and tracker.session_leader is not None:
+            pid_val = tracker.resolve_tgid(event.tid)
     else:
         is_target = _matches_target(event, target_pids, target_comm) if (
             target_pids is not None or target_comm is not None
@@ -761,6 +798,9 @@ def process_stream(
     target_pids: list[int] | None = None,
     target_comm: str | None = None,
     target_only_output: bool = False,
+    session_leader: int | None = None,
+    scoped_stream: bool = False,
+    progress: dict | None = None,
 ) -> CollectorResult:
     """Read lines from *stream*, parse events, optionally write JSONL to *output*.
 
@@ -784,7 +824,20 @@ def process_stream(
         target_pids=target_pids,
         target_comm=target_comm,
     )
-    tracker = ThreadTracker(target_pids=target_pids, target_comm=target_comm)
+    tracker = ThreadTracker(target_pids=target_pids, target_comm=target_comm,
+                            session_leader=session_leader, scoped_stream=scoped_stream)
+
+    def observe(tid, comm, timestamp):
+        matched = tracker.matches(tid, comm)
+        if not matched:
+            if target_only_output:
+                result.stats.filtered_count += 1
+        elif progress is not None:
+            progress.setdefault("first_target_ns", timestamp)
+            progress["last_target_ns"] = timestamp
+            progress["target_events"] = progress.get("target_events", 0) + 1
+            progress["target_threads"] = len(tracker._target_tids)
+        return matched
     sample_reservoir: list[int] = []
     target_reservoir: list[int] = []
     target_stats = CollectorStats() if scope != "system" else None
@@ -803,8 +856,11 @@ def process_stream(
 
         if line.startswith(_STAT_PREFIX):
             parsed = parse_stat(line)
-            if parsed is not None:
+            if parsed is None or parsed[1] < 0 or parsed[0] in result.stats.kernel_counts:
+                result.stats.parser_error_count += 1
+            else:
                 name, value = parsed
+                result.stats.kernel_counts[name] = value
                 if name == "unmatched_switch":
                     result.stats.unmatched_switch_count = value
                 elif name == "dup_wakeup":
@@ -819,28 +875,14 @@ def process_stream(
                     result.stats.kernel_oncpu_matched = value
                 elif name == "map_overflow":             # E0
                     result.stats.map_overflow_count = value
-                elif name == "minor_faults":
-                    result.stats.minor_fault_count = value
-                elif name == "major_faults":
-                    result.stats.major_fault_count = value
-                elif name == "user_faults":
-                    result.stats.user_fault_count = value
-                elif name == "kernel_faults":
-                    result.stats.kernel_fault_count = value
                 elif name == "reclaim_matched":
                     result.stats.kernel_reclaim_matched = value
-                    result.stats.reclaim_event_count = max(result.stats.reclaim_event_count, value)
                 elif name == "compact_matched":
                     result.stats.kernel_compact_matched = value
-                    result.stats.compaction_event_count = max(result.stats.compaction_event_count, value)
                 elif name == "futex_matched":
                     result.stats.kernel_futex_matched = value
-                    result.stats.futex_event_count = max(result.stats.futex_event_count, value)
                 elif name in ("dropped", "dropped_events"):
                     result.stats.dropped_events_count = value
-                if name in ("minor_faults", "major_faults", "user_faults", "kernel_faults"):
-                    result.stats.page_fault_count = (result.stats.minor_fault_count + result.stats.major_fault_count
-                                                     + result.stats.user_fault_count + result.stats.kernel_fault_count)
             continue
 
         # E0: kernel clock anchor line
@@ -858,13 +900,13 @@ def process_stream(
                 continue
             result.stats.runwait_event_count += 1
             # Write RUNWAIT events to JSONL output with metric tag and resolved TGID
-            if output is not None and (not target_only_output or tracker.matches(rw.tid, rw.comm)):
+            rw_is_target = observe(rw.tid, rw.comm, rw.switch_ns)
+            if output is not None and (not target_only_output or rw_is_target):
                 rw_wall_ns = (
                     to_wall_ns(rw.switch_ns, result.kernel_clock_anchor)
                     if hasattr(result, "kernel_clock_anchor") and result.kernel_clock_anchor
                     else None
                 )
-                rw_is_target = tracker.matches(rw.tid, rw.comm)
                 rw_tgid = tracker.resolve_tgid(rw.tid) if rw_is_target else None
                 rw_record = {
                     "metric": "runnable_wait",
@@ -893,13 +935,13 @@ def process_stream(
                     oncpu_comm = parts[5].strip()
                     if oncpu_dur_ns >= 0 and oncpu_tid >= 0:
                         result.stats.oncpu_event_count += 1
-                        if output is not None and (not target_only_output or tracker.matches(oncpu_tid, oncpu_comm)):
+                        oncpu_is_tgt = observe(oncpu_tid, oncpu_comm, oncpu_end_ns)
+                        if output is not None and (not target_only_output or oncpu_is_tgt):
                             oncpu_wall = (
                                 to_wall_ns(oncpu_end_ns, result.kernel_clock_anchor)
                                 if hasattr(result, "kernel_clock_anchor") and result.kernel_clock_anchor
                                 else None
                             )
-                            oncpu_is_tgt = tracker.matches(oncpu_tid, oncpu_comm)
                             oncpu_tgid = tracker.resolve_tgid(oncpu_tid) if oncpu_is_tgt else None
                             oncpu_record = {
                                 "metric": "on_cpu",
@@ -941,20 +983,20 @@ def process_stream(
                         result.stats.user_fault_count += 1
                     else:
                         result.stats.kernel_fault_count += 1
-                    if output is not None and (not target_only_output or tracker.matches(f_tid, f_comm)):
+                    f_is_tgt = observe(f_tid, f_comm, f_ts_ns)
+                    if output is not None and (not target_only_output or f_is_tgt):
                         f_wall_ns = (
                             to_wall_ns(f_ts_ns, result.kernel_clock_anchor)
                             if hasattr(result, "kernel_clock_anchor") and result.kernel_clock_anchor
                             else None
                         )
-                        f_is_tgt = tracker.matches(f_tid, f_comm)
                         f_record = {
                             "metric": f_type,
                             "run_id": run_id,
                             "timestamp_ns": f_ts_ns,
                             "timestamp_wall_ns": f_wall_ns,
                             "value": 0,
-                            "pid": None,
+                            "pid": tracker.resolve_tgid(f_tid) if session_leader else None,
                             "tid": f_tid,
                             "cpu": None,
                             "comm": f_comm,
@@ -975,20 +1017,20 @@ def process_stream(
                     r_tid = int(parts[2])
                     r_dur_ns = int(parts[3])
                     result.stats.reclaim_event_count += 1
-                    if output is not None and (not target_only_output or tracker.matches(r_tid, "")):
+                    r_is_tgt = observe(r_tid, "", r_end_ns)
+                    if output is not None and (not target_only_output or r_is_tgt):
                         r_wall_ns = (
                             to_wall_ns(r_end_ns, result.kernel_clock_anchor)
                             if hasattr(result, "kernel_clock_anchor") and result.kernel_clock_anchor
                             else None
                         )
-                        r_is_tgt = tracker.matches(r_tid, "")
                         r_record = {
                             "metric": "direct_reclaim",
                             "run_id": run_id,
                             "timestamp_ns": r_end_ns,
                             "timestamp_wall_ns": r_wall_ns,
                             "value": r_dur_ns,
-                            "pid": None,
+                            "pid": tracker.resolve_tgid(r_tid) if session_leader else None,
                             "tid": r_tid,
                             "cpu": None,
                             "comm": "",
@@ -1009,20 +1051,20 @@ def process_stream(
                     c_tid = int(parts[2])
                     c_dur_ns = int(parts[3])
                     result.stats.compaction_event_count += 1
-                    if output is not None and (not target_only_output or tracker.matches(c_tid, "")):
+                    c_is_tgt = observe(c_tid, "", c_end_ns)
+                    if output is not None and (not target_only_output or c_is_tgt):
                         c_wall_ns = (
                             to_wall_ns(c_end_ns, result.kernel_clock_anchor)
                             if hasattr(result, "kernel_clock_anchor") and result.kernel_clock_anchor
                             else None
                         )
-                        c_is_tgt = tracker.matches(c_tid, "")
                         c_record = {
                             "metric": "compaction",
                             "run_id": run_id,
                             "timestamp_ns": c_end_ns,
                             "timestamp_wall_ns": c_wall_ns,
                             "value": c_dur_ns,
-                            "pid": None,
+                            "pid": tracker.resolve_tgid(c_tid) if session_leader else None,
                             "tid": c_tid,
                             "cpu": None,
                             "comm": "",
@@ -1044,20 +1086,20 @@ def process_stream(
                     fu_dur_ns = int(parts[3])
                     fu_comm = parts[5].strip()
                     result.stats.futex_event_count += 1
-                    if output is not None and (not target_only_output or tracker.matches(fu_tid, fu_comm)):
+                    fu_is_tgt = observe(fu_tid, fu_comm, fu_end_ns)
+                    if output is not None and (not target_only_output or fu_is_tgt):
                         fu_wall_ns = (
                             to_wall_ns(fu_end_ns, result.kernel_clock_anchor)
                             if hasattr(result, "kernel_clock_anchor") and result.kernel_clock_anchor
                             else None
                         )
-                        fu_is_tgt = tracker.matches(fu_tid, fu_comm)
                         fu_record = {
                             "metric": "blocked",
                             "run_id": run_id,
                             "timestamp_ns": fu_end_ns,
                             "timestamp_wall_ns": fu_wall_ns,
                             "value": fu_dur_ns,
-                            "pid": None,
+                            "pid": tracker.resolve_tgid(fu_tid) if session_leader else None,
                             "tid": fu_tid,
                             "cpu": None,
                             "comm": fu_comm,
@@ -1094,7 +1136,7 @@ def process_stream(
                     sample_reservoir[j] = event.latency_ns
 
             # Target process filtering with dynamic thread tree awareness
-            is_target = tracker.matches(event.tid, event.comm)
+            is_target = observe(event.tid, event.comm, event.switch_ns)
 
             if is_target and target_stats is not None:
                 target_stats.event_count += 1
@@ -1235,6 +1277,9 @@ def run_collector(
     target_comm: str | None = None,
     ready_event: threading.Event | None = None,
     target_only_output: bool = False,
+    session_leader: int | None = None,
+    profile: str = "full",
+    progress: dict | None = None,
 ) -> CollectorResult:
     """Launch bpftrace and collect scheduler latency events in real-time.
 
@@ -1302,6 +1347,9 @@ def run_collector(
     if local_ids or (target_pids and len(target_pids) == 1 and Path(script).is_file()):
         # bpftrace 0.20 has no -D. Prepend definitions to the probe text.
         source = Path(script).read_text(encoding="utf-8")
+        if profile != "full":
+            from collector.ebpf.probe_registry import select_probes
+            source = select_probes(source, profile)
         if source.startswith("#!"):
             source = source.partition("\n")[2]
         definitions = ("#define TRACEKV_LOCAL_PIDS 1" if local_ids else
@@ -1436,6 +1484,7 @@ def run_collector(
                 target_pids=target_pids,
                 target_comm=target_comm,
                 target_only_output=target_only_output,
+                session_leader=session_leader, progress=progress,
             )
         except KeyboardInterrupt:
             _send_sigint()
@@ -1447,6 +1496,7 @@ def run_collector(
                 target_pids=target_pids,
                 target_comm=target_comm,
                 target_only_output=target_only_output,
+                session_leader=session_leader, progress=progress,
             )
 
         # Merge results

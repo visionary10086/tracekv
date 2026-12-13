@@ -343,6 +343,10 @@ def generate_aligned_snapshots(
                     try:
                         record = json.loads(line)
                         mono_ns = record.get("timestamp_ns")
+                        begin = summary.get("measurement_start_ns")
+                        finish = summary.get("measurement_end_ns")
+                        if (begin is not None and mono_ns < begin) or (finish is not None and mono_ns >= finish):
+                            continue
                         val_ns = record.get("value")
                         metric = record.get("metric", "wakeup_to_run_latency")
                         is_tgt = bool(record.get("is_target", False))
@@ -660,6 +664,23 @@ def generate_aligned_snapshots(
             "kv_intervals": kv_intervals,
         }
 
+        if "probes" in summary:
+            enabled = summary["probes"]
+            if "scheduler" not in enabled:
+                snapshot.pop("sched")
+            else:
+                sources["sched"] = sched_source
+                if (summary.get("collector") or {}).get("access_mode") == "systemd":
+                    sched_section.pop("system_baseline", None)
+            if "page_fault" not in enabled:
+                snapshot.pop("memory_stalls")
+            else:
+                # The built-in tracepoints have no major/minor classification.
+                memory_stalls_section.update(minor_page_faults=None, major_page_faults=None)
+                if "page_faults" in system_section:
+                    system_section["page_faults"].update(minor=None, major=None)
+            if "futex" not in enabled:
+                snapshot.pop("synchronization")
         # Strict validation
         validated = validate_snapshot(snapshot)
         snapshots.append(validated)

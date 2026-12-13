@@ -11,7 +11,8 @@ from uuid import uuid4
 from contracts.schema import utc_now
 from contracts.cache import CPU_POLICIES
 from app.runtime import identity, alive
-from app.collectors import capability
+from app.collectors import capability, require_profile
+from collector.quality import comparable
 from app.provenance import build_decision, read_json, output_digest
 from tools.run_experiment import validate_config, write_json, analyze
 
@@ -42,9 +43,10 @@ def validate_request(data):
     if isinstance(threshold,bool) or not isinstance(threshold,(int,float)) or not math.isfinite(threshold) or not 0<=threshold<=100:
         raise ValueError("effect_threshold_pct must be finite in [0,100]")
     if "ebpf" in traces:
-        ebpf = capability()
-        if not ebpf["can_attempt"]:
-            raise ValueError("Requested eBPF profile unavailable: " + str(ebpf["reason"]))
+        try:
+            require_profile(capability(), base["ebpf"]["probe_set"])
+        except RuntimeError as exc:
+            raise ValueError("Requested eBPF profile unavailable: " + str(exc)) from exc
     return dict(optimization_id=task,base_config=base,policies=policies,trace_profiles=traces,repetitions=repetitions,
                 cpu_kv_blocks=cpu,order_seed=seed,effect_threshold_pct=threshold)
 
@@ -121,6 +123,12 @@ def summarize_comparison(folder, result_root):
                 and not cell["failed_or_interrupted"] and not baseline["failed_or_interrupted"]
                 and not cell["pending"] and not baseline["pending"])
             enough=paired_complete and all((m.get("summary") or {}).get("successful_requests",0)>=100 for m in cell["members"]+baseline["members"])
+            if paired_complete and cell["trace_profile"] == "ebpf":
+                cell["telemetry_comparable"] = comparable(
+                    m.get("source_status", {}).get("sched", {}) for m in cell["members"] + baseline["members"])
+                if not cell["telemetry_comparable"]:
+                    cell["comparison_reason"] = "ebpf_quality_or_profile_mismatch"
+                    enough = False
             if enough and cell["output_consistency"]:
                 ours=cell["descriptive_statistics"]["client_e2e_ms_p95"]["mean"]
                 theirs=baseline["descriptive_statistics"]["client_e2e_ms_p95"]["mean"]

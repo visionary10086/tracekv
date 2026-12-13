@@ -112,8 +112,18 @@
               <select id="trace-profile" class="glass-select">
                 <option value="off">off（关闭采样）</option>
                 <option value="sampling" selected>sampling（GPU/主机/vLLM 采样）</option>
-                <option value="ebpf">ebpf（全栈 eBPF 内核 + 采样）</option>
+                <option value="ebpf">ebpf（内核探针 + 采样）</option>
               </select>
+            </label>
+            <label id="probe-set-row" class="field-group" hidden>
+              <span class="field-label">eBPF 探针组合</span>
+              <select id="probe-set" class="glass-select" aria-describedby="probe-hint">
+                <option value="full">全量 · 六类探针</option>
+                <option value="light">轻量 · 调度与 CPU 运行时间</option>
+                <option value="memory">内存 · 缺页、回收与规整</option>
+                <option value="sync">同步 · 调度、CPU 与 Futex</option>
+              </select>
+              <span id="probe-hint" class="section-sub" role="status"></span>
             </label>
             <label><input type="checkbox" id="batch-invariant" /> 确定性推理（需要 Linux C 工具链）</label>
             <label class="field-group">
@@ -257,6 +267,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=3"></script>
+  <script src="/static/app.js?v=4"></script>
 </body>
 </html>
