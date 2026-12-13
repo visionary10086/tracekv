@@ -880,7 +880,7 @@ def build_run_report_view(
         f_status = finding.get("status")
         if f_status == "triggered":
             issues.append(_issue("warning", "kv_monitoring", f"KV 规则触发：{finding.get('name')}", finding.get("next_check") or "触发监测阈值。", finding.get("id")))
-        elif f_status == "insufficient_data":
+        elif f_status == "insufficient_data" and finding.get("applicable") is not False:
             insufficient_kv_names.append(finding.get("name") or finding.get("id") or "未命名规则")
     if insufficient_kv_names:
         issues.append(_issue(
@@ -1253,12 +1253,27 @@ def build_optimization_report_view(results_root: Path | str, task_id: str) -> di
     }
 
 
+def _comparability_group(cfg: dict[str, Any]) -> tuple[str, str]:
+    """Build a comparability group key and readable label for fair historical ranking."""
+    model_name = Path(str(cfg.get("model_path") or "")).name or "unknown"
+    workload_name = Path(str(cfg.get("workload_path") or "")).name or "unknown"
+    req = cfg.get("requests")
+    conc = cfg.get("concurrency")
+    max_tok = cfg.get("max_tokens")
+    max_len = cfg.get("max_model_len")
+    gpu_blk = cfg.get("gpu_kv_blocks")
+    key = f"{model_name}|{workload_name}|req={req}|conc={conc}|tok={max_tok}|len={max_len}|gpu={gpu_blk}"
+    label = f"{model_name} · {workload_name} · req={req} · conc={conc} · gpu={gpu_blk} · tok={max_tok}/len={max_len}"
+    return key, label
+
+
 def build_recent_trend(
     results_root: Path | str,
     limit: int = 10,
     group_by: str | None = None,
+    comparability_group: str | None = None,
 ) -> dict[str, Any]:
-    """Build a baseline-indexed quantitative score trend across the most recent completed runs."""
+    """Build a baseline-indexed quantitative score trend within a comparable experiment group."""
     root = Path(results_root)
     capped = max(1, min(30, int(limit)))
     allowed_groups = {"gpu_kv_blocks", "cpu_kv_blocks", "concurrency", "policy", "gpu_policy"}
@@ -1287,6 +1302,7 @@ def build_recent_trend(
                 excluded_reasons["missing_summary"] = excluded_reasons.get("missing_summary", 0) + 1
                 continue
             cfg = manifest.get("config") or {}
+            comp_key, comp_label = _comparability_group(cfg)
             record = _read_json(folder / "decision_record.json") or {}
             dec = record.get("final_decision") or {}
             total_rec = summary.get("requests") or 0
@@ -1303,6 +1319,10 @@ def build_recent_trend(
                 "cpu_kv_blocks": cfg.get("cpu_kv_blocks"),
                 "requests": cfg.get("requests"),
                 "concurrency": cfg.get("concurrency"),
+                "max_tokens": cfg.get("max_tokens"),
+                "max_model_len": cfg.get("max_model_len"),
+                "comparability_group": comp_key,
+                "comparability_label": comp_label,
                 "e2e_p95_ms": e2e,
                 "ttft_p95_ms": ttft,
                 "throughput_tok_s": tps,
@@ -1312,22 +1332,48 @@ def build_recent_trend(
             })
 
     candidates.sort(key=lambda r: (r["created_at_utc"], r["run_id"]))
-    recent = candidates[-capped:]
-    if not recent:
+    if not candidates:
         return {
             "count": 0,
             "excluded_count": excluded_count,
             "excluded_reasons": excluded_reasons,
             "group_by": active_group_by,
             "grouped_summary": [],
+            "comparability_group": None,
+            "comparability_label": None,
+            "comparability_groups": [],
+            "other_groups_count": 0,
             "baseline_run_id": None,
             "best_run_id": None,
             "best_score": None,
             "latest_score": None,
             "latest_vs_baseline_pct": None,
-            "formula": "以窗口内首个完成实验为基准 100 分（E2E 45% + TTFT 25% + 吞吐 30%，乘以请求成功率）",
+            "formula": "仅在相同模型/负载/请求数/并发/容量/长度条件内，以首个完成实验为基准 100 分（E2E 45% + TTFT 25% + 吞吐 30%，乘以成功率）",
             "items": [],
         }
+
+    comp_buckets: dict[str, list[dict[str, Any]]] = {}
+    for row in candidates:
+        comp_buckets.setdefault(row["comparability_group"], []).append(row)
+    comparability_groups = [
+        {
+            "key": key,
+            "label": rows[-1]["comparability_label"],
+            "count": len(rows),
+            "latest_run_id": rows[-1]["run_id"],
+            "latest_at_utc": rows[-1]["created_at_utc"],
+        }
+        for key, rows in comp_buckets.items()
+    ]
+    comparability_groups.sort(key=lambda g: (g["latest_at_utc"], g["latest_run_id"]), reverse=True)
+    if comparability_group and comparability_group in comp_buckets:
+        active_comp_key = comparability_group
+    else:
+        active_comp_key = candidates[-1]["comparability_group"]
+    group_rows = comp_buckets[active_comp_key]
+    active_comp_label = group_rows[-1]["comparability_label"]
+    other_groups_count = len(candidates) - len(group_rows)
+    recent = group_rows[-capped:]
 
     ref = recent[0]
     ref_e2e = next((r["e2e_p95_ms"] for r in recent if r["e2e_p95_ms"] not in (None, 0.0)), None)
@@ -1412,6 +1458,10 @@ def build_recent_trend(
         "excluded_reasons": excluded_reasons,
         "group_by": active_group_by,
         "grouped_summary": grouped_summary,
+        "comparability_group": active_comp_key,
+        "comparability_label": active_comp_label,
+        "comparability_groups": comparability_groups,
+        "other_groups_count": other_groups_count,
         "baseline_run_id": ref["run_id"],
         "best_run_id": best["run_id"] if best else None,
         "best_score": best["composite_score"] if best else None,
@@ -1420,7 +1470,7 @@ def build_recent_trend(
         "latest_score": latest["composite_score"] if latest else None,
         "latest_vs_baseline_pct": latest["delta_vs_base_pct"] if latest else None,
         "latest_vs_previous_pct": latest["delta_vs_prev_pct"] if latest else None,
-        "formula": "以窗口内首个完成实验为基准 100 分（E2E 45% + TTFT 25% + 吞吐 30%，乘以请求成功率）",
+        "formula": "仅在相同模型/负载/请求数/并发/容量/长度条件内，以首个完成实验为基准 100 分（E2E 45% + TTFT 25% + 吞吐 30%，乘以成功率）",
         "items": items,
     }
 

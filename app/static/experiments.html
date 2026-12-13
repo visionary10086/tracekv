@@ -83,6 +83,8 @@
             <span id="status-line" class="section-sub">正在检测模型、负载与 eBPF 运行环境…</span>
           </div>
           <div class="topbar-actions">
+            <button id="preset-gpu-pressure-btn" class="btn btn-sm" type="button" title="复现 configs/gpu-optimization.json：33 GPU块 · 512上下文 · 100请求 · 稳定触发GPU淘汰">一键 GPU 淘汰压力预设</button>
+            <button id="preset-ebpf-smoke-btn" class="btn btn-sm" type="button" title="10请求 · smoke.jsonl · ebpf/light">最小 eBPF 冒烟预设</button>
             <span id="environment-meta" class="pill">环境探测中</span>
             <span id="ebpf-meta" class="pill">eBPF 检查中</span>
           </div>
@@ -145,6 +147,14 @@
             <label class="field-group">
               <span class="field-label">最大生成 Token (max_tokens)</span>
               <input id="max-tokens" class="glass-input" type="number" value="32" min="1" max="512">
+            </label>
+            <label class="field-group">
+              <span class="field-label">最大上下文长度 (max_model_len)</span>
+              <input id="max-model-len" class="glass-input" type="number" value="1024" min="128" max="32768">
+            </label>
+            <label class="field-group">
+              <span class="field-label">最大并行序列 (max_num_seqs)</span>
+              <input id="max-num-seqs" class="glass-input" type="number" value="4" min="1" max="64">
             </label>
             <label class="field-group">
               <span class="field-label">预热请求数 (warmup)</span>

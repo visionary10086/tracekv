@@ -661,7 +661,8 @@ class TestSubprocessHandling(unittest.TestCase):
             kconfig.parent.mkdir(parents=True, exist_ok=True)
             kconfig.touch()
 
-            with patch("pathlib.Path.home", return_value=base):
+            with patch("pathlib.Path.home", return_value=base), \
+                 patch("os.uname", return_value=MagicMock(release="6.18.54.1-microsoft-standard-WSL2")):
                 detected = find_kernel_headers()
                 self.assertIsNotNone(detected)
                 self.assertEqual(detected, base / "kernel-headers-6.18.54.1")

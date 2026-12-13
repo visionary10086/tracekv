@@ -588,8 +588,12 @@ def generate_aligned_snapshots(
             system_section["page_faults"] = {"minor": minor_fault_count, "major": major_fault_count,
                                              "user": user_fault_count, "kernel": kernel_fault_count}
 
-        # Thread synchronization / Futex blocking stalls (ms)
-        w_futex = [ms for t, ms, is_tgt in futex_events if w_start <= t < w_end and (not has_target_events or is_tgt)]
+        # Thread synchronization / Futex blocking stalls (ms).
+        # Separate long idle waits (>= 500 ms, typical of worker pools / condition variables
+        # sleeping between tasks) from actual lock/barrier contention stalls.
+        w_futex_all = [ms for t, ms, is_tgt in futex_events if w_start <= t < w_end and (not has_target_events or is_tgt)]
+        w_futex_idle = [ms for ms in w_futex_all if ms >= 500.0]
+        w_futex = [ms for ms in w_futex_all if ms < 500.0]
         futex_stall_ms = round(sum(w_futex), 2) if w_futex else None
 
         rw_tgt_p99 = _percentile(w_rw_tgt if has_target_events else w_rw, 99)
@@ -608,6 +612,8 @@ def generate_aligned_snapshots(
             "blocked_count": len(w_futex),
             "blocked_stall_ms": futex_stall_ms or 0.0,
             "blocked_p99_us": _percentile([m * 1000.0 for m in w_futex], 99) if w_futex else None,
+            "idle_wait_count": len(w_futex_idle),
+            "idle_wait_ms": round(sum(w_futex_idle), 2) if w_futex_idle else 0.0,
         }
 
         if has_target_events:

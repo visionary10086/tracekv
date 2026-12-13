@@ -43,9 +43,16 @@ def evaluate(request: StrategyRequest):
         candidate.update(policy="gpu_only", cpu_kv_blocks=0)
         codes = ["HOST_MEMORY_LOW", "COMPARE_WITHOUT_CPU_OFFLOAD"]
         reason = "整机可用内存低于 1024 MB，建议下一轮对照关闭 CPU 卸载；尚不能归因于 KV。"
-    elif diag_bottleneck in ("HOST_SCHEDULING_CONTENTION", "CPU_PREEMPTION_CONTENTION", "FUTEX_LOCK_CONTENTION"):
+    elif current["policy"] in CPU_POLICIES and diag_bottleneck in ("DIRECT_RECLAIM_MEMORY_STALL", "THP_COMPACTION_STALL"):
+        candidate.update(policy="gpu_only", cpu_kv_blocks=0)
+        codes = ["MEMORY_RECLAIM_STALL", "COMPARE_WITHOUT_CPU_OFFLOAD"]
+        reason = "检测到内核直接内存回收或内存规整停顿，建议下一轮对照缩减 CPU 块预算或关闭 CPU 卸载。"
+    elif diag_bottleneck in ("HOST_SCHEDULING_CONTENTION", "CPU_PREEMPTION_CONTENTION"):
         codes = ["CPU_SCHEDULING_CONTENTION", "DEFER_CACHE_TUNING"]
-        reason = "主要诊断证据指向 CPU 调度竞争或同步阻塞，建议先做 CPU 竞争对照，暂缓调整缓存。"
+        reason = "主要诊断证据指向 CPU 调度竞争或抢占等待，建议先控制主机争用后复测，暂缓调整缓存。"
+    elif diag_bottleneck == "FUTEX_LOCK_CONTENTION":
+        codes = ["SYNC_CONTENTION", "DEFER_CACHE_TUNING"]
+        reason = "检测到活跃线程同步锁阻塞（Futex），建议固定缓存配置并对照并发度，确认同步瓶颈后再调优缓存。"
     elif current["policy"] == "gpu_only" and memory is not None and memory >= 4096 and usage is not None and usage >= .85:
         candidate.update(policy="cpu_lru", cpu_kv_blocks=request.candidate_cpu_kv_blocks)
         codes = ["GPU_KV_PRESSURE", "TRIAL_CPU_OFFLOAD"]

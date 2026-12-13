@@ -1616,15 +1616,33 @@
   async function loadTrendSection() {
     const limit = Number(qs("#trend-limit")?.value || 10);
     const groupBy = qs("#trend-group-by")?.value || "";
+    const compSelect = qs("#trend-comparability-group");
+    const compGroup = compSelect?.value || "";
     const qsGroup = groupBy ? `&group_by=${encodeURIComponent(groupBy)}` : "";
-    const trend = await apiJson(`/api/v1/reports/trend?limit=${limit}${qsGroup}`);
+    const qsComp = compGroup ? `&comparability_group=${encodeURIComponent(compGroup)}` : "";
+    const trend = await apiJson(`/api/v1/reports/trend?limit=${limit}${qsGroup}${qsComp}`);
     state.trendData = trend;
+    if (compSelect && Array.isArray(trend.comparability_groups)) {
+      const currentKey = trend.comparability_group || "";
+      compSelect.replaceChildren(
+        ...trend.comparability_groups.map((g) => {
+          const opt = el("option", { value: g.key, text: `${g.label} (${g.count}次)` });
+          if (g.key === currentKey) opt.selected = true;
+          return opt;
+        })
+      );
+      if (!trend.comparability_groups.length) {
+        compSelect.replaceChildren(el("option", { value: "", text: "暂无已完成分组" }));
+      }
+    }
     setText("#trend-formula", trend.formula || "由 E2E P95、TTFT P95 与吞吐量量化合成综合得分");
 
     const badges = qs("#trend-badges");
     if (badges) {
       badges.replaceChildren(
-        el("span", { class: "pill", text: `样本数 ${trend.count ?? 0}` }),
+        trend.comparability_label ? el("span", { class: "pill pill-info", text: `同条件分组：${trend.comparability_label}` }) : null,
+        el("span", { class: "pill", text: `同组样本 ${trend.count ?? 0}` }),
+        trend.other_groups_count ? el("span", { class: "pill", text: `已隔离其他条件 ${trend.other_groups_count} 次` }) : null,
         trend.excluded_count
           ? el("a", {
               class: "pill",
@@ -1849,6 +1867,7 @@
       await loadSelectedReportView("comparison", compSelect.value);
     });
 
+    qs("#trend-comparability-group")?.addEventListener("change", loadTrendSection);
     qs("#trend-limit")?.addEventListener("change", loadTrendSection);
     qs("#trend-group-by")?.addEventListener("change", loadTrendSection);
     window.addEventListener("resize", () => {
@@ -2041,6 +2060,8 @@
       requests: Number(qs("#requests")?.value || 6),
       concurrency: Number(qs("#concurrency")?.value || 1),
       max_tokens: Number(qs("#max-tokens")?.value || 32),
+      max_model_len: Number(qs("#max-model-len")?.value || 1024),
+      max_num_seqs: Number(qs("#max-num-seqs")?.value || 4),
       warmup: Number(qs("#warmup")?.value ?? 1),
       sample_interval_ms: Number(qs("#sample-interval-ms")?.value || 1000),
       seed: Number(qs("#seed")?.value ?? 0),
@@ -2151,6 +2172,8 @@
     setVal("#requests", rc.requests);
     setVal("#concurrency", rc.concurrency);
     setVal("#max-tokens", rc.max_tokens);
+    setVal("#max-model-len", rc.max_model_len ?? 1024);
+    setVal("#max-num-seqs", rc.max_num_seqs ?? 4);
     setVal("#warmup", rc.warmup);
     setVal("#sample-interval-ms", rc.sample_interval_ms);
     setVal("#seed", rc.seed);
@@ -2304,6 +2327,62 @@
         syncWorkbenchModeUi(btn.dataset.mode || "single");
         syncProbes();
       });
+    });
+
+    qs("#preset-gpu-pressure-btn")?.addEventListener("click", () => {
+      const currentModel = qs("#model-path")?.value?.trim() || "";
+      applyPresetToForm({
+        run_config: {
+          model_path: currentModel,
+          workload_path: "workloads/kv-reuse-pressure.jsonl",
+          policy: "gpu_only",
+          gpu_policy: "gpu_lru",
+          trace_profile: "ebpf",
+          ebpf: { probe_set: "light" },
+          gpu_kv_blocks: 33,
+          cpu_kv_blocks: 0,
+          requests: 100,
+          concurrency: 1,
+          max_tokens: 24,
+          max_model_len: 512,
+          max_num_seqs: 1,
+          warmup: 1,
+          sample_interval_ms: 250,
+          seed: 42,
+          batch_invariant: false,
+        },
+      });
+      syncPolicyFields();
+      syncProbes();
+      showToast("#exp-toast", "已加载 GPU 淘汰压力预设（33 GPU块 · 512上下文 · 100请求 · kv-reuse-pressure）");
+    });
+
+    qs("#preset-ebpf-smoke-btn")?.addEventListener("click", () => {
+      const currentModel = qs("#model-path")?.value?.trim() || "";
+      applyPresetToForm({
+        run_config: {
+          model_path: currentModel,
+          workload_path: "workloads/smoke.jsonl",
+          policy: "gpu_only",
+          gpu_policy: "gpu_lru",
+          trace_profile: "ebpf",
+          ebpf: { probe_set: "light" },
+          gpu_kv_blocks: 64,
+          cpu_kv_blocks: 0,
+          requests: 10,
+          concurrency: 1,
+          max_tokens: 32,
+          max_model_len: 1024,
+          max_num_seqs: 4,
+          warmup: 1,
+          sample_interval_ms: 250,
+          seed: 42,
+          batch_invariant: false,
+        },
+      });
+      syncPolicyFields();
+      syncProbes();
+      showToast("#exp-toast", "已加载最小 eBPF 冒烟预设（10请求 · smoke.jsonl · ebpf/light）");
     });
 
     qs("#save-preset-btn")?.addEventListener("click", async () => {

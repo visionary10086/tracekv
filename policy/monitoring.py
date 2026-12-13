@@ -306,6 +306,9 @@ def evaluate(manifest, samples, transfers, occupancy, records, profile=None):
         ],
     }
     findings = []
+    cfg_policy = (manifest.get("config") or {}).get("policy")
+    cfg_cpu_blocks = (manifest.get("config") or {}).get("cpu_kv_blocks") or 0
+    is_gpu_only = (cfg_policy == "gpu_only" and cfg_cpu_blocks == 0)
     for key in profile.enabled:
         name, paper, action, next_check = RULES[key]
         checks = [evaluate_condition(item, metrics) for item in conditions[key]]
@@ -314,8 +317,12 @@ def evaluate(manifest, samples, transfers, occupancy, records, profile=None):
             state = "insufficient_data"
         if key == "cache_churn" and metrics["total_hit_ratio"]["queried_tokens"] < t.min_query_tokens:
             state = "insufficient_data"
-        findings.append({"id": key, "name": name, "status": state,
-                         "conditions": checks, "paper_ids": [paper], "next_action": action, "next_check": next_check})
+        entry = {"id": key, "name": name, "status": state,
+                 "conditions": checks, "paper_ids": [paper], "next_action": action, "next_check": next_check}
+        if is_gpu_only and key in ("offload_cost", "cache_churn"):
+            entry["applicable"] = False
+            entry["not_applicable_reason"] = "当前为 GPU-only 模式且未启用 CPU KV 卸载，该规则不适用。"
+        findings.append(entry)
     for rule in profile.custom_rules:
         checks = [evaluate_condition(item, metrics) for item in rule.conditions]
         findings.append({"id": rule.id, "name": rule.name, "status": combine([c["status"] for c in checks], rule.mode),
@@ -381,7 +388,7 @@ def evaluate(manifest, samples, transfers, occupancy, records, profile=None):
 
 def report_lines(result):
     lines = ["", "## KV Cache 监测策略", ""]
-    states = {"triggered": "触发", "clear": "未触发", "insufficient_data": "证据不足"}
+    states = {"triggered": "触发", "clear": "未触发", "insufficient_data": "证据不足", "not_applicable": "不适用"}
     for item in result["findings"]:
         evidence = "，".join(
             f"{condition['metric']}={condition['value']}（有效观测 {condition['observations']}，"
@@ -393,7 +400,8 @@ def report_lines(result):
         if "algorithm" in item:
             evidence = f"{item['algorithm']} / {item['series']}。有效检测 {item['evaluated_points']}，触发 {item['alarm_count']}。"
             evidence += " ".join(f"[方法依据]({url})" for url in item["source_urls"])
-        lines.append(f"- {item['name']} — {states[item['status']]}。{evidence}")
+        state_label = "不适用" if item.get("applicable") is False and item["status"] == "insufficient_data" else states[item["status"]]
+        lines.append(f"- {item['name']} — {state_label}。{evidence}")
     lines += ["", "### 下一轮检测", ""]
     lines += ["- " + check for check in result["next_detection"]["checks"]]
     lines += ["- 可加载配置见 next_detection.json。", "- 对照建议为每组 3 轮、每轮至少 100 次成功请求。", ""]

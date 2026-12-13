@@ -39,6 +39,7 @@ class Options(Contract):
     policies: list[str] = Field(default_factory=lambda: list(CPU_POLICIES))
     gpu_policies: list[GpuPolicy] = Field(default_factory=list)
     monitors: list[str] = Field(default_factory=list)
+    explore_candidates: bool = True
 
     @model_validator(mode="before")
     @classmethod
@@ -307,8 +308,8 @@ class Controller:
         return snapshot
 
     def propose(self, source):
-        if source["config"].get("trace_profile") == "ebpf" and not comparable([source.get("collector", {})]):
-            raise StopTask("completed", "inconclusive_ebpf_evidence")
+        ebpf_degraded = (source["config"].get("trace_profile") == "ebpf"
+                         and not comparable([source.get("collector", {})]))
         analysis = read_json(self.jobs.resolve(source["run_id"]) / "analysis.json")
         analysis["monitor_results"] = deepcopy(source["monitor_results"])
         best = self.state["best_config"]
@@ -319,6 +320,8 @@ class Controller:
             "live": self.options.live,
             "policies": list(self.options.policies),
             "gpu_policies": list(self.options.gpu_policies),
+            "explore_candidates": self.options.explore_candidates,
+            "telemetry_confidence": "degraded" if ebpf_degraded else "ok",
             "tested_gpu": {cfg.get("gpu_policy", "gpu_lru") for cfg in tried},
             "tested": {(cfg["policy"], cfg["cpu_kv_blocks"]) for cfg in tried
                        if cfg.get("gpu_policy", "gpu_lru") == gpu_policy},
@@ -349,6 +352,7 @@ class Controller:
                  for n in range(self.options.repetitions)]
         step = {"round": index, "source_run_id": source["run_id"], "candidate_reason": reason,
                 "baseline_config": best, "candidate_config": candidate, "config_diff": changes,
+                "telemetry_confidence": "degraded" if ebpf_degraded else "ok",
                 "pairs": pairs, "outcome": "running"}
         self.state["rounds"].append(step)
         if "gpu_policy" not in changes and analysis.get("block_reuse"):
@@ -391,11 +395,17 @@ class Controller:
                                         applied=switch(self.live.path, state["best_config"]["policy"]))
                             raise StopTask("completed", "output_mismatch")
             self.check()
-            if step["baseline_config"].get("trace_profile") == "ebpf" and not comparable(
-                    pair[role].get("collector", {}) for pair in step["pairs"] for role in ("baseline", "candidate")):
-                decision, reason, gains = "inconclusive", "ebpf_quality_or_profile_mismatch", []
-            else:
-                decision, reason, gains = self.policy.evaluate(deepcopy(step["pairs"]), self.options.threshold)
+            decision, reason, gains = self.policy.evaluate(deepcopy(step["pairs"]), self.options.threshold)
+            ebpf_pair_degraded = (
+                step["baseline_config"].get("trace_profile") == "ebpf"
+                and not comparable(
+                    pair[role].get("collector", {}) for pair in step["pairs"] for role in ("baseline", "candidate")
+                )
+            )
+            if ebpf_pair_degraded:
+                step["telemetry_confidence"] = "degraded"
+                if decision == "accept":
+                    decision, reason = "inconclusive", "ebpf_quality_degraded_exploration_only"
             if decision not in ("accept", "rollback", "inconclusive", "stop"):
                 raise ValueError("Unknown strategy decision")
             if self.live:
@@ -406,7 +416,7 @@ class Controller:
             if decision == "accept":
                 state["best_config"] = step["candidate_config"]
             elif not (self.policy.continue_on_rejection and
-                      (decision == "rollback" or reason == "output_mismatch")):
+                      (decision == "rollback" or reason in ("output_mismatch", "ebpf_quality_degraded_exploration_only"))):
                 raise StopTask("completed", reason)
             self.save()
 

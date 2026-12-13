@@ -588,6 +588,29 @@ class UnifiedDecisionCliWebTests(unittest.TestCase):
         aligned_rows = [json.loads(line) for line in (out / "aligned_snapshots.jsonl").read_text().splitlines()]
         self.assertTrue(any(r.get("synchronization", {}).get("blocked_stall_ms", 0) >= 40.0 for r in aligned_rows))
 
+    def test_recent_trend_isolates_incomparable_configurations(self):
+        # High concurrency run with huge throughput should NOT compete with concurrency=1 runs
+        self._make_run("20261206T000100Z-gpu-only-c4", policy="gpu_only", cpu_blocks=0, e2e_ms=90.0, ttft_ms=15.0, tok_s=132.28)
+        m_c4 = json.loads((self.root / "20261206T000100Z-gpu-only-c4/manifest.json").read_text(encoding="utf-8"))
+        m_c4["config"]["concurrency"] = 4
+        m_c4["config"]["requests"] = 100
+        write_json(self.root / "20261206T000100Z-gpu-only-c4/manifest.json", m_c4)
+
+        self._make_run("20261206T000200Z-gpu-only-c1", policy="gpu_only", cpu_blocks=0, e2e_ms=100.0, ttft_ms=20.0, tok_s=30.62)
+        self._make_run("20261206T000300Z-cpu-lru-c1", policy="cpu_lru", cpu_blocks=72, e2e_ms=92.0, ttft_ms=18.0, tok_s=33.94)
+
+        trend = self.client.get("/api/v1/reports/trend?limit=10").json()
+        # Default picks the latest run's comparability group (conc=1), isolating conc=4
+        self.assertEqual(trend["count"], 2)
+        self.assertEqual(trend["other_groups_count"], 1)
+        self.assertEqual(trend["best_run_id"], "20261206T000300Z-cpu-lru-c1")
+        self.assertEqual(len(trend["comparability_groups"]), 2)
+        # Can explicitly switch to the conc=4 group
+        c4_key = next(g["key"] for g in trend["comparability_groups"] if "conc=4" in g["key"])
+        trend_c4 = self.client.get(f"/api/v1/reports/trend?limit=10&comparability_group={c4_key}").json()
+        self.assertEqual(trend_c4["count"], 1)
+        self.assertEqual(trend_c4["best_run_id"], "20261206T000100Z-gpu-only-c4")
+
 
 if __name__ == "__main__":
     unittest.main()

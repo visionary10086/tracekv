@@ -150,6 +150,10 @@ def relay(conn, target_fd, proc, session):
 def collect(conn, target_fd, source, profile=None):
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8",
            "BPFTRACE_MAX_MAP_KEYS": "65536", "BPFTRACE_PERF_RB_PAGES": "1024"}
+    kheaders = PROBE.with_name("kheaders")
+    if (not Path(f"/lib/modules/{os.uname().release}/build/include/linux/kconfig.h").is_file()
+            and (kheaders / "include/linux/kconfig.h").is_file()):
+        env["BPFTRACE_KERNEL_SOURCE"] = env["BPFTRACE_KERNEL_BUILD"] = str(kheaders)
     with PROBE.open("rb") as lock, tempfile.TemporaryFile() as errors:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

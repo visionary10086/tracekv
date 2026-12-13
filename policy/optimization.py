@@ -55,21 +55,28 @@ def propose_multi(config, analysis, budgets):
     """Compare GPU eviction at fixed capacity, then tune CPU offload on the winner."""
     search = analysis["search"]
     monitoring = analysis["kv_monitoring"]
+    diagnosis = analysis.get("diagnosis") or {}
     decision = analysis.get("decision_record", {}).get("final_decision", {})
-    if decision.get("decision") == "defer_for_cpu_contention" or analysis["diagnosis"].get("cross_layer", {}).get("findings"):
-        return None, "repeat_with_host_contention_controlled"
+    has_contention = (decision.get("decision") == "defer_for_cpu_contention"
+                      or bool(diagnosis.get("cross_layer", {}).get("findings")))
+    explore = bool(search.get("explore_candidates", False))
+    caveat = ""
+    if has_contention:
+        if not explore or diagnosis.get("severity") == "CRITICAL":
+            return None, "repeat_with_host_contention_controlled"
+        caveat = ":with_diagnostic_caveat"
     patch = monitoring["next_detection"]["cache_config_patch"]
     if search["policies"] and patch.get("policy") == "gpu_only" and config["policy"] != "gpu_only":
         if search.get("live"):
             return None, "gpu_only_comparison_requires_restart"
         if ("gpu_only", 0) not in search["tested"] and "gpu_only" not in search["mismatched"]:
-            return dict(config, policy="gpu_only", cpu_kv_blocks=0), "monitoring_recommends_disabling_offload"
+            return dict(config, policy="gpu_only", cpu_kv_blocks=0), "monitoring_recommends_disabling_offload" + caveat
     free = monitoring["metrics"]["host_available_mb_min"]["value"]
     can_offload = free is not None and free >= monitoring["profile"]["thresholds"]["host_available_mb_for_offload"]
     if not search.get("live") and (config["policy"] == "gpu_only" or can_offload):
         for gpu_policy in search.get("gpu_policies", []):
             if gpu_policy not in search["tested_gpu"]:
-                return dict(config, gpu_policy=gpu_policy), "compare_gpu_eviction_at_fixed_capacity"
+                return dict(config, gpu_policy=gpu_policy), "compare_gpu_eviction_at_fixed_capacity" + caveat
         if not search["policies"]:
             return None, "candidates_exhausted"
     if not can_offload:
@@ -82,7 +89,7 @@ def propose_multi(config, analysis, budgets):
     for blocks in sorted(set(budgets), key=lambda b: (abs(b - desired), b)):
         for policy in order:
             if (policy, blocks) not in search["tested"] and policy not in search["mismatched"]:
-                reason = preferred.get(policy, "compare_cache_algorithms")
+                reason = preferred.get(policy, "compare_cache_algorithms") + caveat
                 return dict(config, policy=policy, cpu_kv_blocks=blocks), reason
     return None, "candidates_exhausted"
 

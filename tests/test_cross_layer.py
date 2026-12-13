@@ -61,3 +61,53 @@ class CrossLayerTests(unittest.TestCase):
                    events=[event]))
             events = build(out)["events"]
             self.assertEqual([row["data"]["batch_id"] for row in events], ["managed-000000"])
+
+    def test_futex_idle_wait_ignored_and_reclaim_categorized(self):
+        from collector.correlator import generate_aligned_snapshots, diagnose_system_bottlenecks
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "run-idle-futex"
+            out.mkdir()
+            write_json(out / "sched_summary.json", {
+                "run_id": out.name, "scope": "target_threads",
+                "start_wall_ns": 1_700_000_000_000_000_000, "start_monotonic_ns": 1_000_000_000,
+                "event_count": 1,
+            })
+            # 20.6s idle wait on condition variable should NOT trigger FUTEX_LOCK_CONTENTION
+            append_json(out / "sched_events.jsonl", {
+                "metric": "blocked", "timestamp_ns": 1_500_000_000, "tid": 42,
+                "value": 20_651_110_000, "is_target": True,
+            })
+            snaps = generate_aligned_snapshots(out.name, sched_events_path=out / "sched_events.jsonl",
+                                               sched_summary_path=out / "sched_summary.json", bucket_sec=1.0)
+            self.assertTrue(snaps)
+            self.assertEqual(snaps[0]["synchronization"]["blocked_count"], 0)
+            self.assertEqual(snaps[0]["synchronization"]["idle_wait_count"], 1)
+            diag = diagnose_system_bottlenecks(snaps)
+            self.assertNotEqual(diag["primary_bottleneck"], "FUTEX_LOCK_CONTENTION")
+
+    def test_gpu_only_marks_offload_cost_not_applicable_and_race_tolerance(self):
+        from collector.cpu_scheduler import CollectorStats
+        from collector.quality import reconcile
+        from policy.monitoring import evaluate as eval_monitoring
+        manifest = {
+            "run_id": "run-gpu-only-na",
+            "measurement_started_at_utc": "2026-12-14T00:00:00Z",
+            "measurement_finished_at_utc": "2026-12-14T00:00:10Z",
+            "clock_anchor": {"wall_ns": 1_765_670_400_000_000_000, "monotonic_ns": 1_000_000_000},
+            "config": {"policy": "gpu_only", "cpu_kv_blocks": 0, "sample_interval_ms": 1000},
+        }
+        mon = eval_monitoring(manifest, [], [], [], [])
+        by_id = {f["id"]: f for f in mon["findings"]}
+        self.assertIs(by_id["offload_cost"]["applicable"], False)
+        self.assertIs(by_id["cache_churn"]["applicable"], False)
+
+        # Small multi-core bpftrace increment race (parsed=4331 vs kernel=4328) should be ok
+        stats = CollectorStats(event_count=4331, runwait_event_count=0, oncpu_event_count=4497,
+                               kernel_counts={"matched": 4328, "runwait_matched": 0, "oncpu_matched": 4496})
+        q = reconcile(stats, "light")
+        self.assertEqual(q["status"], "ok")
+        self.assertEqual(q["probes"]["scheduler"]["counter_race_delta"], 3)
+        # Large negative discrepancy still fails with counter_mismatch
+        bad = CollectorStats(event_count=100, runwait_event_count=0, oncpu_event_count=100,
+                             kernel_counts={"matched": 50, "runwait_matched": 0, "oncpu_matched": 100})
+        self.assertEqual(reconcile(bad, "light")["status"], "degraded")

@@ -252,3 +252,51 @@ class OptimizerTests(unittest.TestCase):
             self.assertEqual(client.post(f"/api/v1/optimizations/{task}/resume").status_code, 202)
             api.active_optimizer.thread.join(timeout=5)
             self.assertEqual(client.get(f"/api/v1/optimizations/{task}").json()["stop_reason"], "experiment_budget_reached")
+
+    def test_degraded_ebpf_explores_candidates_without_auto_accept(self):
+        cfg = dict(self.config, trace_profile="ebpf")
+        def degraded_runner(out):
+            self.fixture(out)
+            meta = read_json(out / "manifest.json")
+            meta["sources"]["sched"] = {
+                "status": "ok", "event_count": 50, "probe_set": "light",
+                "access_mode": "systemd", "protocol_version": 2, "probe_digest": "abc",
+                "quality": {"status": "degraded", "issues": ["scheduler.loss"]},
+            }
+            write_json(out / "manifest.json", meta)
+            # Make candidate much faster so evaluate_pairs would normally accept
+            if meta["config"]["policy"] != "gpu_only":
+                rs = read_json(out / "request_summary.json")
+                rs["client_ttft_ms_p95"] = 10.0
+                write_json(out / "request_summary.json", rs)
+        path = Controller(self.root, degraded_runner).start(
+            cfg, Options(strategy="adaptive_multi", max_rounds=2, repetitions=3, budgets=[72],
+                         policies=["cpu_lru", "cpu_lfu"], gpu_policies=[]),
+        )
+        history = read_json(path)
+        self.assertEqual(len(history["rounds"]), 2)
+        self.assertEqual(history["best_config"]["policy"], "gpu_only")
+        for step in history["rounds"]:
+            self.assertEqual(step["telemetry_confidence"], "degraded")
+            self.assertEqual(step["outcome"], "inconclusive")
+            self.assertEqual(step["reason"], "ebpf_quality_degraded_exploration_only")
+            self.assertTrue(len(step["paired_ttft_p95_gain_pct"]) == 3)
+
+    def test_explore_candidates_continues_on_non_critical_warning(self):
+        from policy.optimization import propose_multi
+        cfg = {"policy": "gpu_only", "gpu_policy": "gpu_lru", "cpu_kv_blocks": 0}
+        analysis = {
+            "search": {"live": False, "policies": [], "gpu_policies": ["gpu_lru", "gpu_lfu"],
+                       "tested_gpu": {"gpu_lru"}, "tested": set(), "mismatched": set(),
+                       "explore_candidates": True},
+            "diagnosis": {"severity": "WARNING", "cross_layer": {"findings": [{"category": "sync_contention"}]}},
+            "decision_record": {"final_decision": {"decision": "defer_for_cpu_contention"}},
+            "kv_monitoring": {"next_detection": {"cache_config_patch": {}},
+                              "metrics": {"host_available_mb_min": {"value": 8000}},
+                              "profile": {"thresholds": {"host_available_mb_for_offload": 4096}}},
+        }
+        cand, reason = propose_multi(cfg, analysis, [72])
+        self.assertEqual(cand["gpu_policy"], "gpu_lfu")
+        self.assertIn("with_diagnostic_caveat", reason)
+        analysis["diagnosis"]["severity"] = "CRITICAL"
+        self.assertEqual(propose_multi(cfg, analysis, [72]), (None, "repeat_with_host_contention_controlled"))
