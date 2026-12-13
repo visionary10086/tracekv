@@ -13,6 +13,8 @@
 
 ## Linux 可视化监测平台
 
+首次演示、采集验收、策略对照和后续开发任务见 [TraceKV 后续任务与 Web 验收流程](docs/tracekv-web-validation.md)。
+
 在 Linux 仓库根目录运行：
 
     /opt/tracekv/venv/bin/python -m tools.serve_platform
