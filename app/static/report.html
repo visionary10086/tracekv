@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TraceKV — 趋势曲线与报告</title>
-  <link rel="stylesheet" href="/static/style.css?v=14">
+  <link rel="stylesheet" href="/static/style.css?v=15">
 </head>
 <body data-page="report">
   <div class="app-shell">
@@ -44,6 +44,10 @@
           <span>实验工作台</span>
           <span class="nav-chip">预设</span>
         </a>
+        <a class="nav-link" href="/demo" target="_blank" rel="noopener" title="实测回放" data-short="回放">
+          <span>实测回放</span>
+          <span class="nav-chip">演示</span>
+        </a>
         <a class="nav-link" href="/docs" target="_blank" rel="noopener" title="接口文档" data-short="API">
           <span>接口文档</span>
           <span class="nav-chip">API</span>
@@ -64,7 +68,6 @@
         </div>
 
         <div class="topbar-actions">
-          <a class="btn btn-sm" href="/demo" target="_blank" rel="noopener">实测回放 ↗</a>
           <div class="btn-group">
             <a id="rpt-dl-md" class="btn btn-sm" href="#">导出 MD</a>
             <a id="rpt-dl-json" class="btn btn-sm" href="#">导出 JSON</a>
@@ -166,8 +169,7 @@
         </div>
       </section>
 
-        <section id="rpt-window-selection" class="glass-card" hidden></section>
-        <!-- 问题高亮与单次量化对比图 -->
+      <!-- 问题高亮与单次量化对比图 -->
       <section class="grid-2">
         <article id="report-issues-section" class="glass-card">
           <div class="section-head">
@@ -278,6 +280,14 @@
       </section>
 
       <!-- 默认折叠的详细历史与原始报告 -->
+      <details id="rpt-window-selection" class="glass-collapse" hidden>
+        <summary>
+          <span>监测选型与成对评估</span>
+          <span class="pill"></span>
+        </summary>
+        <div class="collapse-body"></div>
+      </details>
+
       <details id="rpt-history-details" class="glass-collapse">
         <summary>
           <span>历史数据逐条明细<span class="acc-hint">仅统计已完成实验，全部状态见“运行记录”</span></span>
@@ -302,6 +312,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=20"></script>
+  <script src="/static/app.js?v=21"></script>
 </body>
 </html>

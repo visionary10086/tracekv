@@ -1,19 +1,6 @@
 /* TraceKV — Bright Engineering Console UI System (v=12) */
 @layer reset, tokens, base, layout, components, pages, utilities;
 
-.trial-head { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; }
-.trial-head a { color:var(--primary); font-size:13px; }
-.trial-card { display:grid; grid-template-columns:minmax(0,1fr); gap:8px; padding:14px; overflow-wrap:anywhere; font-size:14px; }
-.trial-card .section-sub:empty { display:none; }
-.trial-scroll { overflow-x:auto; }
-.trial-table { border-collapse:collapse; width:100%; white-space:nowrap; font-size:13px; font-variant-numeric:tabular-nums; }
-.trial-table th,.trial-table td { text-align:right; padding:7px 9px; border-bottom:1px solid var(--border); }
-.trial-table th { color:var(--text-2); background:var(--surface-3); }
-.trial-pass { color:var(--ok); font-weight:650; }
-.trial-miss,.capacity-error { color:var(--warn); font-weight:650; }
-.capacity-error { white-space:normal; overflow:visible; max-width:none; }
-#home-trial,#rpt-window-selection { min-width:0; }
-
 @layer reset {
   *,
   *::before,

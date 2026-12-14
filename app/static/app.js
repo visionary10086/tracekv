@@ -2142,10 +2142,9 @@
     const rounds = rv.rounds || [];
     const running = rv.basic?.status === "running";
     const note = text => el("div", {class: "section-sub", text});
-    const rows = [el("div", {class:"trial-head"}, [
-      el("h3", {text: latestOnly ? (running ? "本轮对照" : "最近一轮对照") : "监测选型与成对评估"}),
-      latestOnly && rv.id ? el("a", {href:"/report?optimization_id=" + encodeURIComponent(rv.id), text:"查看完整闭环 →"}) : null,
-    ])];
+    const rows = [];
+    const badge = box.querySelector("summary .pill");
+    badge.textContent = rounds.length ? rounds.length + " 轮" : running ? "采集基线" : "未执行对照";
     if (!rounds.length) rows.push(note(running ? "正在采集基线，等待连续监测窗口选出候选策略。" :
       rv.basic?.final_decision?.label || "未执行对照"));
     for (const r of latestOnly ? rounds.slice(-1) : rounds) {
@@ -2167,15 +2166,17 @@
         m.total_hit_ratio != null && "总命中率 " + (100*m.total_hit_ratio).toFixed(1) + "%",
         m.reload_ms_p95 != null && "回载 P95 " + fmtNum(m.reload_ms_p95,1,"ms"),
       ].filter(Boolean);
-      const card = el("div",{class:"glass-inset mt-2 trial-card"},[
-        el("div",{class:"trial-head"},[
+      if (latestOnly) badge.textContent = "第 " + r.round + " 轮 · " + label;
+      const card = el("div",{class:"glass-inset mb-3 break-all"},[
+        el("div",{class:"flex-between flex-wrap mb-2"},[
           el("strong",{text:"第 " + r.round + " 轮 · " + title}),
           el("span",{class:"pill " + (pending ? "pill-info" : mismatch || r.outcome === "rollback" ?
             "pill-alert" : r.outcome === "accept" ? "pill-ok" : "pill-warn"),text:label}),
         ]),
-        note(evidence.join(" · ")),
         el("div",{text:s.reason || s.selected?.reason || r.candidate_label || r.candidate_reason}),
-        note([s.cost_warning, ...(s.skipped || []).map(c => "跳过 " + c.id + "（" + c.skip + "）")].filter(Boolean).join(" · ")),
+        evidence.length ? note(evidence.join(" · ")) : null,
+        s.cost_warning || s.skipped?.length ? note([s.cost_warning, ...(s.skipped || []).map(c =>
+          "跳过 " + c.id + "（" + c.skip + "）")].filter(Boolean).join(" · ")) : null,
       ]);
       if (pairs.length) {
         const head = ["组次","首 token P95 (ms)","改善率","输出核对","端到端 P95 (ms)","吞吐 (请求/s)"];
@@ -2194,22 +2195,22 @@
           if (ok) passed++;
           body.append(el("tr",{},[
             el("th",{scope:"row",text:repeat || idx+1}),
-            el("td",{text:compare("client_ttft_ms_p95")}),
-            el("td",{class:gain == null || threshold == null || !equal || mismatch ? "" : ok ? "trial-pass" : "trial-miss",
-              text:gain == null ? "—" : fmtSignedPct(gain)}),
-            el("td",{class:checked && !equal ? "trial-miss" : "",text:match}),
-            el("td",{text:compare("client_e2e_ms_p95")}),
-            el("td",{text:compare("successful_requests_per_second",2)}),
+            el("td",{class:"num",text:compare("client_ttft_ms_p95")}),
+            el("td",{class:"num"},[el("span",{class:gain == null || threshold == null || !equal || mismatch ? "" : ok ? "text-ok" : "text-alert",
+              text:gain == null ? "—" : fmtSignedPct(gain)})]),
+            el("td",{class:"num"},[el("span",{class:checked && !equal ? "text-alert" : "",text:match})]),
+            el("td",{class:"num",text:compare("client_e2e_ms_p95")}),
+            el("td",{class:"num",text:compare("successful_requests_per_second",2)}),
           ]));
         });
-        card.append(el("div",{class:"trial-scroll"},[el("table",{class:"trial-table"},[
-          el("thead",{},[el("tr",{},head.map(text=>el("th",{scope:"col",text})))]),body])]));
+        card.append(el("div",{class:"scroll-x mt-3 mb-2"},[el("table",{class:"glass-table nowrap"},[
+          el("thead",{},[el("tr",{},head.map((text,i)=>el("th",{scope:"col",class:i ? "num" : "",text})))]),body])]));
         card.append(note("基线 → 候选 · 已完成 " + completed + "/" + pairs.length + " 组" +
           (mismatch ? " · 输出核对失败，性能数据仅供参考" :
             (threshold == null ? "" : " · 首 token P95 改善率须每组 > " + threshold + "%，当前 " + passed + " 组达标") +
             " · 采纳还需通过一致性与运行条件检查")));
       }
-      if (r.reason_label) card.append(el("div",{text:r.reason_label}));
+      if (r.reason_label) card.append(el("div",{class:"mt-2",text:r.reason_label}));
       if (!latestOnly) card.append(note([s.source_run_id || r.source_run_id,
         s.window_seconds && "回看 " + s.window_seconds + " 秒"].filter(Boolean).join(" · ")));
       rows.push(card);
@@ -2217,7 +2218,14 @@
     if (rv.last_window?.reason) rows.push(note(["停止选型", rv.last_window.reason,
       ...(rv.last_window.skipped || []).map(c => "跳过 " + c.id + "（" + c.skip + "）")].join(" · ")));
     if (!running && rp.stop_label) rows.push(note("停止原因 · " + rp.stop_label));
-    box.replaceChildren(...rows);
+    if (latestOnly && rv.id) rows.push(el("a", {class:"text-xs text-strong",
+      href:"/report?optimization_id=" + encodeURIComponent(rv.id) + "#rpt-window-selection", text:"查看完整闭环 →"}));
+    box.querySelector(".collapse-body").replaceChildren(...rows);
+    if (box.dataset.task !== (rv.id || "")) {
+      box.dataset.task = rv.id || "";
+      box.open = location.hash === "#" + box.id;
+      if (box.open) box.scrollIntoView({block:"center"});
+    }
   }
 
   async function runMonitorTick() {
@@ -2503,11 +2511,12 @@
       state.preset = preset;
       setText("#home-preset-badge", mapPresetLabel(preset.mode));
       const cfg = preset.mode === "fixed_comparison" ? preset.comparison_config?.base_config || preset.run_config : preset.run_config;
-      state.capacityError = capacityWarning(cfg);
+      state.capacityError = capacityWarning(cfg, true);
       setText("#home-preset-summary", state.capacityError || summarizePreset(preset));
       if (state.capacityError) {
         qs("#home-launch-btn").disabled = true;
-        qs("#home-preset-summary").classList.add("capacity-error");
+        qs("#home-preset-summary").className = "text-sm text-alert";
+        qs("#home-preset-summary").title = capacityWarning(cfg);
       }
     } catch {
       setText("#home-preset-badge", "单次优化");
@@ -3328,11 +3337,12 @@
     syncBatchSummary(mode);
   }
 
-  function capacityWarning(cfg) {
+  function capacityWarning(cfg, compact = false) {
     if (!/\/qwen3-8b-awq\/?$/i.test(cfg?.model_path || "")) return "";
     const length = Number(cfg.max_model_len), blocks = Number(cfg.gpu_kv_blocks);
     const required = Math.ceil(length / 16) + 1;
     if (!length || !Number.isFinite(blocks) || blocks >= required) return "";
+    if (compact) return `GPU KV 容量不足 · 当前 ${blocks} 块，至少需要 ${required} 块`;
     return `当前 ${blocks} 块不足。上下文 ${length} 至少需要 ${required} 块（含 1 个保留块）。请调整预设，8 GB 显存可用 512 上下文、33 块。`;
   }
 
@@ -3344,7 +3354,7 @@
       max_model_len: qs("#max-model-len").value, gpu_kv_blocks: input.value});
     warning.hidden = !message;
     warning.textContent = message;
-    warning.classList.add("capacity-error");
+    warning.classList.add("text-alert");
     input.setCustomValidity(message);
     return message;
   }

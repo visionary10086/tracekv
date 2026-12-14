@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TraceKV — 实验工作台与主页预设</title>
-  <link rel="stylesheet" href="/static/style.css?v=14">
+  <link rel="stylesheet" href="/static/style.css?v=15">
 </head>
 <body data-page="experiments">
   <div class="app-shell">
@@ -44,6 +44,10 @@
           <span>实验工作台</span>
           <span class="nav-chip">预设</span>
         </a>
+        <a class="nav-link" href="/demo" target="_blank" rel="noopener" title="实测回放" data-short="回放">
+          <span>实测回放</span>
+          <span class="nav-chip">演示</span>
+        </a>
         <a class="nav-link" href="/docs" target="_blank" rel="noopener" title="接口文档" data-short="API">
           <span>接口文档</span>
           <span class="nav-chip">API</span>
@@ -63,7 +67,6 @@
           <p class="topbar-sub">完成参数配置并保存后，日常只需停留在“实时监测”主页点击“启动优化”即可自动运行。</p>
         </div>
         <div class="topbar-actions">
-          <a class="btn btn-sm" href="/demo" target="_blank" rel="noopener">实测回放 ↗</a>
           <div id="mode-switcher" class="segmented" role="group" aria-label="主页启动模式">
             <button class="seg-btn active" type="button" data-mode="single">单次优化</button>
             <button class="seg-btn" type="button" data-mode="fixed_comparison">固定多次对照</button>
@@ -372,6 +375,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=20"></script>
+  <script src="/static/app.js?v=21"></script>
 </body>
 </html>

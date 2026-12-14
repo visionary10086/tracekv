@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TraceKV — 实时监测与自优化闭环</title>
-  <link rel="stylesheet" href="/static/style.css?v=14">
+  <link rel="stylesheet" href="/static/style.css?v=15">
 </head>
 <body data-page="monitor">
   <div class="app-shell">
@@ -44,6 +44,10 @@
           <span>实验工作台</span>
           <span class="nav-chip">预设</span>
         </a>
+        <a class="nav-link" href="/demo" target="_blank" rel="noopener" title="实测回放" data-short="回放">
+          <span>实测回放</span>
+          <span class="nav-chip">演示</span>
+        </a>
         <a class="nav-link" href="/docs" target="_blank" rel="noopener" title="接口文档" data-short="API">
           <span>接口文档</span>
           <span class="nav-chip">API</span>
@@ -67,7 +71,6 @@
           </div>
         </div>
         <div class="topbar-actions">
-          <a class="btn btn-sm" href="/demo" target="_blank" rel="noopener">实测回放 ↗</a>
           <select id="run-context" class="glass-select w-240" aria-label="选择监测上下文">
             <option value="">自动追踪最新实时流</option>
           </select>
@@ -105,7 +108,6 @@
       </section>
 
       <!-- 首屏核心：实时闭环状态与架构进度图（节点支持点击定位） -->
-      <section id="home-trial" class="glass-card" hidden></section>
       <section id="loop-section" class="glass-card">
         <div class="section-head">
           <div>
@@ -207,6 +209,14 @@
         </div>
       </section>
 
+      <details id="home-trial" class="glass-collapse" hidden>
+        <summary>
+          <span>本轮选型与对照明细</span>
+          <span class="pill"></span>
+        </summary>
+        <div class="collapse-body"></div>
+      </details>
+
       <!-- 较上一次优化 / 退化对比条 -->
       <section id="home-delta-section" class="glass-card is-compact">
         <div class="section-head">
@@ -304,6 +314,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=20"></script>
+  <script src="/static/app.js?v=21"></script>
 </body>
 </html>
