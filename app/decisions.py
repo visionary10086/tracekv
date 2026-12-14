@@ -805,6 +805,255 @@ def find_previous_completed_run(results_root: Path | str, run_id: str) -> Path |
     return None
 
 
+# ---------- Fine-grained numeric progress (0-100) for live loop visualisation ----------
+
+# (start, end) percentage band per single-run phase. Only ``measuring`` interpolates inside
+# its band (recorded / planned requests); the remaining phases sit at their band start so the
+# value never decreases as phases advance.
+RUN_PHASE_BANDS: dict[str, tuple[float, float]] = {
+    "queued": (1.0, 2.0),
+    "starting_server": (4.0, 14.0),
+    "warmup": (14.0, 18.0),
+    "attaching": (18.0, 22.0),
+    "measuring": (22.0, 90.0),
+    "stopping": (92.0, 95.0),
+    "analyzing": (95.0, 97.0),
+    "finished": (97.0, 99.0),
+}
+
+# Phase -> the most specific of the 15 loop-diagram nodes that is currently active.
+RUN_PHASE_NODES: dict[str, str] = {
+    "queued": "platform",
+    "starting_server": "scheduler",
+    "warmup": "vllm_exp",
+    "attaching": "collect",
+    "measuring": "collect",
+    "stopping": "diagnose",
+    "analyzing": "evaluate",
+    "finished": "evaluate",
+}
+
+LIVE_STATUSES = ("running", "external_running")
+# Running sub-task fractions are capped below 1 so that the step to the next member/slot is
+# always strictly increasing.
+_SUB_FRACTION_CAP = 0.99
+# Share of the bar reserved for the instantaneous summarize / evaluate / report tail of
+# multi-run modes; only granted once the batch has really finished.
+_BATCH_SPAN = 96.0
+
+
+def _clamp_pct(value: float) -> float:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if num != num:  # NaN
+        return 0.0
+    return round(max(0.0, min(100.0, num)), 1)
+
+
+def _as_int(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def run_progress(manifest: dict[str, Any] | None) -> dict[str, Any]:
+    """Map a single run manifest to a monotonic 0-100 progress snapshot.
+
+    Uses ``phase`` bands plus ``recorded_requests / config.requests`` during measurement.
+    Any terminal status (completed/failed/interrupted/...) reports 100 so the bar settles.
+    """
+    manifest = manifest or {}
+    cfg = manifest.get("config") or {}
+    planned = _as_int(cfg.get("requests") or manifest.get("planned_requests"))
+    recorded = _as_int(manifest.get("recorded_requests"))
+    if planned:
+        recorded = min(recorded, planned)
+    status = manifest.get("status")
+    request_ratio = round(recorded / planned, 4) if planned else None
+    if status not in LIVE_STATUSES:
+        return {
+            "pct": 100.0 if status else 0.0,
+            "phase": manifest.get("phase") or "finished",
+            "active_node": "report",
+            "recorded_requests": recorded,
+            "planned_requests": planned,
+            "request_ratio": request_ratio,
+            "terminal": bool(status),
+        }
+    phase = str(manifest.get("phase") or "queued")
+    lo, hi = RUN_PHASE_BANDS.get(phase, RUN_PHASE_BANDS["queued"])
+    frac = 0.0
+    if phase == "measuring" and planned:
+        frac = recorded / planned
+    return {
+        "pct": _clamp_pct(lo + (hi - lo) * frac),
+        "phase": phase,
+        "active_node": RUN_PHASE_NODES.get(phase, "controller"),
+        "recorded_requests": recorded,
+        "planned_requests": planned,
+        "request_ratio": request_ratio,
+        "terminal": False,
+    }
+
+
+def _sub_fraction(run_manifest: dict[str, Any] | None) -> float:
+    if not run_manifest or run_manifest.get("status") not in LIVE_STATUSES:
+        return 0.0
+    return min(run_progress(run_manifest)["pct"] / 100.0, _SUB_FRACTION_CAP)
+
+
+def _current_run_brief(run_manifest: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not run_manifest:
+        return None
+    snap = run_progress(run_manifest)
+    return {
+        "run_id": run_manifest.get("run_id"),
+        "phase": snap["phase"],
+        "pct": snap["pct"],
+        "recorded_requests": snap["recorded_requests"],
+        "planned_requests": snap["planned_requests"],
+        "active_node": snap["active_node"],
+    }
+
+
+def comparison_progress(
+    manifest: dict[str, Any] | None,
+    member_runs: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Progress of a fixed comparison batch: finished members + the running member's own run progress."""
+    manifest = manifest or {}
+    members = manifest.get("members") or []
+    total = len(members)
+    done = sum(1 for m in members if m.get("status") not in ("pending", "running", None))
+    completed = sum(1 for m in members if m.get("status") == "completed")
+    is_running = manifest.get("status") in LIVE_STATUSES
+    running_member = next((m for m in members if m.get("status") == "running"), None)
+    run_manifest = (member_runs or {}).get((running_member or {}).get("run_id") or "") if running_member else None
+    current = _current_run_brief(run_manifest)
+    if not is_running:
+        pct = 100.0 if manifest.get("status") else 0.0
+        active_node = "report"
+    else:
+        frac = _sub_fraction(run_manifest) if running_member else 0.0
+        pct = _BATCH_SPAN * (done + frac) / total if total else 0.0
+        if running_member and current:
+            active_node = current["active_node"]
+            # Inside a comparison the per-run evaluation tail feeds the batch comparison branch.
+            if active_node in ("diagnose", "evaluate"):
+                active_node = "compare_exp"
+        elif total and done >= total:
+            active_node = "eval_api"
+        else:
+            active_node = "controller"
+    return {
+        "pct": _clamp_pct(pct),
+        "mode": "fixed_comparison",
+        "active_node": active_node,
+        "completed_members": completed,
+        "finished_members": done,
+        "total_members": total,
+        "current_member": (
+            {"repeat": running_member.get("repeat"), "policy": running_member.get("policy"),
+             "run_id": running_member.get("run_id"), **({"run": current} if current else {})}
+            if running_member else None
+        ),
+        "recorded_requests": (current or {}).get("recorded_requests"),
+        "planned_requests": (current or {}).get("planned_requests"),
+        "terminal": not is_running,
+    }
+
+
+def _round_slots(step: dict[str, Any]) -> tuple[int, int]:
+    pairs = step.get("pairs") or []
+    completed = sum(1 for p in pairs for role in p.get("order", []) if role in p)
+    total = sum(len(p.get("order", [])) for p in pairs)
+    return completed, total
+
+
+def optimization_progress(
+    state: dict[str, Any] | None,
+    active_run: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Progress of a long auto loop: baseline segment + one equal segment per allowed round.
+
+    Each segment advances by ``completed_slots / total_slots`` plus the running sub-run's own
+    request progress, so the value is independent of slot-count guesses and stays monotonic.
+    """
+    state = state or {}
+    status = state.get("status") or "unknown"
+    rounds = state.get("rounds") or []
+    max_rounds = _as_int(state.get("max_rounds") or (state.get("options") or {}).get("max_rounds")) or 3
+    is_running = status == "running"
+    baseline_done = "initial" in state or bool(rounds)
+    sub = _sub_fraction(active_run)
+    current = _current_run_brief(active_run) if active_run and active_run.get("status") in LIVE_STATUSES else None
+    last = rounds[-1] if rounds else None
+    completed_slots, total_slots = _round_slots(last) if last else (0, 0)
+    round_fraction = 0.0
+    if not is_running:
+        pct = 100.0 if status != "unknown" else 0.0
+        active_node = "report"
+    else:
+        segments = 1 + max_rounds
+        acc = 1.0 if baseline_done else sub
+        for step in rounds[:max_rounds]:
+            if step.get("evaluated"):
+                acc += 1.0
+                continue
+            c, t = _round_slots(step)
+            frac = min((c + (sub if step is last else 0.0)) / t, 1.0) if t else 0.0
+            if step is last:
+                round_fraction = frac
+            acc += frac
+        pct = _BATCH_SPAN * acc / segments
+        if not baseline_done:
+            active_node = (current or {}).get("active_node") or "collect"
+        elif last and last.get("outcome") == "running" and not last.get("evaluated"):
+            if total_slots and completed_slots >= total_slots:
+                active_node = "eval_api"
+            elif current:
+                active_node = current["active_node"]
+                if active_node in ("diagnose", "evaluate"):
+                    active_node = "compare_exp"
+            else:
+                active_node = "scheduler"
+        else:
+            # Between rounds: evaluation finished, controller is proposing the next candidate.
+            active_node = "strategy"
+    return {
+        "pct": _clamp_pct(pct),
+        "mode": "long_auto_loop",
+        "active_node": active_node,
+        "baseline_done": baseline_done,
+        "current_round": len(rounds),
+        "max_rounds": max_rounds,
+        "completed_slots": completed_slots,
+        "total_slots": total_slots,
+        "round_fraction": round(round_fraction, 4),
+        "last_outcome": (last or {}).get("outcome") or "",
+        "current_run": current,
+        "recorded_requests": (current or {}).get("recorded_requests"),
+        "planned_requests": (current or {}).get("planned_requests"),
+        "terminal": not is_running,
+    }
+
+
+def _load_run_manifests(results_root: Path | None, run_ids: list[str]) -> dict[str, dict[str, Any]]:
+    found: dict[str, dict[str, Any]] = {}
+    if results_root is None:
+        return found
+    for rid in run_ids:
+        if not rid or "/" in rid or "\\" in rid or rid.startswith("."):
+            continue
+        data = _read_json(Path(results_root) / rid / "manifest.json")
+        if data:
+            found[rid] = data
+    return found
+
+
 def build_run_report_view(
     folder: Path | str,
     baseline_folder: Path | str | None = None,
@@ -972,8 +1221,15 @@ def build_run_report_view(
             f"采集({trace_profile}) → 诊断({diag_note}) → 策略({record.get('strategy_name')}) → 结论({decision.get('label')})"
         )
 
+    progress_phase = phase
+    if status == "running" and (out / "cancel.flag").exists():
+        progress_phase = "stopping"
+    progress = dict(run_progress(dict(manifest, phase=progress_phase)), mode="single")
+
     return {
         "kind": "run",
+        "progress_pct": progress["pct"],
+        "progress": progress,
         "id": manifest["run_id"],
         "basic": {
             "id": manifest["run_id"],
@@ -1014,9 +1270,14 @@ def build_run_report_view(
     }
 
 
-def build_comparison_report_view(comp_dir: Path | str) -> dict[str, Any] | None:
+def build_comparison_report_view(
+    comp_dir: Path | str,
+    results_root: Path | str | None = None,
+) -> dict[str, Any] | None:
     """Build a focused view for a multi-round comparison batch."""
     folder = Path(comp_dir)
+    if results_root is None and folder.parent.name == ".comparisons":
+        results_root = folder.parent.parent
     manifest = _read_json(folder / "manifest.json")
     if manifest is None:
         return None
@@ -1091,9 +1352,17 @@ def build_comparison_report_view(comp_dir: Path | str) -> dict[str, Any] | None:
         f"多轮对照({completed_members}/{total_members} 轮) → 候选({record.get('strategy_name')}) → 结论({decision.get('label')})"
     )
 
+    member_runs = _load_run_manifests(
+        Path(results_root) if results_root is not None else None,
+        [running_member.get("run_id")] if running_member else [],
+    )
+    progress = comparison_progress(manifest, member_runs)
+
     return {
         "kind": "comparison",
         "id": cid,
+        "progress_pct": progress["pct"],
+        "progress": progress,
         "basic": {
             "id": cid,
             "status": manifest.get("status"),
@@ -1130,7 +1399,11 @@ def build_comparison_report_view(comp_dir: Path | str) -> dict[str, Any] | None:
     }
 
 
-def build_optimization_report_view(results_root: Path | str, task_id: str) -> dict[str, Any] | None:
+def build_optimization_report_view(
+    results_root: Path | str,
+    task_id: str,
+    active_run: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     """Translate an App optimization controller state into unified loop_stages & decision view."""
     from app.optimization import status as opt_status
     from tools.results import history_path
@@ -1242,10 +1515,17 @@ def build_optimization_report_view(results_root: Path | str, task_id: str) -> di
                             "resume" if opt_status_str in ("paused", "interrupted", "failed") else "review_report"),
         }
 
+    if is_running and active_run is None:
+        live_ids = [r.get("run_id") for r in runs if r.get("status") in LIVE_STATUSES and r.get("run_id")]
+        active_run = next(iter(_load_run_manifests(Path(results_root), live_ids[-1:]).values()), None)
+    progress = optimization_progress(state, active_run if is_running else None)
+
     best_cfg = state.get("best_config") or {}
     return {
         "kind": "optimization",
         "id": task_id,
+        "progress_pct": progress["pct"],
+        "progress": progress,
         "basic": {
             "id": task_id,
             "status": opt_status_str,
@@ -1265,6 +1545,10 @@ def build_optimization_report_view(results_root: Path | str, task_id: str) -> di
             "stop_reason": state.get("stop_reason"),
             "last_outcome": last_outcome,
             "paired_ttft_p95_gain_pct": (last_round or {}).get("paired_ttft_p95_gain_pct"),
+            "baseline_done": progress["baseline_done"],
+            "completed_slots": progress["completed_slots"],
+            "total_slots": progress["total_slots"],
+            "round_fraction": progress["round_fraction"],
         },
         "loop_stages": loop_stages,
         "rounds": rounds,

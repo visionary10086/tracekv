@@ -256,6 +256,59 @@ def environment():
     }
 
 
+def _optimization_active_run(task: str) -> dict | None:
+    """Running sub-run of an optimization (only one job runs at a time; prefer explicit linkage)."""
+    try:
+        running = [r for r in jobs.list() if r.get("status") == "running"]
+    except (OSError, ValueError):
+        return None
+    return (next((r for r in running if r.get("optimization_id") == task), None)
+            or next((r for r in running if not r.get("comparison_id")), None))
+
+
+def _live_progress_fields(active_run: dict, active_comp: dict, active_opt: dict) -> dict:
+    """Additive SSE heartbeat fields: numeric progress plus request / round counters."""
+    from app.decisions import comparison_progress, optimization_progress, run_progress
+
+    fields = {
+        "progress_pct": None,
+        "progress_mode": None,
+        "active_node": None,
+        "recorded_requests": None,
+        "planned_requests": None,
+        "round": None,
+        "max_rounds": None,
+        "last_round_outcome": None,
+    }
+    try:
+        if active_opt.get("optimization_id"):
+            state = optimization_status(history_path(jobs.root, active_opt["optimization_id"]))
+            sub = active_run if active_run and not active_run.get("comparison_id") else None
+            prog = optimization_progress(state, sub)
+            fields.update(round=prog["current_round"], max_rounds=prog["max_rounds"],
+                          last_round_outcome=prog["last_outcome"])
+        elif active_comp.get("comparison_id"):
+            manifest = active_comp if "members" in active_comp else json.loads(
+                (comparisons.resolve(active_comp["comparison_id"]) / "manifest.json").read_text(encoding="utf-8"))
+            member_runs = {active_run["run_id"]: active_run} if active_run.get("run_id") else {}
+            prog = comparison_progress(manifest, member_runs)
+            fields.update(round=prog["finished_members"], max_rounds=prog["total_members"])
+        elif active_run.get("run_id"):
+            prog = dict(run_progress(active_run), mode="single")
+        else:
+            return fields
+        fields.update(
+            progress_pct=prog["pct"],
+            progress_mode=prog.get("mode"),
+            active_node=prog.get("active_node"),
+            recorded_requests=prog.get("recorded_requests"),
+            planned_requests=prog.get("planned_requests"),
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return fields
+
+
 @app.get("/api/v1/events/stream")
 async def stream_events(
     request: Request,
@@ -267,7 +320,7 @@ async def stream_events(
         active_run = next((r for r in jobs.list() if r.get("status") == "running"), {})
         active_comp = next((c for c in comparisons.list() if c.get("status") == "running"), {})
         active_opt = next((o for o in list_tasks(jobs.root) if o.get("status") == "running"), {})
-        return {
+        payload = {
             "type": "heartbeat",
             "sample_count": len(samples),
             "latest_sample": samples[-1] if samples else None,
@@ -276,6 +329,8 @@ async def stream_events(
             "active_comparison_id": active_comp.get("comparison_id"),
             "active_optimization_id": active_opt.get("optimization_id"),
         }
+        payload.update(_live_progress_fields(active_run, active_comp, active_opt))
+        return payload
 
     async def event_gen():
         sent = 0
@@ -317,7 +372,7 @@ def get_optimization(task: str):
 def optimization_report_view(task: str):
     from app.decisions import build_optimization_report_view
     try:
-        view = build_optimization_report_view(jobs.root, task)
+        view = build_optimization_report_view(jobs.root, task, active_run=_optimization_active_run(task))
         if view is None:
             raise FileNotFoundError("history.json")
         return view
@@ -432,7 +487,7 @@ def comparison_report_view(comparison_id: str):
     from app.decisions import build_comparison_report_view
     try:
         folder = comparisons.resolve(comparison_id)
-        view = build_comparison_report_view(folder)
+        view = build_comparison_report_view(folder, results_root=jobs.root)
         if view is None:
             raise FileNotFoundError("summary.json")
         return view

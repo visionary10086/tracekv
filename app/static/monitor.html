@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TraceKV — 实时监测与自优化闭环</title>
-  <link rel="stylesheet" href="/static/style.css?v=5">
+  <link rel="stylesheet" href="/static/style.css?v=6">
 </head>
 <body data-page="monitor">
   <div class="app-shell">
@@ -117,6 +117,7 @@
             </div>
           </div>
           <div class="topbar-actions">
+            <span id="loop-round-badge" class="pill pill-info" hidden></span>
             <span id="loop-progress-pill" class="pill pill-neutral">0%</span>
             <a class="btn btn-sm" href="/report">查看趋势曲线</a>
           </div>
@@ -125,6 +126,7 @@
         <div class="progress-track" aria-hidden="true">
           <div id="loop-progress-bar" class="progress-fill"></div>
         </div>
+        <div id="loop-round-history" class="loop-round-history" hidden></div>
 
         <div class="loop-wrap">
           <svg id="loop-flow" class="loop-svg" viewBox="0 0 1120 500" role="img" aria-label="TraceKV 实时闭环架构状态图">
@@ -300,6 +302,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=5"></script>
+  <script src="/static/app.js?v=6"></script></script>
 </body>
 </html>

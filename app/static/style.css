@@ -1,4 +1,4 @@
-/* TraceKV — Bright Engineering Console UI System (v=5) */
+/* TraceKV — Bright Engineering Console UI System (v=6) */
 @layer reset, tokens, base, layout, components, pages, utilities;
 
 @layer reset {
@@ -1126,7 +1126,19 @@
     width: 0;
     border-radius: var(--r-pill);
     background: var(--primary);
-    transition: width var(--t-base) var(--ease);
+    transition: width 420ms var(--ease);
+  }
+
+  .loop-round-history {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--s2);
+    margin-top: var(--s2);
+  }
+
+  .loop-round-chip {
+    font-variant-numeric: tabular-nums;
   }
 
   /* Closed-Loop 15-Node Architecture SVG */
@@ -1207,9 +1219,52 @@
     animation: edgeFlow 0.9s linear infinite;
   }
 
+  .loop-edge.pulse {
+    stroke: var(--primary);
+    color: var(--primary);
+    stroke-width: 2.5;
+    stroke-dasharray: 8 4;
+    animation: edgePulse 600ms var(--ease) 1;
+  }
+
   @keyframes edgeFlow {
     from { stroke-dashoffset: 20; }
     to { stroke-dashoffset: 0; }
+  }
+
+  @keyframes edgePulse {
+    0% { stroke-width: 3; stroke-opacity: 1; stroke-dashoffset: 24; }
+    100% { stroke-width: 1.5; stroke-opacity: 0.85; stroke-dashoffset: 0; }
+  }
+
+  .loop-svg.loop-cycle-advance .loop-edge[data-edge="continue-controller"] {
+    stroke: var(--primary);
+    color: var(--primary);
+    stroke-width: 2.5;
+    stroke-dasharray: 8 4;
+    animation: edgePulse 700ms var(--ease) 1;
+  }
+
+  .loop-svg.loop-cycle-advance .loop-node[data-node="controller"] .loop-node-box {
+    animation: cycleRing 700ms var(--ease) 1;
+  }
+
+  @keyframes cycleRing {
+    0% { filter: drop-shadow(0 0 0 rgba(37, 99, 235, 0.55)); }
+    50% { filter: drop-shadow(0 0 8px rgba(37, 99, 235, 0.45)); }
+    100% { filter: drop-shadow(0 0 0 rgba(37, 99, 235, 0)); }
+  }
+
+  .loop-svg[data-cycles="1"] .loop-node[data-node="controller"] .loop-node-box {
+    filter: drop-shadow(0 0 2px rgba(37, 99, 235, 0.22));
+  }
+
+  .loop-svg[data-cycles="2"] .loop-node[data-node="controller"] .loop-node-box {
+    filter: drop-shadow(0 0 2px rgba(37, 99, 235, 0.25)) drop-shadow(0 0 5px rgba(37, 99, 235, 0.16));
+  }
+
+  .loop-svg[data-cycles="3"] .loop-node[data-node="controller"] .loop-node-box {
+    filter: drop-shadow(0 0 2px rgba(37, 99, 235, 0.28)) drop-shadow(0 0 5px rgba(37, 99, 235, 0.18)) drop-shadow(0 0 9px rgba(37, 99, 235, 0.12));
   }
 
   .edge-badge-bg {
@@ -1259,6 +1314,15 @@
     font-weight: 400;
     fill: var(--text-2);
     text-anchor: middle;
+  }
+
+  .loop-node.state-visited .loop-node-box {
+    fill: var(--info-soft);
+    stroke: var(--info-border);
+  }
+
+  .loop-node.state-visited .loop-node-title {
+    fill: var(--info);
   }
 
   .loop-node.state-ok .loop-node-box {
@@ -2094,6 +2158,16 @@
     *::after {
       animation-duration: 0ms !important;
       transition-duration: 0ms !important;
+    }
+
+    .progress-fill {
+      transition: none !important;
+    }
+
+    .loop-edge.pulse,
+    .loop-svg.loop-cycle-advance .loop-edge[data-edge="continue-controller"],
+    .loop-svg.loop-cycle-advance .loop-node[data-node="controller"] .loop-node-box {
+      animation: none !important;
     }
   }
 }

@@ -24,6 +24,17 @@
     monitorTrendKey: null,
     monitorTrendAt: 0,
     reportKind: "run",
+    loopPacer: {
+      queue: [],
+      current: null,
+      timer: null,
+      runKey: "",
+      maxPct: 0,
+      shownPct: 0,
+      lastRound: 0,
+      history: [],
+      cycleTimer: null,
+    },
   };
 
   // ---------- Safe DOM & Formatting Utilities ----------
@@ -586,40 +597,135 @@
     });
   }
 
-  function renderLoopStages(loopStages = {}, opts = {}) {
-    const svg = qs("#loop-flow");
-    if (!svg) return;
+  const DIAG_CODE_LABELS = {
+    NO_RULE_TRIGGERED: "未见瓶颈",
+    CPU_SCHED_CONTENTION: "CPU 调度竞争",
+    FUTEX_LOCK_CONTENTION: "Futex 锁竞争",
+    PAGE_FAULT_SPIKE: "缺页中断激增",
+    MEMORY_RECLAIM_PRESSURE: "内存回收压力",
+    KV_CACHE_PRESSURE: "KV 缓存压力",
+    GPU_EVICTION_PRESSURE: "GPU 淘汰压力",
+    CPU_OFFLOAD_COST: "CPU 回读成本高",
+  };
 
-    const decisionKind = classifyDecision(opts.decisionCode) || classifyDecision(opts.lastRoundDecisionCode);
-    const isRunning = Boolean(opts.isRunning);
-    const isCompleted = Boolean(opts.isCompleted);
-    const activePhase = String(opts.activePhase || "").toLowerCase();
+  const LOOP_KEY_BRANCH_NODES = new Set(["evaluate", "accept", "regression", "insufficient", "continue", "report"]);
 
-    const stageMap = {
-      collect: loopStages.collect || { status: isRunning ? "running" : "idle", note: "遥测采集" },
-      diagnose: loopStages.diagnose || { status: "idle", note: "瓶颈识别" },
-      strategy: loopStages.strategy || { status: "idle", note: "候选推荐" },
-      controller: loopStages.controller || { status: isRunning ? "running" : "idle", note: "闭环调度" },
-      evaluate: loopStages.evaluate || { status: "idle", note: "量化对比" },
-      report: loopStages.report || { status: "idle", note: "结论输出" },
-    };
+  const NODE_IN_EDGE = {
+    controller: "platform-controller",
+    scheduler: "controller-scheduler",
+    vllm_exp: "scheduler-vllm",
+    collect: "vllm-collect",
+    diagnose: "collect-diagnose",
+    strategy: "diagnose-strategy",
+    compare_exp: "controller-compare",
+    eval_api: "compare-evalapi",
+    evaluate: "evalapi-evaluate",
+    accept: "evaluate-accept",
+    regression: "evaluate-regression",
+    insufficient: "evaluate-insufficient",
+    continue: "accept-continue",
+    report: "continue-report",
+  };
 
-    // Normalize completed baseline-kept runs cleanly to completed state instead of ambiguous gray pending
-    if (isCompleted && !isRunning) {
-      if (String(stageMap.evaluate?.status).toLowerCase() === "pending" && (decisionKind === "keep" || decisionKind === "accept")) {
-        stageMap.evaluate = { status: "ok", note: stageMap.evaluate?.note || "已完成评价" };
+  function prefersReducedMotion() {
+    return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  }
+
+  function buildLoopPath(decisionKind, loopBack = false) {
+    const branch = decisionKind === "regression"
+      ? "regression"
+      : decisionKind === "insufficient"
+      ? "insufficient"
+      : "accept";
+    return [
+      "platform",
+      "controller",
+      "scheduler",
+      "vllm_exp",
+      "collect",
+      "diagnose",
+      "strategy",
+      "controller",
+      "compare_exp",
+      "eval_api",
+      "evaluate",
+      branch,
+      "continue",
+      loopBack ? "controller" : "report",
+    ];
+  }
+
+  function resolveEdgeForStep(prevNode, nextNode, decisionKind) {
+    if (nextNode === "controller") {
+      if (prevNode === "continue") return "continue-controller";
+      if (prevNode === "strategy") return "strategy-controller";
+      return "platform-controller";
+    }
+    if (nextNode === "continue") {
+      return decisionKind === "regression" ? "regression-continue" : "accept-continue";
+    }
+    if (nextNode === "report") {
+      return decisionKind === "insufficient" ? "insufficient-report" : "continue-report";
+    }
+    return NODE_IN_EDGE[nextNode] || "";
+  }
+
+  function renderLoopRoundUi(round, maxRounds, rounds) {
+    const badge = qs("#loop-round-badge");
+    if (badge) {
+      if (maxRounds && maxRounds > 0) {
+        badge.hidden = false;
+        badge.textContent = `第 ${Math.max(0, round || 0)}/${maxRounds} 轮`;
+      } else {
+        badge.hidden = true;
       }
     }
-
-    if (isRunning) {
-      if (activePhase.includes("stop")) {
-        stageMap.diagnose = { status: "running", note: "跨层诊断中…" };
-        stageMap.evaluate = { status: "running", note: "量化评估中…" };
-      } else if (activePhase.includes("diagnos")) stageMap.diagnose = { status: "running", note: "跨层诊断中" };
-      else if (activePhase.includes("strateg") || activePhase.includes("advic")) stageMap.strategy = { status: "running", note: "策略生成中" };
-      else if (activePhase.includes("eval") || activePhase.includes("analy")) stageMap.evaluate = { status: "running", note: "量化评估中" };
-      else stageMap.collect = { status: "running", note: "正在采样运行" };
+    const histEl = qs("#loop-round-history");
+    if (!histEl) return;
+    const evaluated = (Array.isArray(rounds) ? rounds : []).filter((r) => r && r.evaluated);
+    if (!evaluated.length) {
+      histEl.hidden = true;
+      histEl.replaceChildren();
+      return;
     }
+    histEl.hidden = false;
+    const outcomeLabels = { accept: "采纳", rollback: "回退", inconclusive: "待定", stop: "停止" };
+    histEl.replaceChildren(
+      ...evaluated.map((r) => {
+        const out = String(r.outcome || "");
+        const tone = out === "accept" ? "pill-ok" : out === "rollback" ? "pill-alert" : "pill-warn";
+        const gain = r.paired_ttft_p95_gain_pct;
+        const gainTxt = gain != null && Number.isFinite(Number(gain)) ? ` ${fmtSignedPct(Number(gain))}` : "";
+        return el("span", {
+          class: `pill ${tone} loop-round-chip`,
+          title: r.reason || r.candidate_reason || "",
+          text: `R${r.round} · ${outcomeLabels[out] || out || "完成"}${gainTxt}`,
+        });
+      })
+    );
+  }
+
+  function applyLoopSnapshot(snapshot) {
+    const svg = qs("#loop-flow");
+    if (!svg || !snapshot) return;
+
+    const {
+      stageMap,
+      decisionKind,
+      isRunning,
+      activeNode,
+      pulseEdge,
+      visitedNodes,
+      pct,
+      round,
+      maxRounds,
+      rounds,
+      recordedRequests,
+      plannedRequests,
+      collector,
+      liveSources,
+      cycleCount,
+    } = snapshot;
 
     const stageOrder = ["collect", "diagnose", "strategy", "controller", "evaluate", "report"];
     let doneCount = 0;
@@ -630,23 +736,31 @@
       if (cls === "state-running") runningCount += 1;
     }
 
-    const pct = isRunning
-      ? Math.max(18, Math.min(92, Math.round(((doneCount + 0.5) / stageOrder.length) * 100)))
-      : doneCount === 0
-      ? 0
-      : Math.round((doneCount / stageOrder.length) * 100);
+    const clampedPct = Math.max(0, Math.min(100, Number.isFinite(Number(pct)) ? Number(pct) : 0));
+    const displayPct = Math.round(clampedPct);
 
     const bar = qs("#loop-progress-bar");
     if (bar) {
-      bar.style.width = `${pct}%`;
-      bar.classList.toggle("running", isRunning || runningCount > 0);
+      bar.style.width = `${clampedPct.toFixed(1)}%`;
+      bar.classList.toggle("running", Boolean(isRunning) || runningCount > 0);
     }
-    setText("#loop-progress-pill", isRunning ? `运行中 · ${pct}%` : `${pct}% 完成`);
+
+    const pillParts = [isRunning ? `运行中 · ${displayPct}%` : `${displayPct}% 完成`];
+    if (isRunning && plannedRequests && plannedRequests > 0) {
+      pillParts.push(`采集 ${recordedRequests ?? 0}/${plannedRequests}`);
+    }
+    if (isRunning && maxRounds && maxRounds > 0) {
+      pillParts.push(`第${Math.max(1, round || 0)}/${maxRounds}轮`);
+    }
+    setText("#loop-progress-pill", pillParts.join(" · "));
+
+    renderLoopRoundUi(round, maxRounds, rounds);
+    svg.setAttribute("data-cycles", String(Math.min(3, Math.max(0, Number(cycleCount || 0)))));
 
     qsa(".loop-node", svg).forEach((node) => {
       const name = node.getAttribute("data-node");
       const stage = node.getAttribute("data-stage");
-      node.classList.remove("state-ok", "state-warn", "state-alert", "state-running", "state-muted");
+      node.classList.remove("state-ok", "state-warn", "state-alert", "state-running", "state-muted", "state-visited");
 
       const st = stageMap[stage] || {};
       let cls = stageToNodeClass(st.status);
@@ -687,42 +801,40 @@
         note = isRunning ? "继续下一轮" : doneCount >= 5 ? "本轮结束" : "条件判定";
       }
 
+      if (isRunning && activeNode) {
+        if (name === activeNode) {
+          cls = "state-running";
+        } else if (visitedNodes && visitedNodes.has(name) && !["state-ok", "state-warn", "state-alert"].includes(cls)) {
+          cls = "state-visited";
+        }
+      }
+
       if (cls) node.classList.add(cls);
       const noteEl = qs(".loop-node-note", node);
       if (name === "diagnose" && note) {
-        const diagCodeMap = {
-          NO_RULE_TRIGGERED: "未见瓶颈",
-          CPU_SCHED_CONTENTION: "CPU 调度竞争",
-          FUTEX_LOCK_CONTENTION: "Futex 锁竞争",
-          PAGE_FAULT_SPIKE: "缺页中断激增",
-          MEMORY_RECLAIM_PRESSURE: "内存回收压力",
-          KV_CACHE_PRESSURE: "KV 缓存压力",
-          GPU_EVICTION_PRESSURE: "GPU 淘汰压力",
-          CPU_OFFLOAD_COST: "CPU 回读成本高",
-        };
         const rawCode = String(note).trim();
-        if (diagCodeMap[rawCode]) {
+        if (DIAG_CODE_LABELS[rawCode]) {
           let titleEl = qs("title", node);
           if (!titleEl) {
             titleEl = document.createElementNS("http://www.w3.org/2000/svg", "title");
             node.prepend(titleEl);
           }
-          titleEl.textContent = `${diagCodeMap[rawCode]} (${rawCode})`;
-          note = diagCodeMap[rawCode];
+          titleEl.textContent = `${DIAG_CODE_LABELS[rawCode]} (${rawCode})`;
+          note = DIAG_CODE_LABELS[rawCode];
         }
       }
       if (noteEl && note) noteEl.textContent = truncNote(note, 14);
 
       if (name === "collect") {
         const chMap = st.channels || {};
-        const liveSources = opts.liveSources || {};
+        const ls = liveSources || {};
         const keyMap = { ebpf: "sched", gpu: "gpu", system: "system", kv: "kv" };
         const summaryParts = [];
         qsa(".collect-chip", node).forEach((chip) => {
           const chKey = chip.getAttribute("data-channel") || "";
           chip.classList.remove("ch-ok", "ch-running", "ch-warn", "ch-off", "ch-muted");
-          const liveCollector = chKey === "ebpf" && isRunning ? opts.collector : null;
-          const rawEntry = liveCollector || chMap[chKey] || liveSources[keyMap[chKey]] || liveSources[chKey];
+          const liveCollector = chKey === "ebpf" && isRunning ? collector : null;
+          const rawEntry = liveCollector || chMap[chKey] || ls[keyMap[chKey]] || ls[chKey];
           const rawSt = String(typeof rawEntry === "string" ? rawEntry : rawEntry?.status || "").toLowerCase();
           let chCls = "ch-muted";
           let chLabel = "待命";
@@ -764,7 +876,7 @@
       "diagnose-strategy": diagClass === "state-running" ? "active" : diagClass === "state-ok" ? "done" : "",
       "strategy-controller": stratClass === "state-running" ? "active" : stratClass === "state-ok" ? "done" : "",
       "platform-controller": isRunning ? "active" : ctrlClass === "state-ok" ? "done" : "",
-      "continue-controller": isRunning ? "active" : "",
+      "continue-controller": isRunning && Number(round || 0) > 1 ? "active" : "",
       "continue-report": !isRunning && rptClass === "state-ok" ? "done" : "",
       "controller-compare": ctrlClass === "state-running" ? "active" : ctrlClass === "state-ok" ? "done" : "",
       "controller-scheduler": ctrlClass === "state-running" ? "active" : ctrlClass === "state-ok" ? "done" : "",
@@ -781,10 +893,274 @@
     };
 
     qsa(".loop-edge", svg).forEach((edge) => {
-      edge.classList.remove("active", "done", "alert");
+      edge.classList.remove("active", "done", "alert", "pulse");
       const name = edge.getAttribute("data-edge");
       if (edgeState[name]) edge.classList.add(edgeState[name]);
+      if (pulseEdge && name === pulseEdge) {
+        edge.classList.add("pulse");
+      }
     });
+  }
+
+  function triggerCycleAdvance() {
+    const svg = qs("#loop-flow");
+    if (!svg || prefersReducedMotion() || document.hidden) return;
+    const pacer = state.loopPacer;
+    if (pacer.cycleTimer) window.clearTimeout(pacer.cycleTimer);
+    svg.classList.remove("loop-cycle-advance");
+    void svg.getBoundingClientRect();
+    svg.classList.add("loop-cycle-advance");
+    pacer.cycleTimer = window.setTimeout(() => {
+      svg.classList.remove("loop-cycle-advance");
+      pacer.cycleTimer = null;
+    }, 700);
+  }
+
+  function stopLoopPacerTimer() {
+    const pacer = state.loopPacer;
+    if (pacer.timer) {
+      window.clearTimeout(pacer.timer);
+      pacer.timer = null;
+    }
+  }
+
+  function pumpLoopPacer() {
+    const pacer = state.loopPacer;
+    stopLoopPacerTimer();
+    if (!pacer.queue.length) return;
+
+    const frame = pacer.queue.shift();
+    if (frame.cycleAdvance) triggerCycleAdvance();
+
+    const shown = frame.final ? frame.pct : Math.max(pacer.shownPct, frame.pct);
+    pacer.shownPct = shown;
+    if (frame.node) pacer.history.push(frame.node);
+    pacer.current = { ...frame.snapshot, activeNode: frame.node || frame.snapshot.activeNode, pct: shown };
+
+    applyLoopSnapshot({
+      ...frame.snapshot,
+      activeNode: frame.node || frame.snapshot.activeNode,
+      pulseEdge: frame.edge || "",
+      visitedNodes: new Set(pacer.history),
+      pct: shown,
+    });
+
+    if (pacer.queue.length) {
+      const dwell = Math.max(120, Math.min(420, 420 - 35 * Math.max(0, pacer.queue.length - 1)));
+      pacer.timer = window.setTimeout(pumpLoopPacer, dwell);
+    }
+  }
+
+  function enqueueLoopSteps(targetSnapshot, runKey) {
+    const pacer = state.loopPacer;
+    const instant = document.hidden || prefersReducedMotion();
+
+    if (runKey && pacer.runKey && runKey !== pacer.runKey) {
+      stopLoopPacerTimer();
+      pacer.queue = [];
+      pacer.current = null;
+      pacer.maxPct = 0;
+      pacer.shownPct = 0;
+      pacer.lastRound = 0;
+      pacer.history = [];
+    }
+    if (runKey) pacer.runKey = runKey;
+
+    const targetRound = Number(targetSnapshot.round || 0);
+    const roundAdvanced = targetRound > pacer.lastRound && pacer.lastRound > 0;
+    if (targetRound > pacer.lastRound) pacer.lastRound = targetRound;
+
+    const rawPct = Number(targetSnapshot.pct || 0);
+    const targetPct = targetSnapshot.isRunning
+      ? Math.max(pacer.maxPct, rawPct)
+      : (targetSnapshot.isCompleted ? 100 : rawPct);
+    pacer.maxPct = targetSnapshot.isRunning ? targetPct : rawPct;
+
+    if (instant || !pacer.current) {
+      stopLoopPacerTimer();
+      pacer.queue = [];
+      pacer.shownPct = targetPct;
+      if (targetSnapshot.activeNode) pacer.history.push(targetSnapshot.activeNode);
+      pacer.current = { ...targetSnapshot, pct: targetPct };
+      applyLoopSnapshot({
+        ...targetSnapshot,
+        visitedNodes: new Set(pacer.history),
+        pct: targetPct,
+      });
+      return;
+    }
+
+    const fromNode = pacer.queue.length
+      ? pacer.queue[pacer.queue.length - 1].node || pacer.current.activeNode
+      : pacer.current.activeNode;
+    const toNode = targetSnapshot.isRunning ? targetSnapshot.activeNode : "report";
+    const path = buildLoopPath(targetSnapshot.decisionKind, roundAdvanced);
+
+    const fromIdx = fromNode ? path.indexOf(fromNode) : -1;
+    const toIdx = toNode ? path.indexOf(toNode) : -1;
+    let hops = [];
+
+    if (roundAdvanced || (fromIdx >= 0 && toIdx >= 0 && toIdx < fromIdx && targetSnapshot.isRunning)) {
+      const tail = fromIdx >= 0 ? path.slice(fromIdx + 1) : ["evaluate", "continue", "controller"];
+      const head = toIdx >= 0 ? path.slice(0, toIdx + 1) : [toNode].filter(Boolean);
+      hops = [...tail, ...head];
+    } else if (fromIdx >= 0 && toIdx > fromIdx) {
+      hops = path.slice(fromIdx + 1, toIdx + 1);
+    } else if (toNode && toNode !== fromNode) {
+      hops = [toNode];
+    }
+
+    const startPct = pacer.queue.length ? pacer.queue[pacer.queue.length - 1].pct : pacer.shownPct;
+    let prevNode = fromNode;
+    const newFrames = hops.map((node, i) => {
+      const ratio = hops.length > 0 ? (i + 1) / hops.length : 1;
+      const interpPct = startPct + (targetPct - startPct) * ratio;
+      const edge = resolveEdgeForStep(prevNode, node, targetSnapshot.decisionKind);
+      const isCycleEdge = edge === "continue-controller";
+      prevNode = node;
+      return {
+        node,
+        edge,
+        pct: Math.max(startPct, interpPct),
+        cycleAdvance: isCycleEdge || (roundAdvanced && i === 0),
+        final: false,
+        snapshot: targetSnapshot,
+      };
+    });
+
+    if (!targetSnapshot.isRunning) {
+      newFrames.push({
+        node: "report",
+        edge: resolveEdgeForStep(prevNode, "report", targetSnapshot.decisionKind),
+        pct: targetPct,
+        cycleAdvance: false,
+        final: true,
+        snapshot: { ...targetSnapshot, pct: targetPct },
+      });
+    } else if (!newFrames.length) {
+      newFrames.push({
+        node: targetSnapshot.activeNode,
+        edge: "",
+        pct: targetPct,
+        cycleAdvance: roundAdvanced,
+        final: false,
+        snapshot: targetSnapshot,
+      });
+    }
+
+    pacer.queue.push(...newFrames);
+
+    if (pacer.queue.length > 8) {
+      const last = pacer.queue[pacer.queue.length - 1];
+      const kept = pacer.queue.slice(0, -1).filter((f) => f.final || LOOP_KEY_BRANCH_NODES.has(f.node));
+      pacer.queue = [...kept, last];
+    }
+
+    if (!pacer.timer) pumpLoopPacer();
+  }
+
+  function feedLoopSseHint(d) {
+    const pacer = state.loopPacer;
+    if (!pacer.current || d.progress_pct == null) return;
+    const pct = Number(d.progress_pct);
+    if (!Number.isFinite(pct)) return;
+    const nextPct = Math.max(pacer.maxPct, pct);
+    const nextNode = d.active_node || pacer.current.activeNode;
+    const nextRound = d.round != null ? Number(d.round) : pacer.current.round;
+    if (nextPct <= pacer.shownPct && nextNode === pacer.current.activeNode && nextRound <= (pacer.current.round || 0)) {
+      return;
+    }
+    const hintSnapshot = {
+      ...pacer.current,
+      isRunning: true,
+      activeNode: nextNode,
+      pct: nextPct,
+      recordedRequests: d.recorded_requests ?? pacer.current.recordedRequests,
+      plannedRequests: d.planned_requests ?? pacer.current.plannedRequests,
+      round: nextRound,
+      maxRounds: d.max_rounds ?? pacer.current.maxRounds,
+    };
+    enqueueLoopSteps(hintSnapshot, pacer.runKey);
+  }
+
+  function renderLoopStages(loopStages = {}, opts = {}) {
+    const svg = qs("#loop-flow");
+    if (!svg) return;
+
+    const decisionKind = classifyDecision(opts.decisionCode) || classifyDecision(opts.lastRoundDecisionCode);
+    const isRunning = Boolean(opts.isRunning);
+    const isCompleted = Boolean(opts.isCompleted);
+    const activePhase = String(opts.activePhase || "").toLowerCase();
+    const mode = opts.mode || "static";
+
+    const stageMap = {
+      collect: loopStages.collect || { status: isRunning ? "running" : "idle", note: "遥测采集" },
+      diagnose: loopStages.diagnose || { status: "idle", note: "瓶颈识别" },
+      strategy: loopStages.strategy || { status: "idle", note: "候选推荐" },
+      controller: loopStages.controller || { status: isRunning ? "running" : "idle", note: "闭环调度" },
+      evaluate: loopStages.evaluate || { status: "idle", note: "量化对比" },
+      report: loopStages.report || { status: "idle", note: "结论输出" },
+    };
+
+    if (isCompleted && !isRunning) {
+      if (String(stageMap.evaluate?.status).toLowerCase() === "pending" && (decisionKind === "keep" || decisionKind === "accept")) {
+        stageMap.evaluate = { status: "ok", note: stageMap.evaluate?.note || "已完成评价" };
+      }
+    }
+
+    if (isRunning) {
+      if (activePhase.includes("stop")) {
+        stageMap.diagnose = { status: "running", note: "跨层诊断中…" };
+        stageMap.evaluate = { status: "running", note: "量化评估中…" };
+      } else if (activePhase.includes("diagnos")) stageMap.diagnose = { status: "running", note: "跨层诊断中" };
+      else if (activePhase.includes("strateg") || activePhase.includes("advic")) stageMap.strategy = { status: "running", note: "策略生成中" };
+      else if (activePhase.includes("eval") || activePhase.includes("analy")) stageMap.evaluate = { status: "running", note: "量化评估中" };
+      else stageMap.collect = { status: "running", note: "正在采样运行" };
+    }
+
+    const stageOrder = ["collect", "diagnose", "strategy", "controller", "evaluate", "report"];
+    let doneCount = 0;
+    for (const key of stageOrder) {
+      const cls = stageToNodeClass(stageMap[key]?.status);
+      if (cls === "state-ok" || cls === "state-warn" || cls === "state-alert") doneCount += 1;
+    }
+
+    const fallbackPct = isRunning
+      ? Math.max(18, Math.min(92, Math.round(((doneCount + 0.5) / stageOrder.length) * 100)))
+      : doneCount === 0
+      ? 0
+      : Math.round((doneCount / stageOrder.length) * 100);
+    const pct = opts.progressPct != null && Number.isFinite(Number(opts.progressPct))
+      ? Number(opts.progressPct)
+      : fallbackPct;
+
+    const evaluatedCount = (Array.isArray(opts.rounds) ? opts.rounds : []).filter((r) => r && r.evaluated).length;
+    const snapshot = {
+      stageMap,
+      decisionKind,
+      isRunning,
+      isCompleted,
+      activeNode: opts.activeNode || (isRunning ? "collect" : "report"),
+      pulseEdge: "",
+      visitedNodes: null,
+      pct,
+      round: opts.round ?? 0,
+      maxRounds: opts.maxRounds ?? 0,
+      rounds: opts.rounds || [],
+      recordedRequests: opts.recordedRequests ?? null,
+      plannedRequests: opts.plannedRequests ?? null,
+      collector: opts.collector || null,
+      liveSources: opts.liveSources || null,
+      cycleCount: evaluatedCount,
+    };
+
+    if (mode !== "live") {
+      stopLoopPacerTimer();
+      applyLoopSnapshot(snapshot);
+      return;
+    }
+
+    enqueueLoopSteps(snapshot, opts.runKey || "");
   }
 
   // ---------- High-DPI Light-Theme Canvas Charts ----------
@@ -1541,9 +1917,16 @@
       const targetRunId = ctxRunId || state.runs[0]?.run_id;
       const loopReportUrl = runningOpt
         ? `/api/v1/optimizations/${encodeURIComponent(runningOpt.optimization_id)}/report-view`
+        : runningComp
+        ? `/api/v1/comparisons/${encodeURIComponent(runningComp.comparison_id)}/report-view`
         : targetRunId
         ? `/api/v1/runs/${encodeURIComponent(targetRunId)}/report-view`
         : null;
+      const loopRunKey = state.activeJob
+        ? `${state.activeJob.kind}:${state.activeJob.id}`
+        : targetRunId
+        ? `run:${targetRunId}`
+        : "";
       const trendKey = state.runs.filter((run) => run.status === "completed").slice(0, 10)
         .map((run) => run.run_id).join("|");
       const needsTrend = state.monitorTrendKey !== trendKey || Date.now() - state.monitorTrendAt >= 30000;
@@ -1577,16 +1960,27 @@
           setText("#kpi-kv-sub", `待命 · 最近 E2E P95 (TTFT ${fmtNum(rv.basic.ttft_p95_ms, 1, "ms")})`);
         }
         renderLoopStages(rv.loop_stages || {}, {
+          mode: "live",
+          runKey: loopRunKey,
           decisionCode: dec.decision,
           lastRoundDecisionCode: dec.last_round_decision,
           isRunning,
           isCompleted: String(rv.basic?.status).toLowerCase() === "completed",
           activePhase: runningRun?.phase || runningComp?.phase || "",
+          progressPct: rv.progress_pct,
+          activeNode: rv.progress?.active_node,
+          recordedRequests: rv.progress?.recorded_requests ?? runningRun?.recorded_requests,
+          plannedRequests: rv.progress?.planned_requests ?? runningRun?.config?.requests,
+          round: rv.round_progress?.current_round ?? rv.progress?.current_round ?? rv.progress?.finished_members,
+          maxRounds: rv.round_progress?.max_rounds ?? rv.progress?.max_rounds ?? rv.progress?.total_members,
+          rounds: rv.rounds || [],
           collector: runningRun?.sources?.sched,
           liveSources: latestSample?.source_status || hist.source_status || null,
         });
       } else {
         renderLoopStages({}, {
+          mode: "live",
+          runKey: loopRunKey,
           isRunning,
           activePhase: runningComp?.phase || "",
           collector: runningRun?.sources?.sched,
@@ -1760,7 +2154,10 @@
         es.onmessage = (ev) => {
           try {
             const d = JSON.parse(ev.data || "{}");
-            const key = `${d.active_run_id || ""}|${d.active_run_phase || ""}|${d.active_comparison_id || ""}|${d.active_optimization_id || ""}`;
+            const key = `${d.active_run_id || ""}|${d.active_run_phase || ""}|${d.active_comparison_id || ""}|${d.active_optimization_id || ""}|${d.progress_pct ?? ""}|${d.round ?? ""}|${d.recorded_requests ?? ""}`;
+            if (!document.hidden && d.progress_pct != null) {
+              feedLoopSseHint(d);
+            }
             if (lastKey && key !== lastKey && !document.hidden) {
               refreshMonitorTick();
             }
@@ -1918,9 +2315,14 @@
     }
 
     renderLoopStages(rv.loop_stages || {}, {
+      mode: "static",
+      progressPct: rv.progress_pct,
       decisionCode: decision.decision,
       isRunning: String(basic.status).toLowerCase() === "running",
       isCompleted: String(basic.status).toLowerCase() === "completed",
+      round: rv.round_progress?.current_round ?? rv.progress?.finished_members,
+      maxRounds: rv.round_progress?.max_rounds ?? rv.progress?.total_members,
+      rounds: rv.rounds || [],
     });
 
     const decUrl =
