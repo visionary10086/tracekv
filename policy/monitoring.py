@@ -203,8 +203,9 @@ def collect_metrics(manifest, samples, transfers, occupancy, records, profile):
         jobs = [job for job in completed if job.get("direction") == direction]
         durations = [number(job.get("elapsed_ms")) for job in jobs]
         durations = [duration for duration in durations if duration is not None]
-        # An absent event file cannot prove a zero transfer count.
-        put(prefix + "_jobs", len(jobs) if completed else None, len(jobs))
+        # An absent event file cannot prove a zero transfer count, but once completed
+        # transfers are observed in the window a zero count for one direction is observed.
+        put(prefix + "_jobs", len(jobs) if completed else None, len(jobs) if jobs else len(completed))
         put(prefix + "_ms_p95", percentile(durations), len(durations))
     cpu_rows = [row for row in occupancy if not row.get("synthetic") and monotonic_window(row, "monotonic_ns")]
     ratios, evictions = [], []

@@ -49,14 +49,11 @@ class ReplacementPolicy:
             self.ring.append(key)
 
     def access(self, keys):
-        keys = list(keys)
-        if not keys:
-            return
-        self.sequence += 1
         for key in keys:
             entry = self.entries.get(key)
             if entry is None:
                 continue
+            self.sequence += 1
             if entry.frequency:
                 entry.previous_access = entry.last_access
             entry.frequency += 1

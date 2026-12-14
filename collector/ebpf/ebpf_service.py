@@ -8,6 +8,7 @@ import secrets
 import select
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -147,12 +148,52 @@ def relay(conn, target_fd, proc, session):
             "elapsed_ms": int((time.monotonic() - began) * 1000)}
 
 
+def _trusted_kheaders(kheaders: Path, *, expected_uid: int = 0) -> bool:
+    """Return True only if kheaders is owned by expected_uid, non-symlinked, and non-go-writable."""
+    def _safe_entry(path: Path, *, expect_dir: bool | None = None) -> bool:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            return False
+        if st.st_uid != expected_uid or (st.st_mode & 0o022) != 0:
+            return False
+        if expect_dir is True and not stat.S_ISDIR(st.st_mode):
+            return False
+        if expect_dir is False and not stat.S_ISREG(st.st_mode):
+            return False
+        return True
+
+    if not _safe_entry(kheaders, expect_dir=True):
+        return False
+    if not _safe_entry(kheaders / "include", expect_dir=True):
+        return False
+    if not _safe_entry(kheaders / "include/linux", expect_dir=True):
+        return False
+    if not _safe_entry(kheaders / "include/linux/kconfig.h", expect_dir=False):
+        return False
+    if not _safe_entry(kheaders / "include/generated", expect_dir=True):
+        return False
+    for root, dirs, files in os.walk(kheaders, followlinks=False):
+        root_path = Path(root)
+        if not _safe_entry(root_path, expect_dir=True):
+            return False
+        for name in dirs:
+            if not _safe_entry(root_path / name, expect_dir=True):
+                return False
+        for name in files:
+            if not _safe_entry(root_path / name, expect_dir=False):
+                return False
+    return True
+
+
 def collect(conn, target_fd, source, profile=None):
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8",
            "BPFTRACE_MAX_MAP_KEYS": "65536", "BPFTRACE_PERF_RB_PAGES": "2048"}
     kheaders = PROBE.with_name("kheaders")
     if (not Path(f"/lib/modules/{os.uname().release}/build/include/linux/kconfig.h").is_file()
-            and (kheaders / "include/linux/kconfig.h").is_file()):
+            and _trusted_kheaders(kheaders)):
         env["BPFTRACE_KERNEL_SOURCE"] = env["BPFTRACE_KERNEL_BUILD"] = str(kheaders)
     with PROBE.open("rb") as lock, tempfile.TemporaryFile() as errors:
         try:

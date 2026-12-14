@@ -102,7 +102,7 @@ def _cmd_evaluate(args) -> int:
     jobs = Jobs(args.results_dir)
     folder = jobs.resolve(args.run_id)
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
-    snapshots = [row for row in load_jsonl(folder / "snapshots.jsonl") if not row.get("_invalid_line")]
+    snapshots = [row for row in load_jsonl(folder / "snapshots.jsonl") if isinstance(row, dict) and not row.get("_invalid_line")]
     if not snapshots:
         raise ValueError(f"Run {args.run_id} has no sampled snapshots to evaluate")
     snapshot = snapshots[-1]

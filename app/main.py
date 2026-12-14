@@ -27,9 +27,21 @@ monitor = Monitor(os.environ.get("TRACEKV_VLLM_METRICS_URL", "http://127.0.0.1:8
 jobs = Jobs(results_root())
 comparisons = Comparisons(jobs)
 active_optimizer = None
-# Keep background host sampling out of every managed comparison profile.
+# Keep background host sampling out of every managed run, comparison, or optimization.
 from app.runtime import port_busy
-monitor.paused_when = lambda: jobs.reservation is not None or port_busy(8000)
+
+
+def _monitor_should_pause():
+    if jobs.reservation is not None:
+        return True
+    if jobs.process is not None and jobs.process.poll() is None:
+        return True
+    if active_optimizer is not None and active_optimizer.thread is not None and active_optimizer.thread.is_alive():
+        return True
+    return port_busy(8000)
+
+
+monitor.paused_when = _monitor_should_pause
 
 
 @asynccontextmanager
@@ -38,12 +50,15 @@ async def lifespan(app):
     try:
         yield
     finally:
-        if active_optimizer and active_optimizer.thread.is_alive():
-            try:
-                control(jobs.root, active_optimizer.path.parent.name, "pause")
-            except RuntimeError:
-                pass
-            active_optimizer.thread.join(timeout=10)
+        if active_optimizer is not None:
+            if hasattr(active_optimizer, "close"):
+                active_optimizer.close(timeout=10)
+            elif active_optimizer.thread and active_optimizer.thread.is_alive():
+                try:
+                    control(jobs.root, active_optimizer.path.parent.name, "pause")
+                except RuntimeError:
+                    pass
+                active_optimizer.thread.join(timeout=10)
         comparisons.close()
         jobs.close()
         monitor.close()
@@ -368,6 +383,15 @@ def get_optimization(task: str):
         raise HTTPException(404, str(exc)) from exc
 
 
+def _artifact_response(path: Path, filename: str, download: bool = False) -> FileResponse:
+    name = Path(filename).name
+    is_html = name == "report.html"
+    media_type = "text/html; charset=utf-8" if is_html else "text/plain; charset=utf-8"
+    if is_html and not download:
+        return FileResponse(path, media_type=media_type)
+    return FileResponse(path, filename=name, media_type=media_type)
+
+
 @app.get("/api/v1/optimizations/{task}/report-view")
 def optimization_report_view(task: str):
     from app.decisions import build_optimization_report_view
@@ -380,19 +404,52 @@ def optimization_report_view(task: str):
         raise HTTPException(404, "Optimization report view not found") from exc
 
 
+@app.get("/api/v1/optimizations/{task}/files/{filename}")
+def optimization_file(task: str, filename: str, download: bool = Query(False)):
+    if filename not in ("history.json", "report.md", "report.html"):
+        raise HTTPException(404, "Unknown artifact")
+    try:
+        folder = history_path(jobs.root, task).parent
+        path = folder / filename
+        if not path.resolve().is_relative_to(folder.resolve()) or not path.is_file():
+            raise FileNotFoundError(filename)
+        return _artifact_response(path, filename, download=download)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(404, "Artifact not found") from exc
+
+
 def schedule_optimization(config, options=None, task=None):
     global active_optimizer
-    jobs.validate_paths(config)
-    with jobs.lock:
-        if jobs.reservation or any(run["status"] == "running" for run in jobs.list()):
+    current_jobs = jobs
+    current_jobs.validate_paths(config)
+    with current_jobs.lock:
+        if (current_jobs.reservation
+                or (current_jobs.process is not None and current_jobs.process.poll() is None)
+                or any(run["status"] == "running" for run in current_jobs.list())):
             raise RuntimeError("An experiment or comparison is already running")
-        controller = Controller(jobs.root)
-        if task:
-            path = controller.resume(task, background=True)
-        else:
-            path = controller.start(config, options, background=True)
-        active_optimizer = controller
-        return {"optimization_id": path.parent.name, "status": optimization_status(path)["status"]}
+        reservation = [task or "optimization"]
+
+        def _release_reservation():
+            with current_jobs.lock:
+                if current_jobs.reservation == reservation[0]:
+                    current_jobs.reservation = None
+
+        controller = Controller(current_jobs.root, on_finish=_release_reservation)
+        current_jobs.reservation = reservation[0]
+        try:
+            if task:
+                path = controller.resume(task, background=True)
+            else:
+                path = controller.start(config, options, background=True)
+            opt_id = path.parent.name
+            reservation[0] = opt_id
+            current_jobs.reservation = opt_id
+            active_optimizer = controller
+        except BaseException:
+            if current_jobs.reservation == reservation[0]:
+                current_jobs.reservation = None
+            raise
+        return {"optimization_id": opt_id, "status": optimization_status(path)["status"]}
 
 
 @app.post("/api/v1/optimizations", status_code=202)
@@ -496,14 +553,14 @@ def comparison_report_view(comparison_id: str):
 
 
 @app.get("/api/v1/comparisons/{comparison_id}/files/{filename}")
-def comparison_file(comparison_id: str,filename: str):
+def comparison_file(comparison_id: str, filename: str, download: bool = Query(False)):
     if filename not in ("manifest.json","summary.json","report.md","report.html","decision_record.json"):
         raise HTTPException(404,"Unknown artifact")
     try:
         path=comparisons.resolve(comparison_id)/filename
         if not path.is_file():
             raise FileNotFoundError(filename)
-        return FileResponse(path,filename=filename,media_type="text/html" if filename == "report.html" else "text/plain; charset=utf-8")
+        return _artifact_response(path, filename, download=download)
     except (ValueError,OSError) as exc:
         raise HTTPException(404,"Artifact not found") from exc
 
@@ -626,7 +683,7 @@ def run_snapshot(run_id: str):
 
 
 @app.get("/api/v1/runs/{run_id}/files/{filename:path}")
-def get_artifact(run_id: str, filename: str):
+def get_artifact(run_id: str, filename: str, download: bool = Query(False)):
     if filename not in ARTIFACTS:
         raise HTTPException(404, "Unknown artifact")
     try:
@@ -634,8 +691,7 @@ def get_artifact(run_id: str, filename: str):
         path = folder / filename
         if not path.resolve().is_relative_to(folder) or not path.is_file():
             raise FileNotFoundError(filename)
-        return FileResponse(path, filename=Path(filename).name,
-                            media_type="text/html" if filename == "report.html" else "text/plain; charset=utf-8")
+        return _artifact_response(path, filename, download=download)
     except (ValueError, OSError) as exc:
         raise HTTPException(404, "Artifact not found") from exc
 

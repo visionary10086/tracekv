@@ -49,6 +49,40 @@ VALID_METRICS = frozenset({
 
 VALID_SCOPES = frozenset({"target_threads", "comm_match", "system"})
 
+ALLOWED_EVENT_FIELDS = frozenset({
+    "metric",
+    "timestamp_ns",
+    "tid",
+    "pid",
+    "comm",
+    "cpu",
+    "request_id",
+    "value",
+    "unit",
+    "ret",
+})
+
+
+def _sanitize_event(rec: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of *rec* containing only contract-valid EbpfEvent fields."""
+    event: dict[str, Any] = {
+        "metric": rec["metric"],
+        "timestamp_ns": rec["timestamp_ns"],
+        "tid": rec.get("tid"),
+    }
+    if "value" in rec:
+        event["value"] = rec["value"]
+    for opt in ("pid", "cpu", "request_id", "ret"):
+        if opt in rec and rec[opt] is not None:
+            event[opt] = rec[opt]
+    comm = rec.get("comm")
+    if isinstance(comm, str):
+        event["comm"] = comm
+    unit = rec.get("unit")
+    if unit is not None:
+        event["unit"] = unit
+    return event
+
 
 # ---------------------------------------------------------------------------
 # Batch builder
@@ -119,8 +153,9 @@ def build_ebpf_batch(
             f"Use split_into_batches() first."
         )
 
-    # Validate event structure
+    # Validate and sanitize event structure against EbpfEvent contract
     target_tid_set = set(target_tids) if target_tids else None
+    clean_events: list[dict[str, Any]] = []
     for i, ev in enumerate(events):
         metric = ev.get("metric")
         if metric not in VALID_METRICS:
@@ -128,12 +163,12 @@ def build_ebpf_batch(
                 f"Event {i}: metric={metric!r} is not one of {sorted(VALID_METRICS)}"
             )
         ts = ev.get("timestamp_ns")
-        if not isinstance(ts, int) or ts < 0:
+        if not isinstance(ts, int) or isinstance(ts, bool) or ts < 0:
             raise ValueError(f"Event {i}: timestamp_ns must be a non-negative int")
-        if not (window_start_ns <= ts <= window_end_ns):
+        if not (window_start_ns <= ts < window_end_ns):
             raise ValueError(
                 f"Event {i}: timestamp_ns={ts} outside window "
-                f"[{window_start_ns}, {window_end_ns}]"
+                f"[{window_start_ns}, {window_end_ns})"
             )
         if scope == "target_threads" and target_tid_set is not None:
             tid = ev.get("tid")
@@ -141,6 +176,7 @@ def build_ebpf_batch(
                 raise ValueError(
                     f"Event {i}: tid={tid} not in target_tids={target_tids}"
                 )
+        clean_events.append(_sanitize_event(ev))
 
     batch: dict[str, Any] = {
         "run_id": run_id,
@@ -153,7 +189,7 @@ def build_ebpf_batch(
         "window_start_ns": window_start_ns,
         "window_end_ns": window_end_ns,
         "scope": scope,
-        "events": events,
+        "events": clean_events,
         "dropped_events": dropped_events,  # None = unknown; 0 requires evidence
         "synthetic": synthetic,
     }
@@ -179,16 +215,16 @@ def split_into_batches(
 ) -> list[dict[str, Any]]:
     """Split a large event list into multiple EbpfBatch payloads.
 
-    Each batch gets a unique ``batch_id``.  ``dropped_events`` is only
-    recorded in the first batch; subsequent batches set it to ``None``.
+    Each batch gets a unique ``batch_id`` and a non-overlapping half-open
+    sub-window ``[sub_start, sub_end)`` partitioned along event timestamps so
+    sequential ingestion does not trigger 409 window-overlap conflicts.
+    ``dropped_events`` is only recorded in the first batch; subsequent batches
+    set it to ``None``.
 
     Returns a list of batch dicts, each ready for :func:`push_batch`.
     """
-    batches = []
-    for start in range(0, max(1, len(events)), MAX_EVENTS_PER_BATCH):
-        chunk = events[start:start + MAX_EVENTS_PER_BATCH]
-        dropped = dropped_events if start == 0 else None
-        batches.append(
+    if len(events) <= MAX_EVENTS_PER_BATCH:
+        return [
             build_ebpf_batch(
                 run_id=run_id,
                 collector_id=collector_id,
@@ -196,6 +232,59 @@ def split_into_batches(
                 clock=clock,
                 window_start_ns=window_start_ns,
                 window_end_ns=window_end_ns,
+                events=events,
+                target_tids=target_tids,
+                target_comm=target_comm,
+                dropped_events=dropped_events,
+                synthetic=synthetic,
+            )
+        ]
+
+    for i, ev in enumerate(events):
+        ts = ev.get("timestamp_ns")
+        if not isinstance(ts, int) or isinstance(ts, bool) or ts < 0:
+            raise ValueError(f"Event {i}: timestamp_ns must be a non-negative int")
+        if not (window_start_ns <= ts < window_end_ns):
+            raise ValueError(
+                f"Event {i}: timestamp_ns={ts} outside window "
+                f"[{window_start_ns}, {window_end_ns})"
+            )
+
+    ordered = sorted(events, key=lambda ev: ev["timestamp_ns"])
+    batches: list[dict[str, Any]] = []
+    idx = 0
+    total = len(ordered)
+    cur_start = window_start_ns
+    while idx < total:
+        end_idx = min(idx + MAX_EVENTS_PER_BATCH, total)
+        if end_idx < total:
+            next_ts = ordered[end_idx]["timestamp_ns"]
+            last_ts = ordered[end_idx - 1]["timestamp_ns"]
+            if last_ts == next_ts:
+                split_idx = end_idx - 1
+                while split_idx > idx and ordered[split_idx - 1]["timestamp_ns"] == next_ts:
+                    split_idx -= 1
+                if split_idx > idx:
+                    end_idx = split_idx
+                    sub_end = next_ts
+                else:
+                    # > MAX_EVENTS_PER_BATCH events share the exact same ns.
+                    sub_end = window_end_ns
+            else:
+                sub_end = next_ts
+        else:
+            sub_end = window_end_ns
+
+        chunk = ordered[idx:end_idx]
+        dropped = dropped_events if not batches else None
+        batches.append(
+            build_ebpf_batch(
+                run_id=run_id,
+                collector_id=collector_id,
+                scope=scope,
+                clock=clock,
+                window_start_ns=cur_start,
+                window_end_ns=sub_end,
                 events=chunk,
                 target_tids=target_tids,
                 target_comm=target_comm,
@@ -203,6 +292,9 @@ def split_into_batches(
                 synthetic=synthetic,
             )
         )
+        idx = end_idx
+        if sub_end < window_end_ns:
+            cur_start = sub_end
     return batches
 
 
@@ -319,16 +411,7 @@ def iter_jsonl_events(
                 continue
             if target_only and not rec.get("is_target", False):
                 continue
-            event: dict[str, Any] = {
-                "metric": rec["metric"],
-                "timestamp_ns": rec["timestamp_ns"],
-                "value": rec["value"],
-                "tid": rec.get("tid"),
-            }
-            for opt in ("cpu", "comm", "nr_reclaimed", "is_target"):
-                if opt in rec:
-                    event[opt] = rec[opt]
-            yield event
+            yield _sanitize_event(rec)
 
 
 def jsonl_to_events(
@@ -377,30 +460,51 @@ def stream_batches_from_jsonl(
     """
     batch_idx = 0
     current_chunk: list[dict[str, Any]] = []
+    cur_start = window_start_ns
 
     for event in iter_jsonl_events(jsonl_path, metric_filter=metric_filter, target_only=target_only):
-        # Bound event timestamp to window if required
+        # Bound event timestamp to half-open window [window_start_ns, window_end_ns)
         ts = event.get("timestamp_ns")
-        if ts is not None and (ts < window_start_ns or ts > window_end_ns):
+        if not isinstance(ts, int) or isinstance(ts, bool) or ts < window_start_ns or ts >= window_end_ns:
             continue
-        current_chunk.append(event)
         if len(current_chunk) >= MAX_EVENTS_PER_BATCH:
+            chunk_max = max(ev["timestamp_ns"] for ev in current_chunk)
+            if ts > chunk_max:
+                emit_chunk = current_chunk
+                sub_end = ts
+                current_chunk = [event]
+                next_start = sub_end
+            else:
+                earlier = [ev for ev in current_chunk if ev["timestamp_ns"] < ts]
+                remainder = [ev for ev in current_chunk if ev["timestamp_ns"] >= ts]
+                if earlier:
+                    emit_chunk = earlier
+                    sub_end = ts
+                    current_chunk = remainder + [event]
+                    next_start = sub_end
+                else:
+                    emit_chunk = current_chunk
+                    sub_end = window_end_ns
+                    current_chunk = [event]
+                    next_start = cur_start
             dropped = dropped_events if batch_idx == 0 else None
             yield build_ebpf_batch(
                 run_id=run_id,
                 collector_id=collector_id,
                 scope=scope,
                 clock=clock,
-                window_start_ns=window_start_ns,
-                window_end_ns=window_end_ns,
-                events=current_chunk,
+                window_start_ns=cur_start,
+                window_end_ns=sub_end,
+                events=emit_chunk,
                 target_tids=target_tids,
                 target_comm=target_comm,
                 dropped_events=dropped,
                 synthetic=synthetic,
             )
             batch_idx += 1
-            current_chunk = []
+            cur_start = next_start
+        else:
+            current_chunk.append(event)
 
     # Yield remaining events or empty batch if no events
     if current_chunk or batch_idx == 0:
@@ -410,7 +514,7 @@ def stream_batches_from_jsonl(
             collector_id=collector_id,
             scope=scope,
             clock=clock,
-            window_start_ns=window_start_ns,
+            window_start_ns=cur_start,
             window_end_ns=window_end_ns,
             events=current_chunk,
             target_tids=target_tids,

@@ -129,3 +129,110 @@ class CrossLayerTests(unittest.TestCase):
         bad = CollectorStats(event_count=100, runwait_event_count=0, oncpu_event_count=100,
                              kernel_counts={"matched": 50, "runwait_matched": 0, "oncpu_matched": 100})
         self.assertEqual(reconcile(bad, "light")["status"], "degraded")
+
+    def test_unsorted_futex_events_compute_true_p95_and_trigger_bottleneck(self):
+        from collector.correlator import generate_aligned_snapshots, diagnose_system_bottlenecks
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "run-unsorted-futex"
+            out.mkdir()
+            write_json(out / "sched_summary.json", {
+                "run_id": out.name, "scope": "target_threads",
+                "start_wall_ns": 1_700_000_000_000_000_000, "start_monotonic_ns": 1_000_000_000,
+                "event_count": 10,
+            })
+            # 9 x 100ms blocked waits followed by 1 x 1ms wait; unsorted _percentile would return 1.0 ms.
+            durations_ns = [100_000_000] * 9 + [1_000_000]
+            for idx, dur in enumerate(durations_ns):
+                append_json(out / "sched_events.jsonl", {
+                    "metric": "blocked", "timestamp_ns": 1_100_000_000 + idx * 1_000_000,
+                    "tid": 42, "value": dur, "ret": 0, "is_target": True,
+                })
+            snaps = generate_aligned_snapshots(
+                out.name,
+                sched_events_path=out / "sched_events.jsonl",
+                sched_summary_path=out / "sched_summary.json",
+                bucket_sec=1.0,
+            )
+            self.assertEqual(snaps[0]["synchronization"]["blocked_p95_ms"], 100.0)
+            self.assertEqual(snaps[0]["synchronization"]["blocked_p99_us"], 100000.0)
+            self.assertEqual(diagnose_system_bottlenecks(snaps)["primary_bottleneck"], "FUTEX_LOCK_CONTENTION")
+
+    def test_reconcile_does_not_mask_loss_with_counter_race_delta(self):
+        from collector.cpu_scheduler import CollectorStats
+        from collector.quality import reconcile
+        # matched has -5 race delta (within 1%/5 tolerance) while runwait_matched genuinely lost 5 events.
+        stats = CollectorStats(
+            event_count=505,
+            runwait_event_count=495,
+            oncpu_event_count=100,
+            kernel_counts={"matched": 500, "runwait_matched": 500, "oncpu_matched": 100},
+        )
+        q = reconcile(stats, "light")
+        self.assertEqual(q["status"], "degraded")
+        self.assertIn("scheduler.loss", q["issues"])
+        self.assertEqual(q["probes"]["scheduler"]["status"], "loss")
+        self.assertEqual(q["probes"]["scheduler"]["lost"], 5)
+        self.assertEqual(q["dropped_events"], 5)
+
+    def test_managed_ebpf_publish_preserves_ret_and_filters_etimedout(self):
+        from app.collectors import SchedulerSession
+        from app.cross_layer import correlate
+        from app.integrations import read_batches
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Only -ETIMEDOUT (-110) blocked event: must be preserved in batch and filtered in cross_layer.
+            out_timeout = Path(tmp) / "run-managed-etimedout"
+            out_timeout.mkdir()
+            manifest = {
+                "run_id": out_timeout.name, "status": "completed", "measurement_seconds": 2,
+                "measurement_started_at_utc": "1970-01-01T00:00:01Z",
+                "measurement_finished_at_utc": "1970-01-01T00:00:03Z",
+                "config": {"policy": "gpu_only", "requests": 1, "sample_interval_ms": 1000},
+            }
+            write_json(out_timeout / "manifest.json", manifest)
+            append_json(out_timeout / "snapshots.jsonl", {
+                "timestamp": "1970-01-01T00:00:01.2Z", "window_ms": 1000,
+                "gpu": {}, "system": {}, "kv": {"usage_ratio": 0.96, "prefix_hit_ratio": None},
+                "sources": {"kv": "vllm"},
+            })
+            append_json(out_timeout / "sched_events.jsonl", {
+                "metric": "blocked", "timestamp_ns": 1_200_000_000, "tid": 42, "pid": 42,
+                "comm": "vllm", "value": 50_000_000, "unit": "ns", "ret": -110, "is_target": True,
+            })
+            session = SchedulerSession(out_timeout, server_pid=42)
+            session.tids = [42]
+            session.publish({
+                "start_wall_ns": 1_000_000_000, "start_monotonic_ns": 1_000_000_000,
+                "measurement_start_ns": 1_000_000_000, "measurement_end_ns": 3_000_000_000,
+                "dropped_events_count": 0,
+            })
+            batches = read_batches(out_timeout, "ebpf")
+            self.assertEqual(len(batches), 1)
+            self.assertEqual(batches[0]["payload"]["events"][0]["ret"], -110)
+            result = correlate(out_timeout, manifest, {"profile": {"thresholds": {"gpu_pressure_ratio": 0.9}}})
+            self.assertEqual(result["findings"], [])
+
+            # 2) Real lock contention (ret == 0, 50ms) must still produce sync_contention finding.
+            out_real = Path(tmp) / "run-managed-real-futex"
+            out_real.mkdir()
+            manifest_real = dict(manifest, run_id=out_real.name)
+            write_json(out_real / "manifest.json", manifest_real)
+            append_json(out_real / "snapshots.jsonl", {
+                "timestamp": "1970-01-01T00:00:01.2Z", "window_ms": 1000,
+                "gpu": {}, "system": {}, "kv": {"usage_ratio": 0.96, "prefix_hit_ratio": None},
+                "sources": {"kv": "vllm"},
+            })
+            append_json(out_real / "sched_events.jsonl", {
+                "metric": "blocked", "timestamp_ns": 1_200_000_000, "tid": 42, "pid": 42,
+                "comm": "vllm", "value": 50_000_000, "unit": "ns", "ret": 0, "is_target": True,
+            })
+            session2 = SchedulerSession(out_real, server_pid=42)
+            session2.tids = [42]
+            session2.publish({
+                "start_wall_ns": 1_000_000_000, "start_monotonic_ns": 1_000_000_000,
+                "measurement_start_ns": 1_000_000_000, "measurement_end_ns": 3_000_000_000,
+                "dropped_events_count": 0,
+            })
+            result_real = correlate(out_real, manifest_real, {"profile": {"thresholds": {"gpu_pressure_ratio": 0.9}}})
+            self.assertEqual(len(result_real["findings"]), 1)
+            self.assertEqual(result_real["findings"][0]["category"], "sync_contention")

@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 
 from contracts.schema import utc_now
 from app.runtime import alive, signal_verified, port_busy
@@ -22,7 +23,27 @@ ARTIFACTS = {
 }
 
 
+def _kill_process_group(proc, sig):
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int):
+        try:
+            pgid = os.getpgid(pid)
+            if pgid != os.getpgid(0):
+                os.killpg(pgid, sig)
+                return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        if sig == signal.SIGKILL:
+            proc.kill()
+        else:
+            proc.send_signal(sig)
+    except (ProcessLookupError, OSError):
+        pass
+
+
 class Jobs:
+    _CLOSE_WAIT_TIMEOUT = 40.0
     def __init__(self, result_root):
         self.root = Path(result_root).resolve()
         self.lock = threading.Lock()
@@ -149,21 +170,64 @@ class Jobs:
                 continue
         return runs
 
-    def close(self):
+    def close(self, timeout=None):
+        wait_timeout = self._CLOSE_WAIT_TIMEOUT if timeout is None else timeout
         with self.lock:
             process = self.process
-            if process and process.poll() is None:
-                process.send_signal(signal.SIGTERM)
-        if process:
-            try:
-                process.wait(timeout=40)
-            except subprocess.TimeoutExpired:
+            active_id = self.active_id
+        if not process:
+            return
+        run_dir = (self.root / active_id) if active_id else None
+        if process.poll() is None:
+            if run_dir and run_dir.is_dir():
                 try:
-                    manifest = json.loads((self.root / self.active_id / "manifest.json").read_text())
-                    server_pid = manifest.get("server_pid")
-                    if server_pid and alive(manifest.get("server_identity")):
-                        os.killpg(server_pid, signal.SIGKILL)
-                except (OSError, ValueError):
+                    (run_dir / "cancel.flag").touch()
+                except OSError:
                     pass
-                process.kill()
-                process.wait(timeout=5)
+            signaled = False
+            deadline = time.monotonic() + max(0.0, float(wait_timeout))
+            while process.poll() is None:
+                if not signaled:
+                    ready = False
+                    if run_dir:
+                        try:
+                            manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+                            ready = bool(manifest.get("runner_ready"))
+                        except (OSError, ValueError):
+                            ready = False
+                    else:
+                        ready = True
+                    if ready:
+                        try:
+                            process.send_signal(signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                        signaled = True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if signaled:
+                    try:
+                        process.wait(timeout=remaining)
+                    except subprocess.TimeoutExpired:
+                        break
+                else:
+                    time.sleep(min(0.05, remaining))
+            if process.poll() is None:
+                if run_dir:
+                    try:
+                        manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+                        server_pid = manifest.get("server_pid")
+                        if server_pid and alive(manifest.get("server_identity")):
+                            pgid = os.getpgid(server_pid)
+                            if pgid != os.getpgid(0):
+                                os.killpg(pgid, signal.SIGKILL)
+                            else:
+                                os.kill(server_pid, signal.SIGKILL)
+                    except (OSError, ValueError, ProcessLookupError):
+                        pass
+                _kill_process_group(process, signal.SIGKILL)
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass

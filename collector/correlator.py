@@ -594,6 +594,7 @@ def generate_aligned_snapshots(
         w_futex_all = [(ms, ret) for t, ms, is_tgt, ret in futex_events if w_start <= t < w_end and (not has_target_events or is_tgt)]
         w_futex_idle = [ms for ms, ret in w_futex_all if ret == -110 or ms >= 500.0]
         w_futex = [ms for ms, ret in w_futex_all if ret != -110 and ms < 500.0]
+        w_futex.sort()
         futex_stall_ms = round(sum(w_futex), 2) if w_futex else None
 
         rw_tgt_p99 = _percentile(w_rw_tgt if has_target_events else w_rw, 99)

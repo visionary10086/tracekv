@@ -1,6 +1,8 @@
 """Local policy control and a single model lifetime per optimization session."""
 import json
 import multiprocessing
+import os
+import signal
 import socket
 import tempfile
 import threading
@@ -56,6 +58,14 @@ def switch(path, policy):
 
 
 def _worker(pipe):
+    def _on_terminate(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    def _install_worker_signals():
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, _on_terminate)
+
+    _install_worker_signals()
     from tools.run_experiment import execute, stop_server, validate_config
     from app.runtime import PortLease
     with tempfile.TemporaryDirectory(prefix="tracekv-live-") as tmp:
@@ -73,16 +83,54 @@ def _worker(pipe):
                     live["port"] = PortLease(cfg["port"]).acquire(out.name)
                     live["gpu"] = PortLease("managed-gpu").acquire(out.name)
                     live["dir"] = out / "server"
-                if execute(out, cfg, live):
+                try:
+                    rc = execute(out, cfg, live)
+                finally:
+                    _install_worker_signals()
+                if rc:
                     raise RuntimeError(json.loads((out / "manifest.json").read_text()).get("error", "Window failed"))
                 pipe.send((live["socket"], None))
-        except EOFError:
+        except (EOFError, SystemExit, KeyboardInterrupt):
             return
         except Exception as exc:
-            pipe.send((None, str(exc)))
+            try:
+                pipe.send((None, str(exc)))
+            except (OSError, BrokenPipeError, EOFError):
+                pass
         finally:
-            stop_server(live["server"])
-            pipe.close()
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                signal.signal(sig, signal.SIG_IGN)
+            try:
+                stop_server(live.get("server"))
+            finally:
+                for key in ("gpu", "port"):
+                    lease = live.get(key)
+                    if lease is not None:
+                        try:
+                            lease.release()
+                        except Exception:
+                            pass
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
+
+def _kill_recorded_server(out):
+    if out is None:
+        return
+    try:
+        from app.runtime import alive
+        manifest = json.loads((Path(out) / "manifest.json").read_text(encoding="utf-8"))
+        server_pid = manifest.get("server_pid")
+        if server_pid and alive(manifest.get("server_identity")):
+            pgid = os.getpgid(server_pid)
+            if pgid != os.getpgid(0):
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                os.kill(server_pid, signal.SIGKILL)
+    except (OSError, ValueError, ProcessLookupError):
+        pass
 
 
 class LiveSession:
@@ -93,16 +141,24 @@ class LiveSession:
         self.proc.start()
         child.close()
         self.path = None
+        self.active_out = None
 
     def measure(self, out, check):
+        self.active_out = out
         self.pipe.send(out)
         while not self.pipe.poll(.2):
             try:
                 check(between_runs=False)
             except BaseException:
-                (out / "cancel.flag").touch()
-                if json.loads((out / "manifest.json").read_text()).get("runner_ready"):
-                    self.proc.terminate()
+                try:
+                    (out / "cancel.flag").touch()
+                except OSError:
+                    pass
+                try:
+                    if json.loads((out / "manifest.json").read_text()).get("runner_ready"):
+                        self.proc.terminate()
+                except (OSError, ValueError):
+                    pass
                 raise
         self.path, error = self.pipe.recv()
         if error:
@@ -110,13 +166,30 @@ class LiveSession:
         manifest = json.loads((out / "manifest.json").read_text())
         return manifest["live_policy"]
 
-    def close(self):
+    def close(self, *, force=False, timeout=25, term_timeout=10):
         try:
             self.pipe.send(None)
         except OSError:
             pass
-        self.pipe.close()
-        self.proc.join(25)
+        try:
+            self.pipe.close()
+        except OSError:
+            pass
+        if force:
+            if self.proc.is_alive():
+                if self.active_out is not None:
+                    try:
+                        (Path(self.active_out) / "cancel.flag").touch()
+                    except OSError:
+                        pass
+                self.proc.terminate()
+                self.proc.join(term_timeout)
+        else:
+            self.proc.join(timeout)
+            if self.proc.is_alive():
+                self.proc.terminate()
+                self.proc.join(term_timeout)
         if self.proc.is_alive():
-            self.proc.terminate()
-            self.proc.join(10)
+            _kill_recorded_server(self.active_out)
+            self.proc.kill()
+            self.proc.join(5)

@@ -251,7 +251,7 @@ class SchedulerSession:
                     try:
                         raw = json.loads(line)
                         if raw.get("is_target") and start <= raw["timestamp_ns"] < end:
-                            events.append({key: raw[key] for key in ("metric", "timestamp_ns", "tid", "pid", "comm", "cpu", "request_id", "value", "unit") if raw.get(key) is not None})
+                            events.append({key: raw[key] for key in ("metric", "timestamp_ns", "tid", "pid", "comm", "cpu", "request_id", "value", "unit", "ret") if raw.get(key) is not None})
                     except (ValueError, KeyError):
                         continue
         self.published_events = len(events)

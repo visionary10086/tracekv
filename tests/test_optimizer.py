@@ -300,3 +300,41 @@ class OptimizerTests(unittest.TestCase):
         self.assertIn("with_diagnostic_caveat", reason)
         analysis["diagnosis"]["severity"] = "CRITICAL"
         self.assertEqual(propose_multi(cfg, analysis, [72]), (None, "repeat_with_host_contention_controlled"))
+
+    def test_budget_interrupted_round_not_reported_as_regression(self):
+        from app.decisions import build_optimization_report_view
+        # 1) Controller stops mid-round due to experiment_budget_reached and marks evaluated=False.
+        path = Controller(self.root, self.fixture).start(
+            self.config, Options(max_rounds=2, repetitions=3, max_runs=2, budgets=[72])
+        )
+        history = read_json(path)
+        self.assertEqual(history["status"], "completed")
+        self.assertEqual(history["stop_reason"], "experiment_budget_reached")
+        self.assertIs(history["rounds"][-1]["evaluated"], False)
+        view = build_optimization_report_view(self.root, path.parent.name)
+        self.assertEqual(view["basic"]["final_decision"]["decision"], "run_incomplete")
+        self.assertEqual(view["loop_stages"]["evaluate"]["status"], "warning")
+
+        # 2) Legacy/persisted history without `evaluated` key and experiment_budget_reached must not report regression.
+        legacy_id = "opt-legacy-budget-stop"
+        legacy_dir = self.root / ".optimizations" / legacy_id
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+        write_json(legacy_dir / "history.json", {
+            "schema_version": 2,
+            "optimization_id": legacy_id,
+            "status": "completed",
+            "stop_reason": "experiment_budget_reached",
+            "best_config": self.config,
+            "options": {"strategy": "adaptive_lru", "max_rounds": 2},
+            "runs": [],
+            "rounds": [
+                {
+                    "round": 1,
+                    "outcome": "rollback",
+                    "pairs": [{"repeat": 1, "order": ["baseline", "candidate"]}],
+                }
+            ],
+        })
+        legacy_view = build_optimization_report_view(self.root, legacy_id)
+        self.assertEqual(legacy_view["basic"]["final_decision"]["decision"], "run_incomplete")
+        self.assertNotEqual(legacy_view["basic"]["final_decision"]["decision"], "reject_candidate")

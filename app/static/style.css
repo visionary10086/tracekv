@@ -1237,6 +1237,12 @@
     to { stroke-dashoffset: 0; }
   }
 
+  @keyframes edgePulse {
+    0% { stroke-dashoffset: 24; opacity: 0.55; }
+    50% { stroke-dashoffset: 8; opacity: 1; }
+    100% { stroke-dashoffset: 0; opacity: 1; }
+  }
+
   .loop-svg.loop-cycle-advance .loop-edge[data-edge="continue-controller"] {
     stroke: var(--primary);
     color: var(--primary);
@@ -1654,7 +1660,9 @@
   }
 
   .history-row.active,
-  .run-item.active {
+  .history-row.selected,
+  .run-item.active,
+  .run-item.selected {
     background: var(--primary-soft);
     box-shadow: inset 3px 0 0 var(--primary);
   }
