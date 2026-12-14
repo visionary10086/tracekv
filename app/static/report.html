@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TraceKV — 趋势曲线与报告</title>
-  <link rel="stylesheet" href="/static/style.css?v=4">
+  <link rel="stylesheet" href="/static/style.css?v=5">
 </head>
 <body data-page="report">
   <div class="app-shell">
@@ -95,7 +95,7 @@
             <option value="">最新同条件分组</option>
           </select>
         </div>
-        <div class="toolbar-field w-120">
+        <div class="toolbar-field">
           <span class="toolbar-label">趋势窗口</span>
           <select id="trend-limit" class="glass-select" aria-label="趋势窗口">
             <option value="10" selected>近 10 次</option>
@@ -103,7 +103,7 @@
             <option value="30">近 30 次</option>
           </select>
         </div>
-        <div class="toolbar-field w-150">
+        <div class="toolbar-field">
           <span class="toolbar-label">敏感度分组</span>
           <select id="trend-group-by" class="glass-select" aria-label="参数敏感度分组">
             <option value="" selected>按时间顺序</option>
@@ -172,19 +172,17 @@
             <span id="rpt-issue-count" class="pill">0 项</span>
           </div>
           <div id="rpt-issues" class="issue-list"></div>
+          <div id="rpt-diff-box" class="glass-inset mt-3 text-xs"></div>
         </article>
 
         <article class="glass-card">
           <div class="section-head">
             <div>
               <h2>当前批次核心指标对比</h2>
-              <span class="section-sub">基线与候选 / 较上次变更幅度</span>
+              <span class="section-sub">各指标独立纵轴：基线值（灰）与当前值（蓝）对比</span>
             </div>
           </div>
-          <div class="chart-wrap chart-h-280">
-            <canvas id="report-chart" class="chart-canvas" width="560" height="280"></canvas>
-          </div>
-          <div id="rpt-diff-box" class="glass-inset mt-3 text-xs"></div>
+          <div id="report-chart" class="metric-mini-grid"></div>
         </article>
       </section>
 
@@ -276,7 +274,7 @@
       <!-- 默认折叠的详细历史与原始报告 -->
       <details id="rpt-history-details" class="glass-collapse">
         <summary>
-          <span>历史数据逐条明细（默认折叠 · 仅统计已完成实验，全部状态见“运行记录”）</span>
+          <span>历史数据逐条明细<span class="acc-hint">仅统计已完成实验，全部状态见“运行记录”</span></span>
           <span id="rpt-history-count" class="pill">0 条记录</span>
         </summary>
         <div class="collapse-body">
@@ -287,7 +285,7 @@
 
       <details id="rpt-md-details" class="glass-collapse">
         <summary>
-          <span>完整 Markdown 报告原文与决策字段（默认折叠）</span>
+          <span>完整 Markdown 报告原文与决策字段</span>
           <span class="pill">report.md</span>
         </summary>
         <div class="collapse-body">
@@ -298,6 +296,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=4"></script>
+  <script src="/static/app.js?v=5"></script>
 </body>
 </html>

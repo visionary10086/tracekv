@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TraceKV — 实时监测与自优化闭环</title>
-  <link rel="stylesheet" href="/static/style.css?v=4">
+  <link rel="stylesheet" href="/static/style.css?v=5">
 </head>
 <body data-page="monitor">
   <div class="app-shell">
@@ -61,7 +61,7 @@
           </div>
           <h1>实时监测与自优化控制</h1>
           <div class="preset-preview">
-            <span id="home-preset-badge" class="pill pill-running">加载预设中…</span>
+            <span id="home-preset-badge" class="pill pill-info">加载预设中…</span>
             <span id="home-preset-summary" class="preset-preview-text">正在读取工作台预设参数…</span>
             <a href="/experiments" class="text-xs text-strong nowrap">调整预设 →</a>
           </div>
@@ -83,22 +83,22 @@
       <section class="grid-4" aria-label="关键遥测指标">
         <div class="kpi-tile">
           <span class="kpi-label">CPU / 主机负载</span>
-          <span id="kpi-cpu" class="kpi-value">--%</span>
+          <span id="kpi-cpu" class="kpi-value is-empty">--%</span>
           <span id="kpi-cpu-sub" class="kpi-sub">等待实时样本</span>
         </div>
         <div class="kpi-tile">
           <span class="kpi-label">进程内存 (RSS)</span>
-          <span id="kpi-mem" class="kpi-value">-- MB</span>
+          <span id="kpi-mem" class="kpi-value is-empty">-- MB</span>
           <span id="kpi-mem-sub" class="kpi-sub">Swap 与页缓存监测</span>
         </div>
         <div class="kpi-tile">
           <span class="kpi-label">KV Cache 压力</span>
-          <span id="kpi-kv" class="kpi-value">--%</span>
+          <span id="kpi-kv" class="kpi-value is-empty">--%</span>
           <span id="kpi-kv-sub" class="kpi-sub">抢占与外存换出计数</span>
         </div>
         <div class="kpi-tile">
           <span class="kpi-label">当前闭环结论</span>
-          <span id="kpi-decision" class="kpi-value kpi-value--text">待评估</span>
+          <span id="kpi-decision" class="kpi-value kpi-value--text is-muted">待评估</span>
           <span id="kpi-decision-sub" class="kpi-sub clamp-2">最近一次闭环判定</span>
         </div>
       </section>
@@ -204,7 +204,7 @@
       </section>
 
       <!-- 较上一次优化 / 退化对比条 -->
-      <section id="home-delta-section" class="glass-card">
+      <section id="home-delta-section" class="glass-card is-compact">
         <div class="section-head">
           <div>
             <h2>较上一次运行对比变化</h2>
@@ -213,18 +213,14 @@
           <a class="btn btn-sm" href="/report">近 10 次收益曲线</a>
         </div>
         <div id="home-delta-strip" class="delta-strip">
-          <div class="delta-card">
-            <span class="delta-title">综合得分变化</span>
-            <span class="delta-val">--</span>
-            <span class="delta-note">等待至少两次已完成实验</span>
-          </div>
+          <div class="empty-inline"><span class="live-dot"></span><span>需至少两次已完成实验才能对比</span></div>
         </div>
       </section>
 
       <!-- 实时主机与 KV Cache 波形（待命折叠，运行中自动展开） -->
       <details id="live-charts-panel" class="glass-collapse">
         <summary>
-          <span>实时主机资源与 KV Cache 采样波形（运行中自动展开）</span>
+          <span>实时主机资源与 KV Cache 采样波形</span>
           <span id="sample-meta-badge" class="pill">待命 · 200ms 采样</span>
         </summary>
         <div class="collapse-body">
@@ -260,7 +256,7 @@
       <!-- 默认折叠的历史明细数据 -->
       <details id="home-history-details" class="glass-collapse">
         <summary>
-          <span>历史优化记录（默认折叠 · 仅统计已完成实验，全部状态见“运行记录”）</span>
+          <span>历史优化记录<span class="acc-hint">仅统计已完成实验，全部状态见“运行记录”</span></span>
           <span id="home-history-count" class="pill">0 条记录</span>
         </summary>
         <div class="collapse-body">
@@ -272,7 +268,7 @@
       <!-- 默认折叠的高频融合事件流 -->
       <details id="timeline-panel" class="glass-collapse">
         <summary>
-          <span>高级原始事件时间线（默认折叠）</span>
+          <span>高级原始事件时间线</span>
           <span id="timeline-summary-pill" class="pill">按需查看</span>
         </summary>
         <div class="collapse-body">
@@ -304,6 +300,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=4"></script>
+  <script src="/static/app.js?v=5"></script>
 </body>
 </html>

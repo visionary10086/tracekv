@@ -214,6 +214,27 @@
 
   // ---------- Unified Decision & Detail Drawer Rendering ----------
 
+  function setKpiWithUnit(sel, val, digits = 1, unit = "") {
+    const node = typeof sel === "string" ? qs(sel) : sel;
+    if (!node) return;
+    const n = Number(val);
+    if (val === null || val === undefined || val === "" || Number.isNaN(n)) {
+      node.classList.add("is-empty");
+      node.textContent = unit ? `-- ${unit}` : "--";
+      return;
+    }
+    node.classList.remove("is-empty");
+    const numText = n.toFixed(digits);
+    if (!unit) {
+      node.textContent = numText;
+    } else {
+      node.replaceChildren(
+        document.createTextNode(numText),
+        el("span", { class: "kpi-unit", text: unit })
+      );
+    }
+  }
+
   function renderDecisionCard(container, record) {
     if (!container) return;
     if (!record) {
@@ -226,21 +247,22 @@
     const concl = record.final_decision || {};
     const pillClass = toneForDecision(concl.decision);
     const reasonSummary = record.candidate_reasons?.summary;
+    const strategyText = record.effective_params?.gpu_policy
+      ? cacheLabel({ ...record, gpu_policy: record.effective_params.gpu_policy })
+      : record.strategy_name || record.recommended_policy || record.strategy_id || record.policy || "--";
 
     const metaGrid = el("div", { class: "decision-meta" }, [
-      el("div", {}, [
+      el("div", { class: "decision-meta-item" }, [
         el("span", { class: "decision-meta-label", text: "决策判定" }),
-        el("strong", { text: concl.label || concl.decision || "--" }),
+        el("span", { class: "decision-meta-val", text: concl.label || concl.decision || "--" }),
       ]),
-      el("div", {}, [
+      el("div", { class: "decision-meta-item" }, [
         el("span", { class: "decision-meta-label", text: "推荐下一步" }),
-        el("span", { text: concl.next_action || record.next_action || "--" }),
+        el("span", { class: "decision-meta-val", text: concl.next_action || record.next_action || "--" }),
       ]),
-      el("div", {}, [
-        el("span", { class: "decision-meta-label", text: "候选 / 策略" }),
-        el("span", { text: record.effective_params?.gpu_policy
-          ? cacheLabel({ ...record, gpu_policy: record.effective_params.gpu_policy })
-          : record.strategy_name || record.recommended_policy || record.strategy_id || record.policy || "--" }),
+      el("div", { class: "decision-meta-item" }, [
+        el("span", { class: "decision-meta-label", text: "候选策略" }),
+        el("span", { class: "decision-meta-val", text: strategyText }),
       ]),
     ]);
 
@@ -262,8 +284,8 @@
       const rows = diffs.map((d) =>
         el("tr", {}, [
           el("td", { text: d.label || d.field || "-" }),
-          el("td", { class: "mono", text: fmtCompactVal(d.baseline) }),
-          el("td", { class: "mono", text: fmtCompactVal(d.current) }),
+          el("td", { class: "mono num", text: fmtCompactVal(d.baseline) }),
+          el("td", { class: "mono num", text: fmtCompactVal(d.current) }),
           el("td", { text: d.changed ? "已调整" : "一致" }),
         ])
       );
@@ -273,8 +295,8 @@
           el("table", { class: "glass-table" }, [
             el("thead", {}, el("tr", {}, [
               el("th", { text: "参数项" }),
-              el("th", { text: "基线" }),
-              el("th", { text: "当前" }),
+              el("th", { class: "num", text: "基线" }),
+              el("th", { class: "num", text: "当前" }),
               el("th", { text: "状态" }),
             ])),
             el("tbody", {}, rows),
@@ -285,26 +307,39 @@
 
     const metrics = Array.isArray(record.metric_changes) ? record.metric_changes : [];
     if (metrics.length) {
+      const hasVal = (v) => v !== null && v !== undefined && v !== "" && v !== "-";
+      const hasAnyBaseline = metrics.some((m) => hasVal(m.baseline));
+      const fmtCell = (v, unit) =>
+        hasVal(v)
+          ? el("td", { class: "mono num", text: `${fmtCompactVal(v)}${unit}` })
+          : el("td", { class: "num cell-empty", text: "—" });
       const mRows = metrics.map((m) => {
         const pct = m.relative_change_pct;
         const unit = m.unit ? ` ${m.unit}` : "";
-        return el("tr", {}, [
-          el("td", { text: m.label || m.metric || "-" }),
-          el("td", { class: "mono", text: `${fmtCompactVal(m.baseline)}${unit}` }),
-          el("td", { class: "mono", text: `${fmtCompactVal(m.current)}${unit}` }),
-          el("td", { class: "mono", text: pct != null ? fmtSignedPct(pct) : "-" }),
-        ]);
+        const cells = [el("td", { text: m.label || m.metric || "-" })];
+        if (hasAnyBaseline) cells.push(fmtCell(m.baseline, unit));
+        cells.push(fmtCell(m.current, unit));
+        if (hasAnyBaseline) {
+          cells.push(
+            pct != null
+              ? el("td", { class: "mono num", text: fmtSignedPct(pct) })
+              : el("td", { class: "num cell-empty", text: "—" })
+          );
+        }
+        return el("tr", {}, cells);
       });
+      const headCells = [el("th", { text: "指标" })];
+      if (hasAnyBaseline) headCells.push(el("th", { class: "num", text: "对比基准" }));
+      headCells.push(el("th", { class: "num", text: "当前数值" }));
+      if (hasAnyBaseline) headCells.push(el("th", { class: "num", text: "变化幅度" }));
       blocks.push(
         el("div", { class: "glass-inset" }, [
           el("div", { class: "field-label mb-2", text: "指标变化明细" }),
+          !hasAnyBaseline
+            ? el("div", { class: "text-xs text-muted mb-2", text: "本次为单次运行，无对照基准" })
+            : null,
           el("table", { class: "glass-table" }, [
-            el("thead", {}, el("tr", {}, [
-              el("th", { text: "指标" }),
-              el("th", { text: "对比基准" }),
-              el("th", { text: "当前数值" }),
-              el("th", { text: "变化幅度" }),
-            ])),
+            el("thead", {}, el("tr", {}, headCells)),
             el("tbody", {}, mRows),
           ]),
         ])
@@ -654,6 +689,28 @@
 
       if (cls) node.classList.add(cls);
       const noteEl = qs(".loop-node-note", node);
+      if (name === "diagnose" && note) {
+        const diagCodeMap = {
+          NO_RULE_TRIGGERED: "未见瓶颈",
+          CPU_SCHED_CONTENTION: "CPU 调度竞争",
+          FUTEX_LOCK_CONTENTION: "Futex 锁竞争",
+          PAGE_FAULT_SPIKE: "缺页中断激增",
+          MEMORY_RECLAIM_PRESSURE: "内存回收压力",
+          KV_CACHE_PRESSURE: "KV 缓存压力",
+          GPU_EVICTION_PRESSURE: "GPU 淘汰压力",
+          CPU_OFFLOAD_COST: "CPU 回读成本高",
+        };
+        const rawCode = String(note).trim();
+        if (diagCodeMap[rawCode]) {
+          let titleEl = qs("title", node);
+          if (!titleEl) {
+            titleEl = document.createElementNS("http://www.w3.org/2000/svg", "title");
+            node.prepend(titleEl);
+          }
+          titleEl.textContent = `${diagCodeMap[rawCode]} (${rawCode})`;
+          note = diagCodeMap[rawCode];
+        }
+      }
       if (noteEl && note) noteEl.textContent = truncNote(note, 14);
 
       if (name === "collect") {
@@ -941,47 +998,100 @@
   }
 
   function drawReportChart(reportView) {
-    const canvas = qs("#report-chart");
-    if (!canvas) return;
-    const { ctx, w, h } = prepareCanvas(canvas);
-    const th = chartTheme();
+    const container = qs("#report-chart");
+    if (!container) return;
     const basic = reportView?.basic || {};
-    const bars = [
-      { label: "TTFT P95 (ms)", val: Number(basic.ttft_p95_ms || 0), color: th.c1 },
-      { label: "E2E P95 (ms)", val: Number(basic.e2e_p95_ms || 0), color: th.c6 },
-      { label: "吞吐量 (tok/s)", val: Number(basic.throughput_tok_s || 0), color: th.c3 },
+    const changes = Array.isArray(reportView?.metric_changes) ? reportView.metric_changes : [];
+    const findChange = (keys) => changes.find((m) => keys.includes(String(m.metric || "").toLowerCase()));
+
+    const specs = [
+      {
+        label: "TTFT P95",
+        unit: "ms",
+        lowerIsBetter: true,
+        val: Number(basic.ttft_p95_ms),
+        change: findChange(["ttft_p95_ms", "ttft_p95"]),
+      },
+      {
+        label: "E2E P95",
+        unit: "ms",
+        lowerIsBetter: true,
+        val: Number(basic.e2e_p95_ms),
+        change: findChange(["e2e_p95_ms", "e2e_p95"]),
+      },
+      {
+        label: "吞吐量",
+        unit: "tok/s",
+        lowerIsBetter: false,
+        val: Number(basic.throughput_tok_s),
+        change: findChange(["throughput_tok_s", "throughput"]),
+      },
     ];
-    if (!bars.some((b) => b.val > 0)) {
-      ctx.fillStyle = th.text3;
-      ctx.font = `13px ${th.font}`;
-      ctx.textAlign = "center";
-      ctx.fillText("等待加载单次指标对比", w / 2, h / 2);
+
+    if (!specs.some((s) => Number.isFinite(s.val) && s.val > 0)) {
+      container.replaceChildren(
+        el("div", { class: "empty-inline", text: "等待加载单次指标对比" })
+      );
       return;
     }
 
-    const pad = { top: 26, right: 20, bottom: 34, left: 20 };
-    const bw = Math.min(40, (w - pad.left - pad.right) / 5);
-    const gap = (w - pad.left - pad.right - bw * bars.length) / (bars.length + 1);
-    const maxV = Math.max(1, ...bars.map((b) => b.val));
+    const cards = specs.map((s) => {
+      const cur = Number.isFinite(s.val) && s.val > 0 ? s.val : 0;
+      const baseRaw = s.change?.baseline;
+      const hasBase = baseRaw !== null && baseRaw !== undefined && baseRaw !== "" && Number.isFinite(Number(baseRaw)) && Number(baseRaw) > 0;
+      const base = hasBase ? Number(baseRaw) : null;
+      const pct = s.change?.relative_change_pct != null
+        ? Number(s.change.relative_change_pct)
+        : hasBase
+        ? ((cur - base) / base) * 100
+        : null;
+      const isGood = pct != null && (s.lowerIsBetter ? pct <= 0 : pct >= 0);
+      const isBad = pct != null && (s.lowerIsBetter ? pct > 2 : pct < -2);
+      const pillTone = pct == null ? "pill-neutral" : isGood ? "pill-ok" : isBad ? "pill-alert" : "pill-neutral";
+      const pillText = pct != null ? fmtSignedPct(pct) : "单次基线";
 
-    bars.forEach((b, idx) => {
-      const x = pad.left + gap + idx * (bw + gap);
-      const bh = Math.max(8, ((h - pad.top - pad.bottom) * b.val) / maxV);
-      const y = h - pad.bottom - bh;
-      ctx.fillStyle = b.color;
-      ctx.beginPath();
-      ctx.roundRect(x, y, bw, bh, [4, 4, 0, 0]);
-      ctx.fill();
+      const maxV = Math.max(cur, base || 0, 1);
+      const curPx = Math.max(10, Math.round((cur / maxV) * 64));
+      const basePx = hasBase ? Math.max(10, Math.round((base / maxV) * 64)) : 0;
 
-      ctx.fillStyle = th.text1;
-      ctx.font = `600 12px ${th.font}`;
-      ctx.textAlign = "center";
-      ctx.fillText(b.val.toFixed(1), x + bw / 2, y - 7);
+      const bars = [];
+      if (hasBase) {
+        bars.push(
+          el("div", { class: "metric-bar-col" }, [
+            el("div", {
+              class: "metric-bar-fill baseline",
+              style: `height:${basePx}px`,
+              title: `基线 ${base.toFixed(1)} ${s.unit}`,
+            }),
+            el("span", { class: "metric-bar-lbl", text: `基线 ${base.toFixed(0)}` }),
+          ])
+        );
+      }
+      bars.push(
+        el("div", { class: "metric-bar-col" }, [
+          el("div", {
+            class: "metric-bar-fill",
+            style: `height:${curPx}px`,
+            title: `当前 ${cur.toFixed(1)} ${s.unit}`,
+          }),
+          el("span", { class: "metric-bar-lbl", text: hasBase ? `当前 ${cur.toFixed(0)}` : `${cur.toFixed(1)} ${s.unit}` }),
+        ])
+      );
 
-      ctx.fillStyle = th.text2;
-      ctx.font = `500 12px ${th.font}`;
-      ctx.fillText(b.label, x + bw / 2, h - 12);
+      return el("div", { class: "metric-mini-card" }, [
+        el("div", { class: "flex-between" }, [
+          el("span", { class: "metric-mini-label", text: s.label }),
+          el("span", { class: `pill ${pillTone}`, text: pillText }),
+        ]),
+        el("div", { class: "metric-mini-val" }, [
+          document.createTextNode(cur > 0 ? cur.toFixed(1) : "--"),
+          el("span", { class: "kpi-unit", text: s.unit }),
+        ]),
+        el("div", { class: "metric-mini-bars" }, bars),
+      ]);
     });
+
+    container.replaceChildren(...cards);
   }
 
   // ---------- Interactive Hover-Snap Trend Curve ----------
@@ -1002,30 +1112,34 @@
       return;
     }
 
-    const pad = { top: 28, right: 54, bottom: 38, left: 56 };
+    const pad = { top: 28, right: 62, bottom: 38, left: 56 };
     const pw = w - pad.left - pad.right;
     const ph = h - pad.top - pad.bottom;
 
     const scores = items.map((it) => Number(it.composite_score || 0));
-    const minS = Math.min(...scores) - 8;
-    const maxS = Math.max(...scores, minS + 20) + 8;
+    const baseScore = Number(items[0].composite_score || 100);
+    const rawMin = Math.min(...scores, baseScore);
+    const rawMax = Math.max(...scores, baseScore);
+    const step = rawMax - rawMin > 70 ? 20 : 10;
+    const minS = Math.floor((rawMin - 4) / step) * step;
+    const maxS = Math.max(minS + step * 4, Math.ceil((rawMax + 4) / step) * step);
+    const tickCount = Math.max(1, Math.round((maxS - minS) / step));
 
     ctx.strokeStyle = th.grid;
     ctx.lineWidth = 1;
     ctx.fillStyle = th.axis;
     ctx.font = `12px ${th.font}`;
     ctx.textAlign = "right";
-    for (let i = 0; i <= 4; i++) {
-      const y = pad.top + (ph * i) / 4;
-      const val = maxS - ((maxS - minS) * i) / 4;
+    for (let i = 0; i <= tickCount; i++) {
+      const y = pad.top + (ph * i) / tickCount;
+      const val = maxS - step * i;
       ctx.beginPath();
       ctx.moveTo(pad.left, y);
       ctx.lineTo(pad.left + pw, y);
       ctx.stroke();
-      ctx.fillText(val.toFixed(0), pad.left - 8, y + 4);
+      ctx.fillText(String(Math.round(val)), pad.left - 8, y + 4);
     }
 
-    const baseScore = Number(items[0].composite_score || 0);
     const baseY = pad.top + ph - ((baseScore - minS) / (maxS - minS)) * ph;
     ctx.save();
     ctx.setLineDash([4, 4]);
@@ -1034,6 +1148,10 @@
     ctx.moveTo(pad.left, baseY);
     ctx.lineTo(pad.left + pw, baseY);
     ctx.stroke();
+    ctx.fillStyle = th.axis;
+    ctx.font = `11px ${th.font}`;
+    ctx.textAlign = "left";
+    ctx.fillText(`基准 ${Math.round(baseScore)}`, pad.left + pw + 8, baseY + 4);
     ctx.restore();
 
     const coords = items.map((item, idx) => {
@@ -1199,23 +1317,25 @@
 
   function renderHomeDeltaStrip(trend) {
     const strip = qs("#home-delta-strip");
+    const section = qs("#home-delta-section");
     if (!strip) return;
     const items = Array.isArray(trend?.items) ? trend.items : [];
-    if (!items.length) {
+    if (items.length < 2) {
+      section?.classList.add("is-compact");
       strip.replaceChildren(
-        el("div", { class: "delta-card" }, [
-          el("span", { class: "delta-title", text: "暂无对比基准" }),
-          el("span", { class: "delta-val", text: "--" }),
-          el("span", { class: "delta-note", text: "点击上方“启动优化”开始第一轮评估" }),
+        el("div", { class: "empty-inline" }, [
+          el("span", { class: "live-dot" }),
+          el("span", { text: "需至少两次已完成实验才能对比" }),
         ])
       );
       return;
     }
 
+    section?.classList.remove("is-compact");
     const latest = items[items.length - 1];
-    const prev = items.length >= 2 ? items[items.length - 2] : null;
+    const prev = items[items.length - 2];
     const grpTag = trend.comparability_label ? ` · 同条件组 [${trend.comparability_label}]` : "";
-    setText("#home-delta-sub", (prev ? `最新 ${latest.run_id} 对比上一次 ${prev.run_id}` : `基线运行 ${latest.run_id}`) + grpTag);
+    setText("#home-delta-sub", `最新 ${latest.run_id} 对比上一次 ${prev.run_id}${grpTag}`);
 
     const scoreDelta = latest.delta_vs_prev_pct;
     const e2eDeltaPct = prev && prev.e2e_p95_ms ? ((latest.e2e_p95_ms - prev.e2e_p95_ms) / prev.e2e_p95_ms) * 100 : null;
@@ -1257,7 +1377,7 @@
       ...cards.map((c) =>
         el("div", { class: `delta-card${c.good ? " improved" : c.bad ? " regressed" : ""}` }, [
           el("span", { class: "delta-title", text: c.title }),
-          el("span", { class: `delta-val${c.good ? " up" : c.bad ? " down" : ""}`, text: c.val }),
+          el("span", { class: `delta-val${c.good ? " good" : c.bad ? " bad" : ""}`, text: c.val }),
           el("span", { class: "delta-note", text: c.note }),
         ])
       )
@@ -1343,6 +1463,10 @@
         if (!d) return;
         d.className = `live-dot ${isRunning ? "running" : "ok"}`;
       });
+      const presetBadge = qs("#home-preset-badge");
+      if (presetBadge) {
+        presetBadge.className = `pill ${isRunning ? "pill-running" : "pill-info"}`;
+      }
       setText(
         "#home-run-phase",
         isRunning
@@ -1369,20 +1493,21 @@
       const m = extractSampleMetrics(latestSample);
       const intervalMs = latestSample?.window_ms || hist.interval_ms || 2000;
       if (latestSample) {
-        setText("#kpi-cpu", fmtNum(m.cpuPct, 1, "%"));
+        setKpiWithUnit("#kpi-cpu", m.cpuPct, 1, "%");
         setText("#kpi-cpu-sub", m.load1m != null ? `Load1m ${m.load1m} · ${samples.length} 点 (${intervalMs}ms)` : `采样 ${samples.length} 点`);
         if (m.rssMb != null) {
-          setText("#kpi-mem", fmtNum(m.rssMb, 0, "MB"));
+          setKpiWithUnit("#kpi-mem", m.rssMb, 0, "MB");
           setText("#kpi-mem-sub", `目标进程 RSS · 主机 ${fmtNum(m.memUsedPct, 1, "%")}`);
         } else {
-          setText("#kpi-mem", m.memUsedPct != null ? fmtNum(m.memUsedPct, 1, "%") : fmtNum(m.memUsedMb, 0, "MB"));
+          if (m.memUsedPct != null) setKpiWithUnit("#kpi-mem", m.memUsedPct, 1, "%");
+          else setKpiWithUnit("#kpi-mem", m.memUsedMb, 0, "MB");
           setText("#kpi-mem-sub", m.memUsedMb != null ? `主机已用 ${fmtNum(m.memUsedMb, 0, "MB")} · Swap ${fmtNum(m.swapUsedMb ?? 0, 0, "MB")}` : "Swap 与页缓存监测");
         }
         if (m.kvPct != null) {
-          setText("#kpi-kv", fmtNum(m.kvPct, 1, "%"));
+          setKpiWithUnit("#kpi-kv", m.kvPct, 1, "%");
           setText("#kpi-kv-sub", `抢占增量: ${m.preempt}`);
         } else if (m.gpuMemPct != null) {
-          setText("#kpi-kv", fmtNum(m.gpuMemPct, 1, "%"));
+          setKpiWithUnit("#kpi-kv", m.gpuMemPct, 1, "%");
           setText("#kpi-kv-sub", `GPU 显存使用率 · 核心 ${fmtNum(m.gpuUtilPct ?? 0, 0, "%")}`);
         }
       }
@@ -1440,10 +1565,15 @@
       if (rvRes.status === "fulfilled" && rvRes.value) {
         const rv = rvRes.value;
         const dec = rv.basic?.final_decision || {};
-        setText("#kpi-decision", dec.label || dec.decision || rv.basic?.status || "已完成");
+        const decLabel = dec.label || dec.decision || rv.basic?.status || "已完成";
+        const kpiDecEl = qs("#kpi-decision");
+        if (kpiDecEl) {
+          kpiDecEl.textContent = decLabel;
+          kpiDecEl.classList.toggle("is-muted", decLabel === "待评估");
+        }
         setText("#kpi-decision-sub", dec.summary || "--");
         if (m.kvPct == null && m.gpuMemPct == null && rv.basic?.e2e_p95_ms != null) {
-          setText("#kpi-kv", fmtNum(rv.basic.e2e_p95_ms, 1, "ms"));
+          setKpiWithUnit("#kpi-kv", rv.basic.e2e_p95_ms, 1, "ms");
           setText("#kpi-kv-sub", `待命 · 最近 E2E P95 (TTFT ${fmtNum(rv.basic.ttft_p95_ms, 1, "ms")})`);
         }
         renderLoopStages(rv.loop_stages || {}, {
@@ -1669,6 +1799,7 @@
       if (!trend.comparability_groups.length) {
         compSelect.replaceChildren(el("option", { value: "", text: "暂无已完成分组" }));
       }
+      compSelect.title = compSelect.options[compSelect.selectedIndex]?.textContent || "";
     }
     setText("#trend-formula", trend.formula || "由 E2E P95、TTFT P95 与吞吐量量化合成综合得分");
 
@@ -1694,7 +1825,7 @@
           class: `pill ${(trend.latest_vs_baseline_pct ?? 0) >= 0 ? "pill-ok" : "pill-warn"}`,
           text: `较基线 ${fmtSignedPct(trend.latest_vs_baseline_pct)}`,
         }),
-        trend.best_run_id ? el("span", { class: "pill pill-running", text: `历史最佳 ${trend.best_run_id}` }) : null
+        trend.best_run_id ? el("span", { class: "pill pill-info", text: `历史最佳 ${trend.best_run_id}` }) : null
       );
     }
 
@@ -1738,9 +1869,9 @@
     const gpu = basic.gpu_cache;
     const blocks = gpu?.evicted_blocks == null ? "" : ` · GPU 命中 ${gpu.prefix_block_hits} 块 · 淘汰 ${gpu.evicted_blocks} 块`;
     setText("#rpt-context-sub", `${rv.kind === "comparison" ? "对照批次" : "单次运行"} · ${basic.trace_profile || "-"} · 状态 ${basic.status || "-"}${blocks}`);
-    setText("#rpt-e2e", fmtNum(basic.e2e_p95_ms, 1, "ms"));
+    setKpiWithUnit("#rpt-e2e", basic.e2e_p95_ms, 1, "ms");
     setText("#rpt-ttft-sub", `TTFT P95: ${fmtNum(basic.ttft_p95_ms, 1, "ms")}`);
-    setText("#rpt-tps", fmtNum(basic.throughput_tok_s, 1, "tok/s"));
+    setKpiWithUnit("#rpt-tps", basic.throughput_tok_s, 1, "tok/s");
     setText("#rpt-req-sub", `成功 ${basic.successful_requests ?? 0} / 计划 ${basic.planned_requests ?? 0}`);
     setText("#rpt-decision-badge", decision.label || decision.decision || "--");
     setText("#rpt-decision-summary", decision.summary || "--");
@@ -1987,6 +2118,10 @@
     listBox.replaceChildren(
       ...filtered.map((r) => {
         const cfg = r.config || {};
+        const statusStr = String(r.status || "").toLowerCase();
+        const statusEl = statusStr === "completed"
+          ? el("span", { class: "live-dot ok", title: "completed" })
+          : el("span", { class: `pill ${toneForDecision(r.status)}`.trim(), text: r.status || "-" });
         return el(
           "button",
           {
@@ -1997,11 +2132,11 @@
           },
           [
             el("div", { class: "flex-between" }, [
-              el("strong", { class: "mono truncate text-xs text-strong", title: r.run_id, text: r.run_id }),
-              el("span", { class: `pill ${toneForDecision(r.status)}`.trim(), text: r.status || "-" }),
+              el("span", { class: "run-item-id truncate", title: r.run_id, text: r.run_id }),
+              statusEl,
             ]),
             el("span", {
-              class: "section-sub",
+              class: "run-item-meta truncate",
               text: `${cacheLabel(cfg)} · ${cfg.trace_profile || "-"} · ${cfg.requests ?? "-"} req`,
             }),
           ]
@@ -2152,36 +2287,79 @@
     };
   }
 
+  function syncBatchSummary(mode) {
+    const activeMode = mode || qs("#mode-switcher .seg-btn.active")?.dataset?.mode || "single";
+    if (activeMode === "long_auto_loop") {
+      const maxRounds = Math.max(1, Number(qs("#opt-max-rounds")?.value || 3));
+      const threshold = Number(qs("#opt-threshold")?.value || 5);
+      setText("#batch-result", `闭环预设：最多 ${maxRounds} 轮，收益 < ${threshold}% 时停止。`);
+    } else if (activeMode === "fixed_comparison") {
+      const policies = (qs("#batch-policies")?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
+      const traces = (qs("#batch-traces")?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
+      const reps = Math.max(1, Number(qs("#batch-repetitions")?.value || 3));
+      setText("#batch-result", `对照预设：${Math.max(1, policies.length)}×${Math.max(1, traces.length)}×${reps} 组。`);
+    } else {
+      setText("#batch-result", "批次预设：切换到对照或闭环模式后生效。");
+    }
+  }
+
   function syncWorkbenchModeUi(mode) {
     const singleCard = qs("#single-config-card");
     const batchCard = qs("#batch-config-card");
     const batchHint = qs("#batch-mode-hint");
+    const batchPill = qs("#batch-mode-pill");
     const optRow = qs("#opt-options-row");
+    const startBtn = qs("#start-button");
     setText("#batch-launch-btn", mode === "long_auto_loop" ? "立即启动闭环" : "立即启动批次对照");
+    if (startBtn) {
+      startBtn.textContent =
+        mode === "long_auto_loop"
+          ? "立即启动闭环"
+          : mode === "fixed_comparison"
+          ? "立即启动批次对照"
+          : "立即运行单次实验";
+    }
     for (const id of ["#batch-policies", "#batch-traces", "#batch-cpu-blocks"]) {
-      qs(id).closest("label").hidden = mode === "long_auto_loop";
+      const labelEl = qs(id)?.closest("label");
+      if (labelEl) labelEl.hidden = mode === "long_auto_loop";
     }
 
     if (mode === "single") {
       singleCard?.classList.add("highlighted-section");
       singleCard?.classList.remove("dimmed-section");
       batchCard?.classList.remove("highlighted-section");
-      batchCard?.classList.add("dimmed-section");
+      batchCard?.classList.remove("dimmed-section");
+      if (batchCard && "open" in batchCard) batchCard.open = false;
+      if (batchPill) {
+        batchPill.className = "pill pill-neutral";
+        batchPill.textContent = "切换对照模式后生效";
+      }
       if (optRow) optRow.hidden = true;
       setText(batchHint, "当前为主页“单次优化”模式；以下多轮对照配置仅在切换为对照模式后由主页一键触发");
     } else if (mode === "long_auto_loop") {
       singleCard?.classList.remove("highlighted-section", "dimmed-section");
       batchCard?.classList.add("highlighted-section");
       batchCard?.classList.remove("dimmed-section");
+      if (batchCard && "open" in batchCard) batchCard.open = true;
+      if (batchPill) {
+        batchPill.className = "pill pill-info";
+        batchPill.textContent = "长时间自动优化";
+      }
       if (optRow) optRow.hidden = false;
       setText(batchHint, "每轮至少重复 3 组。正式选型每次需至少 100 个成功请求。GPU 对照会为每次实验重新加载模型。");
     } else {
       singleCard?.classList.remove("highlighted-section", "dimmed-section");
       batchCard?.classList.add("highlighted-section");
       batchCard?.classList.remove("dimmed-section");
+      if (batchCard && "open" in batchCard) batchCard.open = true;
+      if (batchPill) {
+        batchPill.className = "pill pill-info";
+        batchPill.textContent = "固定多次对照";
+      }
       if (optRow) optRow.hidden = true;
       setText(batchHint, "当前为主页“固定多次对照”模式：主页将按下方策略矩阵与固定轮次依次对照，以上基础参数作为公共基线");
     }
+    syncBatchSummary(mode);
   }
 
   function applyPresetToForm(preset) {
@@ -2196,9 +2374,11 @@
       if (!node || val === undefined || val === null || val === "") return;
       const strVal = String(val);
       if (node.tagName === "SELECT" && !Array.from(node.options).some((o) => o.value === strVal)) {
-        node.appendChild(el("option", { value: strVal, text: strVal }));
+        const displayText = sel === "#workload-path" ? strVal.split("/").pop() || strVal : strVal;
+        node.appendChild(el("option", { value: strVal, text: displayText, title: strVal }));
       }
       node.value = strVal;
+      if (sel === "#workload-path") node.title = strVal;
     };
     setVal("#model-path", rc.model_path);
     setVal("#workload-path", rc.workload_path);
@@ -2287,10 +2467,12 @@
     const syncCpuBlocksState = (resetVal = false) => {
       const pol = qs("#policy")?.value || "gpu_only";
       const cpuInput = qs("#cpu-kv-blocks");
+      const cpuHelp = qs("#cpu-blocks-help");
       if (!cpuInput) return;
       const enabled = pol !== "gpu_only";
       cpuInput.disabled = !enabled;
       cpuInput.min = enabled ? "1" : "0";
+      if (cpuHelp) cpuHelp.hidden = enabled;
       if (resetVal) cpuInput.value = enabled ? "72" : "0";
     };
 
@@ -2300,7 +2482,19 @@
       const firstModel = env.models[0];
       modelInput.value = typeof firstModel === "string" ? firstModel : firstModel.path || "";
     }
-    fillSelect("#workload-path", env.workloads || [], "path", "name");
+    const workloadSelect = qs("#workload-path");
+    if (workloadSelect) {
+      workloadSelect.replaceChildren(
+        ...(env.workloads || []).map((item) => {
+          const val = typeof item === "string" ? item : item.path;
+          const baseName = String(val || "").split("/").pop() || (typeof item === "object" ? item.name : val);
+          return el("option", { value: val, text: baseName, title: val });
+        })
+      );
+      workloadSelect.addEventListener("change", () => {
+        workloadSelect.title = workloadSelect.value || "";
+      });
+    }
     fillSelect("#policy", strategies.strategies || ["baseline", "offload", "adaptive"], "id", "name");
     fillSelect("#gpu-policy", strategies.gpu_strategies, "id", "name");
     qs("#gpu-candidates").value = strategies.gpu_strategies.map((entry) => entry.id).join(",");
@@ -2309,13 +2503,26 @@
     if (modelInput && !(env.models || []).length && env.model_root_hint) {
       modelInput.placeholder = env.model_root_hint;
     }
-    setText("#environment-meta", `模型 ${(env.models || []).length} 个 · 负载 ${(env.workloads || []).length} 个`);
     const envMeta = qs("#environment-meta");
-    if (envMeta && env.model_root_hint) envMeta.title = env.model_root_hint;
+    if (envMeta) {
+      const mCount = (env.models || []).length;
+      const wCount = (env.workloads || []).length;
+      const envOk = mCount > 0 && wCount > 0;
+      envMeta.replaceChildren(
+        el("span", { class: `live-dot ${envOk ? "ok" : "warn"}` }),
+        document.createTextNode(`模型 ${mCount} 个 · 负载 ${wCount} 个`)
+      );
+      if (env.model_root_hint) envMeta.title = env.model_root_hint;
+    }
     const ebpf = integ.ebpf || {};
     const ebpfBadge = qs("#ebpf-meta");
     if (ebpfBadge) {
-      ebpfBadge.textContent = ebpf.busy ? "eBPF 使用中" : ebpf.can_attempt ? "eBPF 入口就绪" : "eBPF 受限";
+      const ebpfText = ebpf.busy ? "eBPF 使用中" : ebpf.can_attempt ? "eBPF 入口就绪" : "eBPF 受限";
+      const ebpfDot = ebpf.busy ? "running" : ebpf.can_attempt ? "ok" : "warn";
+      ebpfBadge.replaceChildren(
+        el("span", { class: `live-dot ${ebpfDot}` }),
+        document.createTextNode(ebpfText)
+      );
       const cmdHint = ebpf.suggested_command ? ` | 建议命令: ${ebpf.suggested_command}` : "";
       ebpfBadge.title = `${ebpf.message || ""}${cmdHint}`;
     }
@@ -2350,14 +2557,25 @@
     const syncGpuSearch = () => {
       const mode = qs("#opt-strategy").value;
       qs("#gpu-candidates-row").hidden = !["gpu_multi", "adaptive_multi"].includes(mode);
-      qs("#opt-budgets").disabled = ["gpu_multi", "live_multi"].includes(mode);
+      const disabled = ["gpu_multi", "live_multi"].includes(mode);
+      qs("#opt-budgets").disabled = disabled;
+      const help = qs("#opt-budgets-help");
+      if (help) {
+        help.hidden = !disabled;
+        help.textContent = mode === "live_multi" ? "当前策略固定现有 CPU 块数，不使用候选预算" : "策略为“只比较 GPU 算法”时不使用";
+      }
     };
     syncGpuSearch();
+    syncBatchSummary();
     qs("#opt-strategy").addEventListener("change", () => {
       syncGpuSearch();
       const rounds = qs("#opt-max-rounds");
       if (qs("#opt-strategy").value === "adaptive_multi" && rounds.value === "3") rounds.value = "6";
+      syncBatchSummary();
     });
+    for (const id of ["#opt-max-rounds", "#opt-threshold", "#batch-policies", "#batch-traces", "#batch-repetitions"]) {
+      qs(id)?.addEventListener("input", () => syncBatchSummary());
+    }
 
     qsa("#mode-switcher .seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -2391,7 +2609,7 @@
           batch_invariant: false,
         },
       });
-      syncPolicyFields();
+      syncCpuBlocksState(false);
       syncProbes();
       showToast("#exp-toast", "已加载 GPU 淘汰压力预设（33 GPU块 · 512上下文 · 100请求 · kv-reuse-pressure）");
     });
@@ -2419,7 +2637,7 @@
           batch_invariant: false,
         },
       });
-      syncPolicyFields();
+      syncCpuBlocksState(false);
       syncProbes();
       showToast("#exp-toast", "已加载最小 eBPF 冒烟预设（10请求 · smoke.jsonl · ebpf/light）");
     });
@@ -2442,6 +2660,11 @@
 
     qs("#run-form")?.addEventListener("submit", async (ev) => {
       ev.preventDefault();
+      const activeMode = qs("#mode-switcher .seg-btn.active")?.dataset?.mode || "single";
+      if (activeMode !== "single") {
+        qs("#batch-launch-btn")?.click();
+        return;
+      }
       try {
         const runCfg = collectRunFormConfig();
         const run = await apiJson("/api/v1/runs", { method: "POST", body: JSON.stringify(runCfg) });
