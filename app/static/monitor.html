@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TraceKV — 实时监测与自优化闭环</title>
-  <link rel="stylesheet" href="/static/style.css?v=3">
+  <link rel="stylesheet" href="/static/style.css?v=4">
 </head>
 <body data-page="monitor">
   <div class="app-shell">
@@ -19,15 +19,15 @@
 
       <nav class="nav-section" aria-label="主导航">
         <div class="nav-label">核心视图</div>
-        <a class="nav-link" href="/monitor" aria-current="page">
+        <a class="nav-link" href="/monitor" aria-current="page" title="实时监测" data-short="监测">
           <span>实时监测</span>
           <span class="nav-chip">主页</span>
         </a>
-        <a class="nav-link" href="/report">
+        <a class="nav-link" href="/report" title="趋势与报告" data-short="报告">
           <span>趋势与报告</span>
           <span class="nav-chip">曲线</span>
         </a>
-        <a class="nav-link" href="/runs">
+        <a class="nav-link" href="/runs" title="运行记录" data-short="归档">
           <span>运行记录</span>
           <span class="nav-chip">归档</span>
         </a>
@@ -40,11 +40,11 @@
 
       <nav class="nav-bottom" aria-label="配置与文档">
         <div class="nav-label">配置与接口</div>
-        <a class="nav-link" href="/experiments">
+        <a class="nav-link" href="/experiments" title="实验工作台" data-short="预设">
           <span>实验工作台</span>
           <span class="nav-chip">预设</span>
         </a>
-        <a class="nav-link" href="/docs" target="_blank" rel="noopener">
+        <a class="nav-link" href="/docs" target="_blank" rel="noopener" title="接口文档" data-short="API">
           <span>接口文档</span>
           <span class="nav-chip">API</span>
         </a>
@@ -60,14 +60,14 @@
             <span id="home-run-phase">系统待命中</span>
           </div>
           <h1>实时监测与自优化控制</h1>
-          <div class="preset-preview" style="margin-top: 2px;">
-            <span id="home-preset-badge" class="pill pill-running" style="padding: 2px 9px; font-size: 11px;">加载预设中…</span>
+          <div class="preset-preview">
+            <span id="home-preset-badge" class="pill pill-running">加载预设中…</span>
             <span id="home-preset-summary" class="preset-preview-text">正在读取工作台预设参数…</span>
-            <a href="/experiments" style="font-size: 12px; font-weight: 600; white-space: nowrap;">调整预设 →</a>
+            <a href="/experiments" class="text-xs text-strong nowrap">调整预设 →</a>
           </div>
         </div>
         <div class="topbar-actions">
-          <select id="run-context" class="glass-select" style="width: 220px;" aria-label="选择监测上下文">
+          <select id="run-context" class="glass-select w-240" aria-label="选择监测上下文">
             <option value="">自动追踪最新实时流</option>
           </select>
           <button id="home-launch-btn" class="btn btn-primary" type="button">启动优化</button>
@@ -98,8 +98,8 @@
         </div>
         <div class="kpi-tile">
           <span class="kpi-label">当前闭环结论</span>
-          <span id="kpi-decision" class="kpi-value" style="font-size: 17px;">待评估</span>
-          <span id="kpi-decision-sub" class="kpi-sub">最近一次闭环判定</span>
+          <span id="kpi-decision" class="kpi-value kpi-value--text">待评估</span>
+          <span id="kpi-decision-sub" class="kpi-sub clamp-2">最近一次闭环判定</span>
         </div>
       </section>
 
@@ -108,10 +108,16 @@
         <div class="section-head">
           <div>
             <h2>实时闭环状态与进度</h2>
-            <span id="loop-status-text" class="section-sub">绿色完成 · 蓝色运行 · 黄色警告 · 红色退化/异常（点击节点可定位详情或报告）</span>
+            <div id="loop-status-text" class="loop-legend">
+              <span class="loop-legend-item"><span class="legend-dot ok"></span>完成</span>
+              <span class="loop-legend-item"><span class="legend-dot running"></span>运行中</span>
+              <span class="loop-legend-item"><span class="legend-dot warn"></span>警告/证据不足</span>
+              <span class="loop-legend-item"><span class="legend-dot alert"></span>退化/异常</span>
+              <span class="loop-legend-item">点击节点可定位详情或报告</span>
+            </div>
           </div>
           <div class="topbar-actions">
-            <span id="loop-progress-pill" class="pill">0%</span>
+            <span id="loop-progress-pill" class="pill pill-neutral">0%</span>
             <a class="btn btn-sm" href="/report">查看趋势曲线</a>
           </div>
         </div>
@@ -120,7 +126,7 @@
           <div id="loop-progress-bar" class="progress-fill"></div>
         </div>
 
-        <div class="loop-wrap" style="margin-top: 12px;">
+        <div class="loop-wrap">
           <svg id="loop-flow" class="loop-svg" viewBox="0 0 1120 500" role="img" aria-label="TraceKV 实时闭环架构状态图">
             <defs>
               <marker id="loop-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
@@ -230,8 +236,8 @@
                   <span class="section-sub">CPU 利用率与进程 RSS</span>
                 </div>
               </div>
-              <div class="chart-wrap">
-                <canvas id="resource-chart" class="chart-canvas" width="640" height="200" style="height: 200px;"></canvas>
+              <div class="chart-wrap chart-h-220">
+                <canvas id="resource-chart" class="chart-canvas" width="640" height="220"></canvas>
               </div>
             </article>
 
@@ -243,8 +249,8 @@
                 </div>
                 <div id="sources" class="topbar-actions"></div>
               </div>
-              <div class="chart-wrap">
-                <canvas id="kv-chart" class="chart-canvas" width="640" height="200" style="height: 200px;"></canvas>
+              <div class="chart-wrap chart-h-220">
+                <canvas id="kv-chart" class="chart-canvas" width="640" height="220"></canvas>
               </div>
             </article>
           </div>
@@ -277,8 +283,10 @@
               <button id="timeline-next-btn" class="btn btn-sm" type="button">下一页</button>
             </div>
           </div>
-          <canvas id="events-chart" class="chart-canvas" width="900" height="150" style="height: 150px;"></canvas>
-          <div style="overflow-x: auto; margin-top: 10px;">
+          <div class="chart-wrap chart-h-160">
+            <canvas id="events-chart" class="chart-canvas" width="900" height="160"></canvas>
+          </div>
+          <div class="scroll-x mt-3">
             <table class="glass-table">
               <thead>
                 <tr>

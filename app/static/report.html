@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TraceKV — 趋势曲线与报告</title>
-  <link rel="stylesheet" href="/static/style.css?v=3">
+  <link rel="stylesheet" href="/static/style.css?v=4">
 </head>
 <body data-page="report">
   <div class="app-shell">
@@ -19,15 +19,15 @@
 
       <nav class="nav-section" aria-label="主导航">
         <div class="nav-label">核心视图</div>
-        <a class="nav-link" href="/monitor">
+        <a class="nav-link" href="/monitor" title="实时监测" data-short="监测">
           <span>实时监测</span>
           <span class="nav-chip">主页</span>
         </a>
-        <a class="nav-link" href="/report" aria-current="page">
+        <a class="nav-link" href="/report" aria-current="page" title="趋势与报告" data-short="报告">
           <span>趋势与报告</span>
           <span class="nav-chip">曲线</span>
         </a>
-        <a class="nav-link" href="/runs">
+        <a class="nav-link" href="/runs" title="运行记录" data-short="归档">
           <span>运行记录</span>
           <span class="nav-chip">归档</span>
         </a>
@@ -40,11 +40,11 @@
 
       <nav class="nav-bottom" aria-label="配置与文档">
         <div class="nav-label">配置与接口</div>
-        <a class="nav-link" href="/experiments">
+        <a class="nav-link" href="/experiments" title="实验工作台" data-short="预设">
           <span>实验工作台</span>
           <span class="nav-chip">预设</span>
         </a>
-        <a class="nav-link" href="/docs" target="_blank" rel="noopener">
+        <a class="nav-link" href="/docs" target="_blank" rel="noopener" title="接口文档" data-short="API">
           <span>接口文档</span>
           <span class="nav-chip">API</span>
         </a>
@@ -64,25 +64,48 @@
         </div>
 
         <div class="topbar-actions">
+          <div class="btn-group">
+            <a id="rpt-dl-md" class="btn btn-sm" href="#">导出 MD</a>
+            <a id="rpt-dl-json" class="btn btn-sm" href="#">导出 JSON</a>
+          </div>
+        </div>
+      </header>
+
+      <!-- 下沉筛选工具条 -->
+      <section class="toolbar" aria-label="报告与趋势筛选">
+        <div class="toolbar-field">
+          <span class="toolbar-label">报告视角</span>
           <div id="report-kind-switcher" class="segmented" role="group" aria-label="报告视角切换">
             <button class="seg-btn active" type="button" data-report-kind="run">单次报告</button>
             <button class="seg-btn" type="button" data-report-kind="comparison">对照批次</button>
           </div>
-          <select id="run-context" class="glass-select" style="width: 220px;" aria-label="选择单次运行">
+        </div>
+        <div class="toolbar-field toolbar-grow">
+          <span class="toolbar-label">运行上下文 / 批次</span>
+          <select id="run-context" class="glass-select" aria-label="选择单次运行">
             <option value="">最新一次运行</option>
           </select>
-          <select id="report-comparison" class="glass-select" style="width: 220px;" aria-label="选择对照批次" hidden>
+          <select id="report-comparison" class="glass-select" aria-label="选择对照批次" hidden>
             <option value="">选择对照批次…</option>
           </select>
-          <select id="trend-comparability-group" class="glass-select" style="width: 240px;" aria-label="同条件可比分组">
+        </div>
+        <div class="toolbar-field toolbar-grow-lg">
+          <span class="toolbar-label">同条件可比分组</span>
+          <select id="trend-comparability-group" class="glass-select" aria-label="同条件可比分组">
             <option value="">最新同条件分组</option>
           </select>
-          <select id="trend-limit" class="glass-select" style="width: 112px;" aria-label="趋势窗口">
+        </div>
+        <div class="toolbar-field w-120">
+          <span class="toolbar-label">趋势窗口</span>
+          <select id="trend-limit" class="glass-select" aria-label="趋势窗口">
             <option value="10" selected>近 10 次</option>
             <option value="20">近 20 次</option>
             <option value="30">近 30 次</option>
           </select>
-          <select id="trend-group-by" class="glass-select" style="width: 150px;" aria-label="参数敏感度分组">
+        </div>
+        <div class="toolbar-field w-150">
+          <span class="toolbar-label">敏感度分组</span>
+          <select id="trend-group-by" class="glass-select" aria-label="参数敏感度分组">
             <option value="" selected>按时间顺序</option>
             <option value="gpu_kv_blocks">按 GPU KV 分组</option>
             <option value="gpu_policy">按 GPU 淘汰算法分组</option>
@@ -90,10 +113,8 @@
             <option value="concurrency">按并发度分组</option>
             <option value="policy">按策略分组</option>
           </select>
-          <a id="rpt-dl-md" class="btn btn-sm" href="#">导出 MD</a>
-          <a id="rpt-dl-json" class="btn btn-sm" href="#">导出 JSON</a>
         </div>
-      </header>
+      </section>
 
       <!-- 近 N 次提升/退化曲线（自动吸附 + 点击详情） -->
       <section class="glass-card">
@@ -105,12 +126,12 @@
           <div id="trend-badges" class="topbar-actions"></div>
         </div>
 
-        <div class="chart-wrap">
-          <canvas id="trend-chart" class="chart-canvas trend-canvas" width="980" height="270"></canvas>
+        <div class="chart-wrap chart-h-320">
+          <canvas id="trend-chart" class="chart-canvas trend-canvas" width="980" height="320"></canvas>
           <div id="trend-tooltip" class="chart-tooltip" aria-hidden="true"></div>
         </div>
 
-        <div id="trend-group-summary" class="glass-inset" style="margin-top: 12px;" hidden></div>
+        <div id="trend-group-summary" class="glass-inset mt-3" hidden></div>
 
         <!-- 点击曲线点后弹出/展开单次详细信息 -->
         <div id="trend-detail-drawer" class="detail-drawer" hidden></div>
@@ -120,23 +141,23 @@
       <section class="grid-4">
         <div class="kpi-tile">
           <span class="kpi-label">当前目标 / 策略</span>
-          <span id="rpt-strategy" class="kpi-value" style="font-size: 17px;">--</span>
-          <span id="rpt-context-sub" class="kpi-sub">等待加载运行摘要</span>
+          <span id="rpt-strategy" class="kpi-value kpi-value--text">--</span>
+          <span id="rpt-context-sub" class="kpi-sub clamp-2">等待加载运行摘要</span>
         </div>
         <div class="kpi-tile">
           <span class="kpi-label">E2E P95 延迟</span>
           <span id="rpt-e2e" class="kpi-value">--</span>
-          <span id="rpt-ttft-sub" class="kpi-sub">TTFT P95: --</span>
+          <span id="rpt-ttft-sub" class="kpi-sub clamp-2">TTFT P95: --</span>
         </div>
         <div class="kpi-tile">
           <span class="kpi-label">吞吐量</span>
           <span id="rpt-tps" class="kpi-value">--</span>
-          <span id="rpt-req-sub" class="kpi-sub">成功请求: --</span>
+          <span id="rpt-req-sub" class="kpi-sub clamp-2">成功请求: --</span>
         </div>
         <div class="kpi-tile">
           <span class="kpi-label">闭环最终结论</span>
-          <span id="rpt-decision-badge" class="kpi-value" style="font-size: 17px;">--</span>
-          <span id="rpt-decision-summary" class="kpi-sub">--</span>
+          <span id="rpt-decision-badge" class="kpi-value kpi-value--text">--</span>
+          <span id="rpt-decision-summary" class="kpi-sub clamp-2">--</span>
         </div>
       </section>
 
@@ -160,10 +181,10 @@
               <span class="section-sub">基线与候选 / 较上次变更幅度</span>
             </div>
           </div>
-          <div class="chart-wrap">
-            <canvas id="report-chart" class="chart-canvas" width="560" height="200" style="height: 200px;"></canvas>
+          <div class="chart-wrap chart-h-280">
+            <canvas id="report-chart" class="chart-canvas" width="560" height="280"></canvas>
           </div>
-          <div id="rpt-diff-box" class="glass-inset" style="margin-top: 12px; font-size: 12.5px;"></div>
+          <div id="rpt-diff-box" class="glass-inset mt-3 text-xs"></div>
         </article>
       </section>
 
@@ -179,7 +200,7 @@
         <div class="progress-track" aria-hidden="true">
           <div id="loop-progress-bar" class="progress-fill"></div>
         </div>
-        <div class="loop-wrap" style="margin-top: 14px;">
+        <div class="loop-wrap">
           <svg id="loop-flow" class="loop-svg" viewBox="0 0 1120 500" role="img" aria-label="TraceKV 闭环阶段架构图">
             <defs>
               <marker id="loop-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
@@ -271,12 +292,12 @@
         </summary>
         <div class="collapse-body">
           <div id="rpt-decision-card" class="decision-card"></div>
-          <pre id="rpt-markdown-body" class="pre-box" style="margin-top: 12px;">等待选择报告…</pre>
+          <pre id="rpt-markdown-body" class="pre-box mt-3">等待选择报告…</pre>
         </div>
       </details>
     </main>
   </div>
 
-  <script src="/static/app.js?v=3"></script>
+  <script src="/static/app.js?v=4"></script>
 </body>
 </html>

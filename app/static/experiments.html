@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TraceKV — 实验工作台与主页预设</title>
-  <link rel="stylesheet" href="/static/style.css?v=3">
+  <link rel="stylesheet" href="/static/style.css?v=4">
 </head>
 <body data-page="experiments">
   <div class="app-shell">
@@ -19,15 +19,15 @@
 
       <nav class="nav-section" aria-label="主导航">
         <div class="nav-label">核心视图</div>
-        <a class="nav-link" href="/monitor">
+        <a class="nav-link" href="/monitor" title="实时监测" data-short="监测">
           <span>实时监测</span>
           <span class="nav-chip">主页</span>
         </a>
-        <a class="nav-link" href="/report">
+        <a class="nav-link" href="/report" title="趋势与报告" data-short="报告">
           <span>趋势与报告</span>
           <span class="nav-chip">曲线</span>
         </a>
-        <a class="nav-link" href="/runs">
+        <a class="nav-link" href="/runs" title="运行记录" data-short="归档">
           <span>运行记录</span>
           <span class="nav-chip">归档</span>
         </a>
@@ -40,11 +40,11 @@
 
       <nav class="nav-bottom" aria-label="配置与文档">
         <div class="nav-label">配置与接口</div>
-        <a class="nav-link" href="/experiments" aria-current="page">
+        <a class="nav-link" href="/experiments" aria-current="page" title="实验工作台" data-short="预设">
           <span>实验工作台</span>
           <span class="nav-chip">预设</span>
         </a>
-        <a class="nav-link" href="/docs" target="_blank" rel="noopener">
+        <a class="nav-link" href="/docs" target="_blank" rel="noopener" title="接口文档" data-short="API">
           <span>接口文档</span>
           <span class="nav-chip">API</span>
         </a>
@@ -75,123 +75,173 @@
 
       <div id="exp-toast" class="banner-toast" hidden></div>
 
-      <!-- 主表单：一次性参数调整 -->
-      <section id="single-config-card" class="glass-card">
-        <div class="section-head">
+      <!-- 两栏布局：左主表单 + 右侧 Sticky 预设与环境 -->
+      <div class="exp-layout">
+        <section id="single-config-card" class="glass-card">
+          <div class="section-head">
+            <div>
+              <h2>核心实验参数设置</h2>
+              <span id="status-line" class="section-sub">正在检测模型、负载与 eBPF 运行环境…</span>
+            </div>
+          </div>
+
+          <form id="run-form">
+            <div class="form-section">
+              <div class="form-section-title">模型与负载</div>
+              <div class="grid-3">
+                <label class="field-group span-2">
+                  <span class="field-label">推理模型路径 <code>model_path</code></span>
+                  <input id="model-path" class="glass-input" type="text" list="model-path-options" placeholder="未探测到本地模型，可手动输入目录或保留预设">
+                  <datalist id="model-path-options"></datalist>
+                </label>
+                <label class="field-group">
+                  <span class="field-label">测试负载文件 <code>workload_path</code></span>
+                  <select id="workload-path" class="glass-select"></select>
+                </label>
+              </div>
+            </div>
+
+            <div class="form-section">
+              <div class="form-section-title">缓存策略与预算</div>
+              <div class="grid-3">
+                <label class="field-group">
+                  <span class="field-label">GPU 淘汰算法 <code>gpu_policy</code></span>
+                  <select id="gpu-policy" class="glass-select"></select>
+                </label>
+                <label class="field-group">
+                  <span class="field-label">CPU 卸载策略 <code>policy</code></span>
+                  <select id="policy" class="glass-select"></select>
+                </label>
+                <label class="field-group">
+                  <span class="field-label">GPU KV Blocks</span>
+                  <input id="gpu-kv-blocks" class="glass-input num" type="number" value="64" min="1" max="100000">
+                </label>
+                <label class="field-group">
+                  <span class="field-label">CPU KV Blocks <code>Swap 上限</code></span>
+                  <input id="cpu-kv-blocks" class="glass-input num" type="number" value="0" min="0" max="100000">
+                </label>
+              </div>
+            </div>
+
+            <div class="form-section">
+              <div class="form-section-title">遥测与内核采集</div>
+              <div class="grid-3">
+                <label class="field-group">
+                  <span class="field-label">Trace 采集规格 <code>trace_profile</code></span>
+                  <select id="trace-profile" class="glass-select">
+                    <option value="off">off（关闭采样）</option>
+                    <option value="sampling" selected>sampling（GPU/主机/vLLM 采样）</option>
+                    <option value="ebpf">ebpf（内核探针 + 采样）</option>
+                  </select>
+                </label>
+                <label id="probe-set-row" class="field-group" hidden>
+                  <span class="field-label">eBPF 探针组合 <code>probe_set</code></span>
+                  <select id="probe-set" class="glass-select" aria-describedby="probe-hint">
+                    <option value="full">全量 · 六类探针</option>
+                    <option value="light">轻量 · 调度与 CPU 运行时间</option>
+                    <option value="memory">内存 · 缺页、回收与规整</option>
+                    <option value="sync">同步 · 调度、CPU 与 Futex</option>
+                  </select>
+                  <span id="probe-hint" class="field-help" role="status"></span>
+                </label>
+                <label class="field-group">
+                  <span class="field-label">采样间隔 <code>sample_interval_ms</code></span>
+                  <input id="sample-interval-ms" class="glass-input num" type="number" value="1000" min="250" max="10000">
+                </label>
+              </div>
+            </div>
+
+            <div class="form-section">
+              <div class="form-section-title">负载规模与执行参数</div>
+              <div class="grid-3">
+                <label class="field-group">
+                  <span class="field-label">请求总数 <code>requests</code></span>
+                  <input id="requests" class="glass-input num" type="number" value="6" min="1" max="10000">
+                </label>
+                <label class="field-group">
+                  <span class="field-label">并发数 <code>concurrency</code></span>
+                  <input id="concurrency" class="glass-input num" type="number" value="1" min="1" max="4">
+                </label>
+                <label class="field-group">
+                  <span class="field-label">最大生成 Token <code>max_tokens</code></span>
+                  <input id="max-tokens" class="glass-input num" type="number" value="32" min="1" max="512">
+                </label>
+                <label class="field-group">
+                  <span class="field-label">最大上下文长度 <code>max_model_len</code></span>
+                  <input id="max-model-len" class="glass-input num" type="number" value="1024" min="128" max="32768">
+                </label>
+                <label class="field-group">
+                  <span class="field-label">最大并行序列 <code>max_num_seqs</code></span>
+                  <input id="max-num-seqs" class="glass-input num" type="number" value="4" min="1" max="64">
+                </label>
+                <label class="field-group">
+                  <span class="field-label">预热请求数 <code>warmup</code></span>
+                  <input id="warmup" class="glass-input num" type="number" value="1" min="0" max="100">
+                </label>
+                <label class="field-group">
+                  <span class="field-label">随机种子 <code>seed</code></span>
+                  <input id="seed" class="glass-input num" type="number" value="42" min="0">
+                </label>
+                <div class="field-group field-check span-2">
+                  <input type="checkbox" id="batch-invariant">
+                  <label for="batch-invariant">确定性推理（需要 Linux C 工具链）</label>
+                </div>
+              </div>
+            </div>
+
+            <div class="form-section">
+              <div class="form-section-title">SLO 延迟门禁（留空不启用）</div>
+              <div class="grid-3">
+                <label class="field-group">
+                  <span class="field-label">TTFT P95 上限</span>
+                  <span class="input-suffix-wrap">
+                    <input id="slo-ttft-ms" class="glass-input num" type="number" placeholder="例如 450" min="1">
+                    <span class="input-suffix">ms</span>
+                  </span>
+                </label>
+                <label class="field-group">
+                  <span class="field-label">E2E P95 上限</span>
+                  <span class="input-suffix-wrap">
+                    <input id="slo-e2e-ms" class="glass-input num" type="number" placeholder="例如 2200" min="1">
+                    <span class="input-suffix">ms</span>
+                  </span>
+                </label>
+                <label class="field-group">
+                  <span class="field-label">TPOT P95 上限</span>
+                  <span class="input-suffix-wrap">
+                    <input id="slo-tpot-ms" class="glass-input num" type="number" placeholder="例如 45" min="1">
+                    <span class="input-suffix">ms</span>
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <div class="sticky-actions">
+              <button id="start-button" class="btn btn-primary" type="submit">立即运行单次实验</button>
+              <button id="stop-button" class="btn btn-danger" type="button" disabled>停止当前实验</button>
+              <a class="btn btn-ghost push-right" href="/monitor">返回监测主页</a>
+            </div>
+          </form>
+        </section>
+
+        <aside class="glass-card exp-side-card" aria-label="快捷预设与环境状态">
           <div>
-            <h2>核心实验参数设置</h2>
-            <span id="status-line" class="section-sub">正在检测模型、负载与 eBPF 运行环境…</span>
+            <h2>预设与运行环境</h2>
+            <span class="section-sub">一键加载标准压力参数并核查受管 eBPF 状态</span>
           </div>
-          <div class="topbar-actions">
-            <button id="preset-gpu-pressure-btn" class="btn btn-sm" type="button" title="复现 configs/gpu-optimization.json：33 GPU块 · 512上下文 · 100请求 · 稳定触发GPU淘汰">一键 GPU 淘汰压力预设</button>
-            <button id="preset-ebpf-smoke-btn" class="btn btn-sm" type="button" title="10请求 · smoke.jsonl · ebpf/light">最小 eBPF 冒烟预设</button>
-            <span id="environment-meta" class="pill">环境探测中</span>
-            <span id="ebpf-meta" class="pill">eBPF 检查中</span>
+          <div class="env-status-list">
+            <button id="preset-gpu-pressure-btn" class="btn btn-block" type="button" title="复现 configs/gpu-optimization.json：33 GPU块 · 512上下文 · 100请求 · 稳定触发GPU淘汰">一键 GPU 淘汰压力预设</button>
+            <button id="preset-ebpf-smoke-btn" class="btn btn-block" type="button" title="10请求 · smoke.jsonl · ebpf/light">最小 eBPF 冒烟预设</button>
           </div>
-        </div>
-
-        <form id="run-form">
-          <div class="grid-3">
-            <label class="field-group">
-              <span class="field-label">推理模型路径 (model_path)</span>
-              <input id="model-path" class="glass-input" type="text" list="model-path-options" placeholder="未探测到本地模型，可手动输入目录或保留预设">
-              <datalist id="model-path-options"></datalist>
-            </label>
-            <label class="field-group">
-              <span class="field-label">测试负载文件 (workload_path)</span>
-              <select id="workload-path" class="glass-select"></select>
-            </label>
-            <label class="field-group">
-              <span class="field-label">GPU 淘汰算法</span>
-              <select id="gpu-policy" class="glass-select"></select>
-            </label>
-            <label class="field-group">
-              <span class="field-label">CPU 卸载策略</span>
-              <select id="policy" class="glass-select"></select>
-            </label>
-            <label class="field-group">
-              <span class="field-label">Trace 采集规格 (trace_profile)</span>
-              <select id="trace-profile" class="glass-select">
-                <option value="off">off（关闭采样）</option>
-                <option value="sampling" selected>sampling（GPU/主机/vLLM 采样）</option>
-                <option value="ebpf">ebpf（内核探针 + 采样）</option>
-              </select>
-            </label>
-            <label id="probe-set-row" class="field-group" hidden>
-              <span class="field-label">eBPF 探针组合</span>
-              <select id="probe-set" class="glass-select" aria-describedby="probe-hint">
-                <option value="full">全量 · 六类探针</option>
-                <option value="light">轻量 · 调度与 CPU 运行时间</option>
-                <option value="memory">内存 · 缺页、回收与规整</option>
-                <option value="sync">同步 · 调度、CPU 与 Futex</option>
-              </select>
-              <span id="probe-hint" class="section-sub" role="status"></span>
-            </label>
-            <label><input type="checkbox" id="batch-invariant" /> 确定性推理（需要 Linux C 工具链）</label>
-            <label class="field-group">
-              <span class="field-label">GPU KV Blocks</span>
-              <input id="gpu-kv-blocks" class="glass-input" type="number" value="64" min="1" max="100000">
-            </label>
-            <label class="field-group">
-              <span class="field-label">CPU KV Blocks (Swap 上限)</span>
-              <input id="cpu-kv-blocks" class="glass-input" type="number" value="0" min="0" max="100000">
-            </label>
-            <label class="field-group">
-              <span class="field-label">请求总数 (requests)</span>
-              <input id="requests" class="glass-input" type="number" value="6" min="1" max="10000">
-            </label>
-            <label class="field-group">
-              <span class="field-label">并发数 (concurrency)</span>
-              <input id="concurrency" class="glass-input" type="number" value="1" min="1" max="4">
-            </label>
-            <label class="field-group">
-              <span class="field-label">最大生成 Token (max_tokens)</span>
-              <input id="max-tokens" class="glass-input" type="number" value="32" min="1" max="512">
-            </label>
-            <label class="field-group">
-              <span class="field-label">最大上下文长度 (max_model_len)</span>
-              <input id="max-model-len" class="glass-input" type="number" value="1024" min="128" max="32768">
-            </label>
-            <label class="field-group">
-              <span class="field-label">最大并行序列 (max_num_seqs)</span>
-              <input id="max-num-seqs" class="glass-input" type="number" value="4" min="1" max="64">
-            </label>
-            <label class="field-group">
-              <span class="field-label">预热请求数 (warmup)</span>
-              <input id="warmup" class="glass-input" type="number" value="1" min="0" max="100">
-            </label>
-            <label class="field-group">
-              <span class="field-label">采样间隔 (sample_interval_ms)</span>
-              <input id="sample-interval-ms" class="glass-input" type="number" value="1000" min="250" max="10000">
-            </label>
-            <label class="field-group">
-              <span class="field-label">随机种子 (seed)</span>
-              <input id="seed" class="glass-input" type="number" value="42" min="0">
-            </label>
+          <div class="form-section">
+            <div class="form-section-title">本机探测状态</div>
+            <div class="env-status-list">
+              <span id="environment-meta" class="pill pill-neutral">环境探测中</span>
+              <span id="ebpf-meta" class="pill pill-neutral">eBPF 检查中</span>
+            </div>
           </div>
-
-          <div class="grid-3" style="margin-top: 12px;">
-            <label class="field-group">
-              <span class="field-label">TTFT P95 SLO 上限 (ms，留空不启用)</span>
-              <input id="slo-ttft-ms" class="glass-input" type="number" placeholder="例如 450" min="1">
-            </label>
-            <label class="field-group">
-              <span class="field-label">E2E P95 SLO 上限 (ms，留空不启用)</span>
-              <input id="slo-e2e-ms" class="glass-input" type="number" placeholder="例如 2200" min="1">
-            </label>
-            <label class="field-group">
-              <span class="field-label">TPOT P95 SLO 上限 (ms，留空不启用)</span>
-              <input id="slo-tpot-ms" class="glass-input" type="number" placeholder="例如 45" min="1">
-            </label>
-          </div>
-
-          <div class="topbar-actions" style="margin-top: 16px;">
-            <button id="start-button" class="btn btn-primary" type="submit">立即运行单次实验</button>
-            <button id="stop-button" class="btn btn-danger" type="button" disabled>停止当前实验</button>
-            <a class="btn" href="/monitor">返回监测主页</a>
-          </div>
-        </form>
-      </section>
+        </aside>
+      </div>
 
       <!-- 多次对照 / 长时间自动优化参数配置 -->
       <section id="batch-config-card" class="glass-card">
@@ -220,7 +270,7 @@
             <input id="batch-cpu-blocks" class="glass-input" type="number" value="72" min="1" max="100000">
           </label>
         </div>
-        <div id="opt-options-row" class="grid-4" style="margin-top: 12px;" hidden>
+        <div id="opt-options-row" class="grid-4 mt-3" hidden>
           <label class="field-group">
             <span class="field-label">闭环最大轮次 (max_rounds)</span>
             <input id="opt-max-rounds" class="glass-input" type="number" value="3" min="1" max="10">
@@ -247,7 +297,7 @@
             <input id="gpu-candidates" class="glass-input" type="text" autocomplete="off">
           </label>
         </div>
-        <div id="batch-result" class="glass-inset" style="margin-top: 12px; font-size: 12.5px;">批次预设：将在主页启动后按固定轮次或持续优化执行。</div>
+        <div id="batch-result" class="glass-inset mt-3 text-xs">批次预设：将在主页启动后按固定轮次或持续优化执行。</div>
       </section>
 
       <!-- 工作台内置折叠细节区（需时在工作台内打开，主页保持极简） -->
@@ -261,7 +311,7 @@
             <span class="section-sub">基于当前配置或最近一次运行，在线试算推荐候选策略与原因依据</span>
             <button id="evaluate-advice-btn" class="btn btn-sm" type="button">试算推荐策略</button>
           </div>
-          <div id="advice-preview" class="glass-inset" style="font-size: 13px;">点击“试算推荐策略”查看结构化建议…</div>
+          <div id="advice-preview" class="glass-inset text-sm">点击“试算推荐策略”查看结构化建议…</div>
         </div>
       </details>
 

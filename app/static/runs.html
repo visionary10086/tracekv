@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TraceKV — 运行记录与历史归档</title>
-  <link rel="stylesheet" href="/static/style.css?v=3">
+  <link rel="stylesheet" href="/static/style.css?v=4">
 </head>
 <body data-page="runs">
   <div class="app-shell">
@@ -19,15 +19,15 @@
 
       <nav class="nav-section" aria-label="主导航">
         <div class="nav-label">核心视图</div>
-        <a class="nav-link" href="/monitor">
+        <a class="nav-link" href="/monitor" title="实时监测" data-short="监测">
           <span>实时监测</span>
           <span class="nav-chip">主页</span>
         </a>
-        <a class="nav-link" href="/report">
+        <a class="nav-link" href="/report" title="趋势与报告" data-short="报告">
           <span>趋势与报告</span>
           <span class="nav-chip">曲线</span>
         </a>
-        <a class="nav-link" href="/runs" aria-current="page">
+        <a class="nav-link" href="/runs" aria-current="page" title="运行记录" data-short="归档">
           <span>运行记录</span>
           <span class="nav-chip">归档</span>
         </a>
@@ -40,11 +40,11 @@
 
       <nav class="nav-bottom" aria-label="配置与文档">
         <div class="nav-label">配置与接口</div>
-        <a class="nav-link" href="/experiments">
+        <a class="nav-link" href="/experiments" title="实验工作台" data-short="预设">
           <span>实验工作台</span>
           <span class="nav-chip">预设</span>
         </a>
-        <a class="nav-link" href="/docs" target="_blank" rel="noopener">
+        <a class="nav-link" href="/docs" target="_blank" rel="noopener" title="接口文档" data-short="API">
           <span>接口文档</span>
           <span class="nav-chip">API</span>
         </a>
@@ -62,19 +62,22 @@
           <p class="topbar-sub">专注检索历史运行配置、下载原始文件、复跑诊断与核查多轮对照批次；收益趋势请前往“趋势与报告”。</p>
         </div>
         <div class="topbar-actions">
-          <input id="run-search" class="glass-input" style="width: 220px;" type="search" placeholder="筛选 Run ID / 策略 / 负载…">
+          <span class="search-input-wrap w-280">
+            <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.3-4.3"></path></svg>
+            <input id="run-search" class="glass-input" type="search" placeholder="筛选 Run ID / 策略 / 负载…">
+          </span>
           <button id="refresh-runs-btn" class="btn btn-sm" type="button">刷新列表</button>
         </div>
       </header>
 
       <section class="runs-split">
         <!-- 左侧历史列表 -->
-        <aside class="glass-card">
+        <aside class="glass-card runs-list-card">
           <div class="section-head">
             <h2>历史运行</h2>
-            <span id="runs-count-pill" class="pill">0 条</span>
+            <span id="runs-count-pill" class="pill pill-neutral">0 条</span>
           </div>
-          <div id="run-list" class="history-list" style="max-height: 620px; overflow-y: auto;"></div>
+          <div id="run-list" class="history-list run-list-scroll"></div>
         </aside>
 
         <!-- 右侧详情与统一决策卡片 -->
@@ -90,11 +93,11 @@
             </div>
           </div>
 
-          <div id="detail" class="glass-inset" style="margin-bottom: 14px; font-size: 13px;">尚未选择运行记录。</div>
+          <div id="detail" class="glass-inset mb-3 text-sm">尚未选择运行记录。</div>
 
           <div id="decision-panel" class="decision-card"></div>
 
-          <details class="glass-collapse" style="margin-top: 14px;">
+          <details class="glass-collapse mt-4">
             <summary>
               <span>诊断明细与瓶颈证据（默认折叠）</span>
               <span class="pill">diagnosis</span>
@@ -104,25 +107,25 @@
             </div>
           </details>
 
-          <details class="glass-collapse" style="margin-top: 12px;">
+          <details class="glass-collapse mt-3">
             <summary>
               <span>遥测统计与原始产物文件（默认折叠）</span>
               <span class="pill">artifacts</span>
             </summary>
             <div class="collapse-body">
               <pre id="telemetry-detail" class="pre-box">等待加载…</pre>
-              <div id="artifacts" style="display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px;"></div>
+              <div id="artifacts" class="flex-wrap mt-3"></div>
             </div>
           </details>
 
-          <details class="glass-collapse" style="margin-top: 12px;">
+          <details class="glass-collapse mt-3">
             <summary>
               <span>对照实验批次列表（默认折叠）</span>
               <span class="pill">comparisons</span>
             </summary>
             <div class="collapse-body">
               <div id="comparison-list" class="history-list"></div>
-              <pre id="comparison-detail" class="pre-box" style="margin-top: 10px;">选择对照批次查看摘要…</pre>
+              <pre id="comparison-detail" class="pre-box mt-3">选择对照批次查看摘要…</pre>
             </div>
           </details>
         </section>
@@ -130,6 +133,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=3"></script>
+  <script src="/static/app.js?v=4"></script>
 </body>
 </html>
