@@ -45,10 +45,44 @@ def append_json(path, value):
         handle.write(json.dumps(value, ensure_ascii=False, allow_nan=False) + "\n")
 
 
-def load_jsonl(path):
+def load_jsonl(path, *, invalid_lines=None):
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows = []
+    for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            if invalid_lines is not None:
+                invalid_lines.append((path.name, lineno, str(exc)))
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+        elif invalid_lines is not None:
+            invalid_lines.append((path.name, lineno, "expected JSON object"))
+    return rows
+
+
+def _is_finite_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _merge_ebpf_section(items, sum_keys, max_keys):
+    dicts = [item for item in items if isinstance(item, dict)]
+    if not dicts:
+        return None
+    merged = dict(dicts[-1])
+    for key in sum_keys:
+        vals = [item[key] for item in dicts if key in item and _is_finite_number(item[key])]
+        if vals:
+            merged[key] = sum(vals)
+    for key in max_keys:
+        vals = [item[key] for item in dicts if key in item and _is_finite_number(item[key])]
+        if vals:
+            merged[key] = max(vals)
+    return merged
 
 
 def run_id(policy):
@@ -183,8 +217,9 @@ def analyze(out, monitoring_profile=None):
     manifest = json.loads((out / "manifest.json").read_text())
     telemetry = summarize_telemetry(out)
     write_json(out / "telemetry_summary.json", telemetry)
-    records = load_jsonl(out / "requests.jsonl")
-    samples = load_jsonl(out / "snapshots.jsonl")
+    corrupt_lines = []
+    records = load_jsonl(out / "requests.jsonl", invalid_lines=corrupt_lines)
+    samples = load_jsonl(out / "snapshots.jsonl", invalid_lines=corrupt_lines)
     started = manifest.get("measurement_started_at_utc")
     ended = manifest.get("measurement_finished_at_utc")
     duration = manifest.get("measurement_seconds", 0)
@@ -207,7 +242,7 @@ def analyze(out, monitoring_profile=None):
         width = manifest["config"]["sample_interval_ms"] / 1000
         for i in range(max(1, math.ceil((end_s - start_s) / width))):
             left, right = start_s + i * width, min(end_s, start_s + (i + 1) * width)
-            items = [s for s in samples if left <= epoch(s["timestamp"]) < right]
+            items = [s for s in samples if s.get("timestamp") and left <= epoch(s["timestamp"]) < right]
             row = {
                 "schema_version": "0.1", "run_id": manifest["run_id"],
                 "timestamp": datetime.fromtimestamp(right, timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -219,12 +254,14 @@ def analyze(out, monitoring_profile=None):
                 "kv": {"usage_ratio": None, "prefix_hit_ratio": None, "running_requests": None},
                 "sources": {"system": "unavailable", "gpu": "unavailable", "kv": "unavailable"},
                 "sample_count": len(items), "aggregation": "last gauge in window; KV interval retained separately",
-                "requests_started": sum(left <= epoch(r["started_at_utc"]) < right for r in records),
-                "requests_finished": sum(left <= epoch(r["finished_at_utc"]) < right for r in records),
+                "requests_started": sum(bool(r.get("started_at_utc")) and left <= epoch(r["started_at_utc"]) < right for r in records),
+                "requests_finished": sum(bool(r.get("finished_at_utc")) and left <= epoch(r["finished_at_utc"]) < right for r in records),
             }
             if items:
                 last = items[-1]
-                row["system"], row["gpu"], row["sources"] = last["system"], last["gpu"], last["sources"]
+                row["system"] = dict(last["system"])
+                row["gpu"] = dict(last["gpu"])
+                row["sources"] = dict(last["sources"])
                 row["kv"] = dict(last["kv"], prefix_hit_ratio=None)
                 row["kv_interval"] = {"ended_at_utc": last["timestamp"], "window_ms": last["window_ms"],
                                       "prefix_hit_ratio": last["kv"]["prefix_hit_ratio"]}
@@ -259,29 +296,60 @@ def analyze(out, monitoring_profile=None):
                 matched = [er for ew_s, ew_e, er in ebpf_windows if ew_s < rw_end and ew_e > rw_start]
                 if matched:
                     last_er = matched[-1]
-                    for section_key in ("sched", "memory_stalls", "synchronization"):
-                        if section_key in last_er:
-                            row[section_key] = last_er[section_key]
-                    if len(matched) > 1:
-                        sync_stalls = [m.get("synchronization", {}).get("blocked_stall_ms") for m in matched if isinstance(m.get("synchronization", {}).get("blocked_stall_ms"), (int, float))]
-                        if sync_stalls and "synchronization" in row:
-                            row["synchronization"] = dict(row["synchronization"], blocked_stall_ms=max(sync_stalls))
-                        p99s = [m.get("sched", {}).get("p99_us") for m in matched if isinstance(m.get("sched", {}).get("p99_us"), (int, float))]
-                        rws = [m.get("sched", {}).get("runwait_p99_us") for m in matched if isinstance(m.get("sched", {}).get("runwait_p99_us"), (int, float))]
-                        if "sched" in row:
-                            row["sched"] = dict(row["sched"], p99_us=max(p99s) if p99s else row["sched"].get("p99_us"), runwait_p99_us=max(rws) if rws else row["sched"].get("runwait_p99_us"))
+                    sched_merged = _merge_ebpf_section(
+                        [m.get("sched") for m in matched],
+                        ("event_count",),
+                        ("p50_us", "p95_us", "p99_us", "runwait_p99_us", "on_cpu_p99_us"),
+                    )
+                    if sched_merged is not None:
+                        baseline_merged = _merge_ebpf_section(
+                            [m.get("sched", {}).get("system_baseline") for m in matched if isinstance(m.get("sched"), dict)],
+                            ("event_count",),
+                            ("p50_us", "p95_us", "p99_us", "runwait_p99_us", "on_cpu_p99_us"),
+                        )
+                        if baseline_merged is not None:
+                            sched_merged["system_baseline"] = baseline_merged
+                        row["sched"] = sched_merged
+                    mem_merged = _merge_ebpf_section(
+                        [m.get("memory_stalls") for m in matched],
+                        ("minor_page_faults", "major_page_faults", "user_page_faults", "kernel_page_faults"),
+                        ("direct_reclaim_stall_ms", "compaction_stall_ms"),
+                    )
+                    if mem_merged is not None:
+                        row["memory_stalls"] = mem_merged
+                    sync_merged = _merge_ebpf_section(
+                        [m.get("synchronization") for m in matched],
+                        ("blocked_count", "idle_wait_count"),
+                        ("blocked_stall_ms", "blocked_p95_ms", "blocked_p99_us", "idle_wait_ms"),
+                    )
+                    if sync_merged is not None:
+                        row["synchronization"] = sync_merged
                     for sys_ext in ("direct_reclaim_stall_ms", "compaction_stall_ms", "page_faults"):
                         vals = [
                             m.get("system", {}).get(sys_ext)
                             for m in matched
-                            if sys_ext in (m.get("system") or {}) and m.get("system", {}).get(sys_ext) is not None
+                            if isinstance(m.get("system"), dict) and sys_ext in m["system"] and m["system"][sys_ext] is not None
                         ]
-                        num_vals = [v for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool)]
-                        if num_vals:
-                            row["system"][sys_ext] = max(num_vals)
-                        elif vals:
-                            row["system"][sys_ext] = vals[-1]
-                    if last_er.get("sources", {}).get("sched"):
+                        if not vals:
+                            continue
+                        if sys_ext == "page_faults":
+                            dict_vals = [v for v in vals if isinstance(v, dict)]
+                            if dict_vals:
+                                pf_merged = {}
+                                for d in dict_vals:
+                                    for k, v in d.items():
+                                        if _is_finite_number(v):
+                                            pf_merged[k] = pf_merged.get(k, 0) + v
+                                        elif k not in pf_merged:
+                                            pf_merged[k] = v
+                                row["system"][sys_ext] = pf_merged
+                                continue
+                            num_vals = [v for v in vals if _is_finite_number(v)]
+                            row["system"][sys_ext] = sum(num_vals) if num_vals else vals[-1]
+                        else:
+                            num_vals = [v for v in vals if _is_finite_number(v)]
+                            row["system"][sys_ext] = max(num_vals) if num_vals else vals[-1]
+                    if (last_er.get("sources") or {}).get("sched"):
                         row["sources"]["sched"] = last_er["sources"]["sched"]
         elif not aligned_rows and ebpf_aligned:
             aligned_rows = ebpf_aligned
@@ -301,9 +369,18 @@ def analyze(out, monitoring_profile=None):
     else:
         profile = manifest["config"].get("monitoring_profile", {})
     monitoring = evaluate_monitoring(
-        manifest, samples, load_jsonl(out / "kv_transfers.jsonl"),
-        load_jsonl(out / "kv_cpu_occupancy.jsonl"), records, profile,
+        manifest, samples, load_jsonl(out / "kv_transfers.jsonl", invalid_lines=corrupt_lines),
+        load_jsonl(out / "kv_cpu_occupancy.jsonl", invalid_lines=corrupt_lines), records, profile,
     )
+    if corrupt_lines:
+        by_file = {}
+        for filename, lineno, _ in corrupt_lines:
+            by_file.setdefault(filename, []).append(lineno)
+        detail = "；".join(
+            f"{name} 跳过 {len(nums)} 行（行号 {', '.join(map(str, nums[:5]))}{'...' if len(nums) > 5 else ''}）"
+            for name, nums in by_file.items()
+        )
+        limits.append(f"检测到损坏或截断的 JSONL 记录并已忽略：{detail}。")
     write_json(out / "kv_monitoring.json", monitoring)
     write_json(out / "next_detection.json", monitoring["next_detection"]["config"])
     from app.recommendations import assess

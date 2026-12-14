@@ -1279,6 +1279,9 @@ def build_run_report_view(
         "metric_changes": metrics,
         "urls": {
             "report_md": f"/api/v1/runs/{manifest['run_id']}/files/report.md",
+            "report_md_available": (folder / "report.md").is_file(),
+            "report_html": f"/api/v1/runs/{manifest['run_id']}/files/report.html",
+            "report_html_available": (folder / "report.html").is_file(),
             "decision_json": f"/api/v1/runs/{manifest['run_id']}/decision",
         },
     }
@@ -1331,6 +1334,20 @@ def build_comparison_report_view(
     total_members = len(manifest.get("members") or [])
     completed_members = sum(1 for m in manifest.get("members") or [] if m.get("status") == "completed")
     total_succ = sum(c.get("successful_requests") or 0 for c in cells.values())
+    per_run_requests = int(((manifest.get("config") or {}).get("base_config") or {}).get("requests") or 0)
+    if per_run_requests > 0:
+        total_planned = total_members * per_run_requests
+    else:
+        cell_planned = sum(
+            int((m.get("summary") or {}).get("requests") or 0)
+            for cell in cells.values()
+            for m in (cell.get("members") or [])
+        )
+        total_planned = (
+            cell_planned
+            or sum(int(c.get("recorded_requests_in_completed_rounds") or 0) for c in cells.values())
+            or total_succ
+        )
     diff_mode, active_diffs, metrics = _select_diffs_and_metrics(record)
     primary_cell = next((c for k, c in cells.items() if c.get("policy") == record.get("strategy_id")), None)
     stats = (primary_cell or {}).get("descriptive_statistics") or {}
@@ -1387,7 +1404,7 @@ def build_comparison_report_view(
             "gpu_kv_blocks": ((manifest.get("config") or {}).get("base_config") or {}).get("gpu_kv_blocks"),
             "cpu_kv_blocks": (manifest.get("config") or {}).get("cpu_kv_blocks"),
             "successful_requests": total_succ,
-            "planned_requests": total_members,
+            "planned_requests": total_planned,
             "completed_rounds": completed_members,
             "total_rounds": total_members,
             "ttft_p95_ms": _finite_number((stats.get("client_ttft_ms_p95") or {}).get("mean")),
@@ -1408,6 +1425,9 @@ def build_comparison_report_view(
         "metric_changes": metrics,
         "urls": {
             "report_md": f"/api/v1/comparisons/{cid}/files/report.md",
+            "report_md_available": (folder / "report.md").is_file(),
+            "report_html": f"/api/v1/comparisons/{cid}/files/report.html",
+            "report_html_available": (folder / "report.html").is_file(),
             "decision_json": f"/api/v1/comparisons/{cid}/decision",
         },
     }
@@ -1489,7 +1509,33 @@ def build_optimization_report_view(
             "next_action": "wait_completion",
         }
     else:
-        if opt_status_str != "completed" or (last_round and not last_round.get("evaluated", True)):
+        if last_round is None:
+            last_round_evaluated = True
+        elif "evaluated" in last_round:
+            last_round_evaluated = bool(last_round["evaluated"])
+        else:
+            interrupted_reasons = (
+                "experiment_budget_reached",
+                "time_budget_reached",
+                "user_cancelled",
+                "user_paused",
+            )
+            pairs = last_round.get("pairs")
+            pairs_incomplete = isinstance(pairs, list) and (
+                not pairs
+                or any(
+                    not isinstance(pair, dict)
+                    or not all(role in pair for role in (pair.get("order") or ("baseline", "candidate")))
+                    for pair in pairs
+                )
+            )
+            last_round_evaluated = (
+                last_round.get("reason") not in interrupted_reasons
+                and state.get("stop_reason") not in interrupted_reasons
+                and not pairs_incomplete
+                and (last_round.get("paired_ttft_p95_gain_pct") is not None or state.get("schema_version") == 1)
+            )
+        if opt_status_str != "completed" or (last_round and not last_round_evaluated):
             eval_st, dec_code, dec_label = "warning", "run_incomplete", state.get("stop_reason") or opt_status_str
         elif (last_round or {}).get("reason") == "output_mismatch":
             eval_st, dec_code, dec_label = "regression", "output_mismatch", "输出不一致，拒绝候选策略"
@@ -1535,6 +1581,7 @@ def build_optimization_report_view(
     progress = optimization_progress(state, active_run if is_running else None)
 
     best_cfg = state.get("best_config") or {}
+    opt_dir = hist_file.parent
     return {
         "kind": "optimization",
         "id": task_id,
@@ -1567,6 +1614,13 @@ def build_optimization_report_view(
         "loop_stages": loop_stages,
         "rounds": rounds,
         "best_config": best_cfg,
+        "urls": {
+            "report_md": f"/api/v1/optimizations/{task_id}/files/report.md",
+            "report_md_available": (opt_dir / "report.md").is_file(),
+            "report_html": f"/api/v1/optimizations/{task_id}/files/report.html",
+            "report_html_available": (opt_dir / "report.html").is_file(),
+            "decision_json": f"/api/v1/optimizations/{task_id}",
+        },
     }
 
 

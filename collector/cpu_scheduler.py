@@ -1355,7 +1355,7 @@ def run_collector(
         if source.startswith("#!"):
             source = source.partition("\n")[2]
         definitions = ("#define TRACEKV_LOCAL_PIDS 1" if local_ids else
-                       f"#define TARGET_TGID {int(target_pids[0])}")
+                       f"#define TARGET_TGID {int(target_pids[0])}\n#define EXCLUDE_TGID {os.getpid()}")
         cmd = [bt, *options, "-e", f"{definitions}\n{source}"]
 
     env = os.environ.copy()

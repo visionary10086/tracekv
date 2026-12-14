@@ -303,6 +303,75 @@ def process_oncpu_stream(
 # bpftrace subprocess runner
 # ---------------------------------------------------------------------------
 
+_WAIT_TIMEOUT = 30.0
+_SIGINT_GRACE = 10.0
+_TERM_TIMEOUT = 3.0
+
+
+def _terminate_process_group(
+    proc: subprocess.Popen,
+    *,
+    term_timeout: float = _TERM_TIMEOUT,
+) -> None:
+    """Terminate and reap a subprocess started in its own session/process group."""
+    pid = getattr(proc, "pid", None)
+    use_pg = False
+    pgid = None
+    if isinstance(pid, int):
+        try:
+            pgid = os.getpgid(pid)
+            use_pg = pgid != os.getpgid(0)
+        except (ProcessLookupError, PermissionError, OSError):
+            use_pg = False
+
+    def _signal(sig: signal.Signals) -> None:
+        if use_pg and pgid is not None:
+            try:
+                os.killpg(pgid, sig)
+                return
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            if sig == signal.SIGKILL:
+                proc.kill()
+            else:
+                proc.send_signal(sig)
+        except (ProcessLookupError, OSError):
+            pass
+
+    def _group_alive() -> bool:
+        if proc.poll() is None:
+            return True
+        if use_pg and pgid is not None:
+            try:
+                os.killpg(pgid, 0)
+                return True
+            except (ProcessLookupError, PermissionError, OSError):
+                return False
+        return False
+
+    _signal(signal.SIGTERM)
+    deadline = time.monotonic() + max(0.0, term_timeout)
+    while _group_alive() and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    if _group_alive():
+        _signal(signal.SIGKILL)
+        kill_deadline = time.monotonic() + 5.0
+        while _group_alive() and time.monotonic() < kill_deadline:
+            time.sleep(0.05)
+
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+
+
 def run_cpu_runtime_collector(
     run_id: str,
     duration_s: float = DEFAULT_COLLECTION_DURATION,
@@ -349,6 +418,9 @@ def run_cpu_runtime_collector(
 
     out_file = open(out_path, "w", encoding="utf-8") if out_path else None
     result: CpuRuntimeResult | None = None
+    proc: subprocess.Popen | None = None
+    stderr_thread: threading.Thread | None = None
+    stop_timer = threading.Event()
 
     try:
         proc = subprocess.Popen(
@@ -357,23 +429,38 @@ def run_cpu_runtime_collector(
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
+            start_new_session=True,
         )
 
         stderr_lines: list[str] = []
 
         def _drain_stderr():
-            for line in proc.stderr:
-                stderr_lines.append(line)
+            if proc.stderr is not None:
+                try:
+                    for line in proc.stderr:
+                        stderr_lines.append(line)
+                except Exception:
+                    pass
 
         stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
         stderr_thread.start()
 
         def _send_sigint():
-            time.sleep(duration_s)
+            if stop_timer.wait(timeout=duration_s):
+                return
+            if proc.poll() is not None:
+                return
             try:
-                proc.send_signal(signal.SIGINT)
-            except ProcessLookupError:
-                pass
+                os.killpg(proc.pid, signal.SIGINT)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    proc.send_signal(signal.SIGINT)
+                except (ProcessLookupError, OSError):
+                    pass
+            if stop_timer.wait(timeout=_SIGINT_GRACE):
+                return
+            if proc.returncode is None:
+                _terminate_process_group(proc, term_timeout=_TERM_TIMEOUT)
 
         timer = threading.Thread(target=_send_sigint, daemon=True)
         timer.start()
@@ -386,7 +473,7 @@ def run_cpu_runtime_collector(
             target_comm=target_comm,
         )
 
-        proc.wait(timeout=30)
+        proc.wait(timeout=_WAIT_TIMEOUT)
         stderr_thread.join(timeout=5)
         result.bpftrace_exit_code = proc.returncode
 
@@ -395,6 +482,18 @@ def run_cpu_runtime_collector(
             result = empty
         result.error = str(exc)
     finally:
+        stop_timer.set()
+        if proc is not None:
+            if proc.returncode is None:
+                _terminate_process_group(proc, term_timeout=_TERM_TIMEOUT)
+            if result is not None and result.bpftrace_exit_code is None:
+                result.bpftrace_exit_code = proc.returncode
+            if proc.stdout and not proc.stdout.closed:
+                proc.stdout.close()
+            if proc.stderr and not proc.stderr.closed:
+                proc.stderr.close()
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=2)
         if out_file:
             out_file.close()
 

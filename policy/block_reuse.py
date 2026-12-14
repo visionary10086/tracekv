@@ -5,24 +5,38 @@ from statistics import median
 
 
 def summarize(path, start, end, capacity, *, run_id=None):
-    result = {"status": "insufficient_data", "preferred": {}, "source": path.name}
-    if not start or not end or end <= start or not capacity or not path.is_file():
+    result = {"status": "insufficient_data", "preferred": {}, "source": path.name, "corrupt_lines": 0}
+    if start is None or end is None or end <= start or not capacity or capacity < 0 or not path.is_file():
         return result
     halves = [Counter(), Counter()]
     admitted, loaded, evicted = {}, {}, {}
-    admission_seq = completed = unused = returns = hot_returns = cpu_ns = evictions = 0
+    admission_seq = completed = unused = returns = hot_returns = cpu_ns = evictions = corrupt_lines = 0
     gaps, ages = [], []
     with path.open(encoding="utf-8") as stream:
         for line in stream:
-            row = json.loads(line)
-            if row.get("synthetic") or (run_id and row.get("run_id") != run_id):
+            if not line.strip():
                 continue
-            t = row["monotonic_ns"]
+            try:
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    raise TypeError("Event line must be a JSON object")
+                if row.get("synthetic") or (run_id and row.get("run_id") != run_id):
+                    continue
+                t = row["monotonic_ns"]
+                op = row["operation"]
+                keys = row["keys"]
+                if isinstance(t, bool) or not isinstance(t, (int, float)) or not isinstance(keys, list):
+                    raise TypeError("Invalid block reuse event fields")
+                mgr_cpu = row.get("manager_cpu_ns", 0)
+                if isinstance(mgr_cpu, bool) or not isinstance(mgr_cpu, (int, float)):
+                    raise TypeError("Invalid manager_cpu_ns")
+            except (json.JSONDecodeError, KeyError, TypeError):
+                corrupt_lines += 1
+                continue
             if not start <= t < end:
                 continue
-            op = row["operation"]
-            cpu_ns += row.get("manager_cpu_ns", 0)
-            for key in row["keys"]:
+            cpu_ns += mgr_cpu
+            for key in keys:
                 if op == "store" and key not in admitted:
                     admitted[key] = [admission_seq, 0]
                     admission_seq += 1
@@ -62,7 +76,8 @@ def summarize(path, start, end, capacity, *, run_id=None):
                   single_load_fraction=single, completed_residencies=completed,
                   unused_eviction_fraction=unused_share, observed_evictions=evictions,
                   post_eviction_misses=returns, repeatedly_loaded_then_missed=hot_returns,
-                  young_load_fraction=young, store_manager_cpu_fraction=cpu_ns / (end - start))
+                  young_load_fraction=young, store_manager_cpu_fraction=cpu_ns / (end - start),
+                  corrupt_lines=corrupt_lines)
     preferred = result["preferred"]
     if evictions and loads >= 16 and len(counts) >= 4:
         if 0 < len(hot) <= len(counts) / 4 and hot_share >= .5:

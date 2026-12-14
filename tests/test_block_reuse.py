@@ -79,3 +79,23 @@ class BlockReuseTests(unittest.TestCase):
         self.assertEqual(choice(), (None, "gpu_only_comparison_requires_restart"))
         analysis["diagnosis"] = {"cross_layer": {"findings": ["CPU contention"]}}
         self.assertEqual(choice(), (None, "repeat_with_host_contention_controlled"))
+
+    def test_summarize_skips_truncated_lines_and_accepts_zero_start(self):
+        keys = list("abcdefgh")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "kv_block_events.jsonl"
+            valid_events = [
+                {"operation": "store", "monotonic_ns": 0, "keys": keys},
+                {"operation": "reserve", "monotonic_ns": 20, "keys": keys},
+            ]
+            lines = [
+                *(json.dumps(ev) for ev in valid_events),
+                '{"operation": "load", "monotonic_ns": 30',
+                json.dumps({"operation": "load", "monotonic_ns": 40}),
+            ]
+            path.write_text("\n".join(lines), encoding="utf-8")
+            evidence = summarize(path, 0, 100, 16)
+        self.assertEqual(evidence["status"], "ranked")
+        self.assertEqual(evidence["completed_residencies"], 8)
+        self.assertEqual(evidence["preferred"], {"cpu_sieve": "evicted_without_load"})
+        self.assertEqual(evidence["corrupt_lines"], 2)

@@ -63,6 +63,7 @@ class EbpfEvent(Contract):
     request_id: Annotated[StrictStr, Field(max_length=200)] | None = None
     value: Count | None = None
     unit: Literal["ns"] = "ns"
+    ret: StrictInt | None = None
 
     @model_validator(mode="after")
     def duration(self):

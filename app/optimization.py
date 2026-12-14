@@ -5,7 +5,9 @@ import fcntl
 import hashlib
 import json
 import logging
+import os
 import random
+import signal
 import subprocess
 import sys
 import threading
@@ -125,13 +127,101 @@ class StopTask(Exception):
         self.status, self.reason = status, reason
 
 
+def _kill_process_group(proc, sig):
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int):
+        try:
+            pgid = os.getpgid(pid)
+            if pgid != os.getpgid(0):
+                os.killpg(pgid, sig)
+                return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        if sig == signal.SIGKILL:
+            proc.kill()
+        else:
+            proc.send_signal(sig)
+    except (ProcessLookupError, OSError):
+        pass
+
+
+def _terminate_run_proc(proc, out, *, timeout=45.0):
+    if proc is None:
+        return
+    if out is not None and out.is_dir():
+        try:
+            (out / "cancel.flag").touch()
+        except OSError:
+            pass
+    if proc.poll() is None and timeout > 0:
+        signaled = False
+        deadline = time.monotonic() + float(timeout)
+        while proc.poll() is None:
+            if not signaled:
+                ready = False
+                if out is not None:
+                    try:
+                        ready = bool(read_json(out / "manifest.json").get("runner_ready"))
+                    except (OSError, ValueError):
+                        ready = False
+                else:
+                    ready = True
+                if ready:
+                    token = identity(proc.pid) if isinstance(getattr(proc, "pid", None), int) else None
+                    try:
+                        if token:
+                            signal_verified(token)
+                        else:
+                            proc.send_signal(signal.SIGTERM)
+                    except (ProcessLookupError, OSError):
+                        pass
+                    signaled = True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if signaled:
+                try:
+                    proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    break
+            else:
+                time.sleep(min(0.05, remaining))
+    if proc.poll() is None:
+        if out is not None:
+            try:
+                manifest = read_json(out / "manifest.json")
+                server_pid = manifest.get("server_pid")
+                if server_pid and alive(manifest.get("server_identity")):
+                    pgid = os.getpgid(server_pid)
+                    if pgid != os.getpgid(0):
+                        os.killpg(pgid, signal.SIGKILL)
+                    else:
+                        os.kill(server_pid, signal.SIGKILL)
+            except (OSError, ValueError, ProcessLookupError):
+                pass
+        _kill_process_group(proc, signal.SIGKILL)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 class Controller:
-    def __init__(self, root, runner=None):
+    _CANCEL_WAIT_TIMEOUT = 45.0
+    _SHUTDOWN_WAIT_TIMEOUT = 5.0
+
+    def __init__(self, root, runner=None, on_finish=None):
         self.jobs = Jobs(root)
         self.runner = runner
+        self._on_finish = on_finish
         self.home = self.jobs.root / ".optimizations"
         self.thread = None
         self.live = None
+        self.active_proc = None
+        self.active_run_dir = None
+        self._shutdown = threading.Event()
+        self._state_lock = threading.Lock()
 
     def start(self, config, options, *, background=False):
         config = validate_config(config)
@@ -156,6 +246,7 @@ class Controller:
         return self._begin(background)
 
     def _begin(self, background):
+        self._shutdown.clear()
         if self.home.is_symlink():
             raise ValueError("Invalid optimization directory")
         self.home.mkdir(parents=True, exist_ok=True)
@@ -222,6 +313,8 @@ class Controller:
         write_json(self.path, self.state)
 
     def check(self, *, between_runs=True):
+        if self._shutdown.is_set():
+            raise StopTask("interrupted", "server_shutdown")
         if (self.path.parent / "cancel.flag").exists():
             raise StopTask("cancelled", "user_cancelled")
         if self.options.max_seconds and self.previous + time.monotonic() - self.started >= self.options.max_seconds:
@@ -229,34 +322,54 @@ class Controller:
         if between_runs and (self.path.parent / "pause.flag").exists():
             raise StopTask("paused", "user_paused")
 
+    def close(self, timeout=10.0):
+        self._shutdown.set()
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=timeout)
+        with self._state_lock:
+            proc = self.active_proc
+            run_dir = self.active_run_dir
+            live = self.live
+            self.live = None
+        if proc is not None and proc.poll() is None:
+            _terminate_run_proc(proc, run_dir, timeout=0.0)
+        if live is not None:
+            live.close(force=True, term_timeout=min(5.0, max(1.0, float(timeout))))
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=5.0)
+
     def _launch(self, out):
         if self.runner:
             self.runner(out)
             return
         if self.options.live:
             from tools.live_cache import LiveSession
-            if self.live is None:
-                self.live = LiveSession()
-            ack = self.live.measure(out, self.check)
+            with self._state_lock:
+                if self.live is None:
+                    self.live = LiveSession()
+                live = self.live
+            ack = live.measure(out, self.check)
             self.state["runs"][-1]["live_policy"] = ack
             return
         with (out / "logs/runner.log").open("a") as log:
             proc = subprocess.Popen([sys.executable, "-m", "tools.run_experiment", "--run-dir", str(out)],
                                     cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            with self._state_lock:
+                self.active_proc = proc
+                self.active_run_dir = out
             try:
                 while proc.poll() is None:
                     self.check(between_runs=False)
                     time.sleep(.25)
             except BaseException:
-                (out / "cancel.flag").touch()
-                token = identity(proc.pid)
-                if token and read_json(out / "manifest.json").get("runner_ready"):
-                    try:
-                        signal_verified(token)
-                    except ProcessLookupError:
-                        pass
-                proc.wait(timeout=45)
+                wait_timeout = self._SHUTDOWN_WAIT_TIMEOUT if self._shutdown.is_set() else self._CANCEL_WAIT_TIMEOUT
+                _terminate_run_proc(proc, out, timeout=wait_timeout)
                 raise
+            finally:
+                with self._state_lock:
+                    if self.active_proc is proc:
+                        self.active_proc = None
+                        self.active_run_dir = None
             if proc.returncode:
                 raise RuntimeError(f"Experiment {out.name} failed, see {out / 'logs/runner.log'}")
 
@@ -435,18 +548,27 @@ class Controller:
                     raise
                 logging.exception("Optimization failed")
             finally:
-                if self.live:
-                    self.live.close()
+                with self._state_lock:
+                    live = self.live
                     self.live = None
+                if live is not None:
+                    live.close(force=self._shutdown.is_set())
                 with locked(self.path.parent):
                     state = self.state
                     if (self.path.parent / "cancel.flag").exists():
                         state.update(status="cancelled", stop_reason="user_cancelled")
                     if state["rounds"] and state["rounds"][-1]["outcome"] == "running":
-                        state["rounds"][-1].update(outcome="paused" if state["status"] == "paused" else "rollback",
-                                                  reason=state["stop_reason"])
+                        state["rounds"][-1].update(
+                            outcome="paused" if state["status"] == "paused" else "rollback",
+                            reason=state["stop_reason"],
+                            evaluated=False,
+                        )
                     state["finished_at_utc"] = utc_now()
                     self.save()
                     optimization_report(self.path.parent, state)
         finally:
-            lease.close()
+            try:
+                if self._on_finish is not None:
+                    self._on_finish()
+            finally:
+                lease.close()

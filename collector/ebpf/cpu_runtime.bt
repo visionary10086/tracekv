@@ -39,6 +39,10 @@
 #define TARGET_TID 0
 #endif
 
+#ifndef EXCLUDE_TGID
+#define EXCLUDE_TGID 0
+#endif
+
 BEGIN
 {
     /* E0: emit clock anchor for monotonic→wall conversion in userspace */
@@ -64,11 +68,11 @@ BEGIN
  */
 tracepoint:sched:sched_switch
 {
-    /* Cut off tracer self-interference */
-    if (args.next_comm == "bpftrace" || args.next_comm == "python3" || args.next_comm == "python") {
+    /* Cut off tracer self-interference (never globally block python/vLLM) */
+    if (args.next_comm == "bpftrace" || args.prev_comm == "bpftrace") {
         return;
     }
-    if (args.prev_comm == "bpftrace" || args.prev_comm == "python3" || args.prev_comm == "python") {
+    if (EXCLUDE_TGID != 0 && (curtask->tgid == EXCLUDE_TGID || args.prev_pid == EXCLUDE_TGID || args.next_pid == EXCLUDE_TGID)) {
         return;
     }
 

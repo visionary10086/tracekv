@@ -19,10 +19,9 @@ def reconcile(stats, profile):
         # printf ring buffers remain lossless. Only flag counter_mismatch when
         # the negative gap exceeds a tight 1% / 5-event race tolerance.
         race_delta = 0
-        if not known:
-            status = "missing_counters"
-        elif any(stats.kernel_counts[k] < getattr(stats, v) for k, v in mapping.items()):
-            exceeded = False
+        group_lost = 0
+        exceeded = False
+        if known:
             for k, v in mapping.items():
                 p_val = getattr(stats, v)
                 k_val = stats.kernel_counts[k]
@@ -31,19 +30,19 @@ def reconcile(stats, profile):
                     race_delta += gap
                     if gap > max(5, int(p_val * 0.01)):
                         exceeded = True
-            if exceeded:
-                status = "counter_mismatch"
-            elif stats.parser_error_count:
-                status = "parse_errors"
-            elif kernel > parsed:
-                status = "loss"
-            else:
-                status = "ok"
+                elif k_val > p_val:
+                    group_lost += k_val - p_val
+        if not known:
+            status = "missing_counters"
+        elif exceeded:
+            status = "counter_mismatch"
         elif stats.parser_error_count:
             status = "parse_errors"
+        elif group_lost > 0:
+            status = "loss"
         else:
-            status = "loss" if kernel > parsed else "ok"
-        lost = max(0, kernel - parsed) if status in ("ok", "loss") else None
+            status = "ok"
+        lost = group_lost if status in ("ok", "loss") else None
         if lost is None:
             complete = False
         else:
@@ -51,7 +50,7 @@ def reconcile(stats, profile):
         if status != "ok":
             issues.append(f"{group}.{status}")
         entry = {"status": status, "kernel": kernel, "parsed": parsed, "lost": lost}
-        if race_delta and status == "ok":
+        if race_delta and status in ("ok", "loss"):
             entry["counter_race_delta"] = race_delta
         probes[group] = entry
     if stats.map_overflow_count:

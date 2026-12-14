@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TraceKV — 趋势曲线与报告</title>
-  <link rel="stylesheet" href="/static/style.css?v=12">
+  <link rel="stylesheet" href="/static/style.css?v=13">
 </head>
 <body data-page="report">
   <div class="app-shell">
@@ -78,6 +78,7 @@
           <div id="report-kind-switcher" class="segmented" role="group" aria-label="报告视角切换">
             <button class="seg-btn active" type="button" data-report-kind="run">单次报告</button>
             <button class="seg-btn" type="button" data-report-kind="comparison">对照批次</button>
+            <button class="seg-btn" type="button" data-report-kind="optimization">优化任务</button>
           </div>
         </div>
         <div class="toolbar-field toolbar-grow">
@@ -87,6 +88,9 @@
           </select>
           <select id="report-comparison" class="glass-select" aria-label="选择对照批次" hidden>
             <option value="">选择对照批次…</option>
+          </select>
+          <select id="report-optimization" class="glass-select" aria-label="选择优化任务" hidden>
+            <option value="">选择优化任务…</option>
           </select>
         </div>
         <div class="toolbar-field toolbar-grow-lg">
@@ -296,6 +300,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=15"></script>
+  <script src="/static/app.js?v=17"></script>
 </body>
 </html>

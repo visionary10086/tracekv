@@ -93,7 +93,7 @@ class ReplacementTests(unittest.TestCase):
         self.assertEqual(policies[0].victims(set(range(20)), 5), policies[1].victims(set(range(20)), 5))
         self.assertEqual(policies[0].victims({17}, 1), [17])
 
-    def test_lfu_batch_completion_ties_do_not_depend_on_set_iteration(self):
+    def test_lfu_batch_access_preserves_explicit_order_for_prefix_protection(self):
         results = []
         for keys in (["A", "B"], ["B", "A"]):
             policy = ReplacementPolicy("lfu")
@@ -101,7 +101,30 @@ class ReplacementTests(unittest.TestCase):
             policy.insert("B")
             policy.access(keys)
             results.append(policy.victims({"A", "B"}, 1))
-        self.assertEqual(results, [["A"], ["A"]])
+        # Later keys in access(keys) receive newer sequence numbers, so reversed(prefix) protects prefix roots.
+        self.assertEqual(results, [["A"], ["B"]])
+
+    def test_batch_access_protects_prefix_order_across_switched_lru_and_lru2(self):
+        prefix = ["k0", "k1", "k2"]
+        for algorithm in ("lru", "lfu"):
+            with self.subTest(algorithm=algorithm):
+                policy = ReplacementPolicy(algorithm)
+                for key in prefix:
+                    policy.insert(key)
+                policy.access(reversed(prefix))
+                self.assertLess(policy.entries["k2"].last_access, policy.entries["k1"].last_access)
+                self.assertLess(policy.entries["k1"].last_access, policy.entries["k0"].last_access)
+                self.assertEqual(policy.victims(set(prefix), 1), ["k2"])
+                self.assertEqual(policy.switched("lru").victims(set(prefix), 1), ["k2"])
+
+        lru2 = ReplacementPolicy("lru2")
+        for key in prefix:
+            lru2.insert(key)
+        lru2.access(reversed(prefix))
+        lru2.access(reversed(prefix))
+        self.assertLess(lru2.entries["k2"].previous_access, lru2.entries["k1"].previous_access)
+        self.assertLess(lru2.entries["k1"].previous_access, lru2.entries["k0"].previous_access)
+        self.assertEqual(lru2.victims(set(prefix), 1), ["k2"])
 
 class DetectorTests(unittest.TestCase):
     def rule(self, algorithm, **kwargs):
