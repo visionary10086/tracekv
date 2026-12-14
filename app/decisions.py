@@ -1189,6 +1189,7 @@ def build_run_report_view(
         "attaching": "正在启动内核探针…",
         "measuring": f"采集中 {recorded_reqs}/{planned_reqs}",
         "stopping": "停止并保存数据…",
+        "analyzing": "正在分析数据并生成报告…",
         "finished": "实验已结束",
     }
     collect_channels = _build_collect_channels(
@@ -1201,11 +1202,13 @@ def build_run_report_view(
         collect_channels["kv"]["label"] = "llama.cpp /metrics"
     if status == "running":
         is_measuring = phase == "measuring"
-        is_stopping = phase == "stopping"
+        is_stopping = phase in ("stopping", "analyzing")
         loop_stages = {
             "collect": {
-                "status": "off" if trace_profile == "off" else ("running" if is_measuring else "pending"),
-                "note": f"实时采集 ({trace_profile})" if is_measuring else f"等待测量 ({trace_profile})",
+                "status": _collection_status(collect_channels) if is_stopping else (
+                    "off" if trace_profile == "off" else ("running" if is_measuring else "pending")),
+                "note": f"采集结束 ({trace_profile})" if is_stopping else (
+                    f"实时采集 ({trace_profile})" if is_measuring else f"等待测量 ({trace_profile})"),
                 "channels": collect_channels,
             },
             "diagnose": {"status": "running" if is_stopping else "pending", "note": "跨层诊断中…" if is_stopping else "实验结束后诊断"},

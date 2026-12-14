@@ -3120,8 +3120,13 @@
     if (mode === "gpu_multi" || mode === "adaptive_multi") {
       search.gpu_policies = qs("#gpu-candidates").value.split(",").map((name) => name.trim()).filter(Boolean);
       if (!search.gpu_policies.length) throw new Error("请填写 GPU 候选算法");
-      search.policies = mode === "gpu_multi" ? [] :
-        Array.from(qs("#policy").options, (option) => option.value).filter((name) => name.startsWith("cpu_"));
+    }
+    if (mode === "gpu_multi") {
+      search.policies = [];
+    } else if (mode === "adaptive_multi" || mode === "live_multi") {
+      const selected = qs("#cpu-candidates").value.split(",").map(name => name.trim()).filter(Boolean);
+      search.policies = selected.length ? selected :
+        Array.from(qs("#policy").options, option => option.value).filter(name => name.startsWith("cpu_"));
     }
     const budgets = String(qs("#opt-budgets")?.value || "72,96")
       .split(",")
@@ -3129,7 +3134,7 @@
       .filter((n) => Number.isFinite(n) && n >= 1);
     return {
       max_rounds: Number(qs("#opt-max-rounds")?.value || 3),
-      repetitions: Math.max(3, Number(qs("#batch-repetitions")?.value || 3)),
+      repetitions: Number(qs("#opt-repetitions").value || 3),
       budgets: budgets.length ? budgets : [72, 96],
       threshold: Number(qs("#opt-threshold")?.value ?? 5),
       live: mode === "live_multi",
@@ -3170,7 +3175,7 @@
           ? "立即启动批次对照"
           : "立即运行单次实验";
     }
-    for (const id of ["#batch-policies", "#batch-traces", "#batch-cpu-blocks"]) {
+    for (const id of ["#batch-policies", "#batch-traces", "#batch-cpu-blocks", "#batch-repetitions"]) {
       const labelEl = qs(id)?.closest("label");
       if (labelEl) labelEl.hidden = mode === "long_auto_loop";
     }
@@ -3274,6 +3279,10 @@
     else if (cc.cpu_kv_blocks != null) setVal("#batch-cpu-blocks", cc.cpu_kv_blocks);
 
     const opt = preset.optimization_options || {};
+    if (preset.optimization_options) {
+      setVal("#opt-repetitions", opt.repetitions ?? Math.max(3, cc.repetitions ?? 3));
+      qs("#cpu-candidates").value = (opt.policies || []).join(",");
+    }
     if (opt.max_rounds != null) setVal("#opt-max-rounds", opt.max_rounds);
     if (Array.isArray(opt.budgets)) setVal("#opt-budgets", opt.budgets.join(","));
     if (opt.threshold != null) setVal("#opt-threshold", opt.threshold);
@@ -3524,6 +3533,7 @@
       if (!stratEl || !budgetsEl) return;
       const mode = stratEl.value;
       if (gpuRow) gpuRow.hidden = !["gpu_multi", "adaptive_multi"].includes(mode);
+      qs("#cpu-candidates-row").hidden = !["live_multi", "adaptive_multi"].includes(mode);
       const disabled = ["gpu_multi", "live_multi"].includes(mode);
       budgetsEl.disabled = disabled;
       const help = qs("#opt-budgets-help");
@@ -3555,8 +3565,7 @@
           requests: 100, concurrency: 1, max_tokens: 4, max_model_len: 512, max_num_seqs: 1,
           warmup: 1, seed: 42, trace_profile: "sampling", sample_interval_ms: 250, batch_invariant: false,
         },
-        comparison_config: { repetitions: 3 },
-        optimization_options: { strategy: "adaptive_multi", gpu_policies: ["gpu_lru", "gpu_lfu"],
+        optimization_options: { strategy: "adaptive_multi", repetitions: 3, gpu_policies: ["gpu_lru", "gpu_lfu"],
           policies: ["cpu_lru"], max_rounds: 2, threshold: 5, budgets: [72] },
       });
       syncCpuBlocksState(false);
@@ -3657,7 +3666,8 @@
           return;
         }
         const done = manifest.recorded_requests || 0;
-        const progress = manifest.phase === "measuring" ? done + "/" + manifest.config.requests : "正在准备模型和负载";
+        const progress = manifest.phase === "analyzing" ? "正在分析数据并生成报告" :
+          manifest.phase === "measuring" ? done + "/" + manifest.config.requests : "正在准备模型和负载";
         setText("#status-line", progress + " · " + id);
       } catch {
         setText("#status-line", "暂时无法获取进度，正在重试…");

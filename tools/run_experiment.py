@@ -214,9 +214,10 @@ def stop_server(server):
     server.wait(timeout=5)
 
 
-def analyze(out, monitoring_profile=None):
+def analyze(out, monitoring_profile=None, *, manifest=None):
     from app.integrations import summarize as summarize_telemetry
-    manifest = json.loads((out / "manifest.json").read_text())
+    if manifest is None:
+        manifest = json.loads((out / "manifest.json").read_text())
     telemetry = summarize_telemetry(out)
     write_json(out / "telemetry_summary.json", telemetry)
     corrupt_lines = []
@@ -392,7 +393,7 @@ def analyze(out, monitoring_profile=None):
                 "gpu_cache": manifest.get("gpu_cache"),
                 "block_reuse": summarize_block_reuse(out / "kv_block_events.jsonl",
                     manifest.get("measurement_start_ns"), manifest.get("measurement_end_ns"),
-                    manifest["config"].get("cpu_kv_blocks")),
+                    manifest["config"].get("cpu_kv_blocks"), run_id=manifest["run_id"]),
                 "summary": summary, "source_status": manifest.get("sources", {}),
                 "limitations": limits, "error": manifest.get("error"),
                 "telemetry": telemetry, "telemetry_revision": telemetry["revision"], "slo": slo,
@@ -796,16 +797,19 @@ def execute(out, cfg, live=None):
         manifest["recorded_requests"] = len(records)
         manifest["finished_at_utc"] = utc_now()
         manifest["phase"] = "finished"
-        write_json(out / "manifest.json", manifest)
         try:
-            analyze(out)
+            # Reports need the final outcome. Publish it only after all artifacts exist.
+            write_json(out / "manifest.json", dict(manifest, status="running", phase="analyzing", finished_at_utc=None))
+            analyze(out, manifest=manifest)
         except Exception as exc:
             manifest.update(status="failed", error=f"Analysis failed: {exc}")
-            write_json(out / "manifest.json", manifest)
             raise
         finally:
-            gpu_lease.release()
-            lease.release()
+            try:
+                write_json(out / "manifest.json", manifest)
+            finally:
+                gpu_lease.release()
+                lease.release()
     return 0 if manifest["status"] == "completed" else 2
 
 

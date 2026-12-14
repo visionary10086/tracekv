@@ -277,6 +277,10 @@
             </label>
             <div id="opt-options-row" hidden>
               <label class="field-group">
+                <span class="field-label">每轮配对次数</span>
+                <input id="opt-repetitions" class="glass-input num" type="number" value="3" min="3" max="10">
+              </label>
+              <label class="field-group">
                 <span class="field-label">闭环最大轮次 (max_rounds)</span>
                 <input id="opt-max-rounds" class="glass-input num" type="number" value="3" min="1" max="10">
               </label>
@@ -292,6 +296,10 @@
                   <option value="gpu_multi">只比较 GPU 算法</option>
                   <option value="adaptive_multi">先比较 GPU，再优化 CPU</option>
                 </select>
+              </label>
+              <label class="field-group span-2" id="cpu-candidates-row" hidden>
+                <span class="field-label">CPU 候选策略（逗号分隔）</span>
+                <input id="cpu-candidates" class="glass-input" type="text" placeholder="留空使用全部 CPU 策略" autocomplete="off">
               </label>
               <label class="field-group span-2" id="gpu-candidates-row" hidden>
                 <span class="field-label">GPU 候选顺序（逗号分隔）</span>
@@ -357,6 +365,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=17"></script>
+  <script src="/static/app.js?v=18"></script>
 </body>
 </html>

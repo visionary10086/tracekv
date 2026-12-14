@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import signal
@@ -288,15 +289,33 @@ class Controller:
             raise ValueError("This history is viewable but has no compatible recovery checkpoint")
         if state["status"] not in ("paused", "interrupted", "failed"):
             raise RuntimeError("Only paused, failed or interrupted tasks can resume")
-        state["best_config"] = validate_config(state["best_config"])
+        elapsed = state.get("elapsed_seconds")
+        if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed < 0:
+            raise ValueError("Invalid checkpoint elapsed_seconds")
+        if not isinstance(state.get("options"), dict):
+            raise ValueError("Missing or invalid checkpoint options")
+        state["best_config"] = validate_config(state.get("best_config"))
         state["options"].setdefault("gpu_policies", [])
-        for step in state["rounds"]:
+        for index, step in enumerate(state["rounds"], 1):
+            if (not isinstance(step, dict) or step.get("round") != index
+                    or not isinstance(step.get("pairs"), list) or not step["pairs"]):
+                raise ValueError(f"Invalid checkpoint round {index}")
             for role in ("baseline_config", "candidate_config"):
+                if not isinstance(step.get(role), dict):
+                    raise ValueError(f"Missing {role} in round {index}")
                 step[role].setdefault("gpu_policy", "gpu_lru")
+            for repeat, pair in enumerate(step["pairs"], 1):
+                if (not isinstance(pair, dict) or pair.get("repeat") != repeat
+                        or pair.get("order") not in (["baseline", "candidate"], ["candidate", "baseline"])):
+                    raise ValueError(f"Invalid pair {repeat} in round {index}")
         for run in state["runs"]:
+            if (not isinstance(run, dict) or not isinstance(run.get("run_id"), str)
+                    or not {"role", "round", "repeat"} <= run.keys()
+                    or not isinstance(run.get("checksums", {}), dict)):
+                raise ValueError("Invalid checkpoint run or checksums")
             folder = self.jobs.resolve(run["run_id"])
             meta = read_json(folder / "manifest.json")
-            if meta.get("optimization_id") != state["optimization_id"] or meta.get("run_id") != folder.name:
+            if not isinstance(meta, dict) or meta.get("optimization_id") != state["optimization_id"] or meta.get("run_id") != folder.name:
                 raise ValueError("Member identity mismatch")
             if alive(meta.get("runner_identity")) or alive(meta.get("server_identity")):
                 raise RuntimeError("A previous member process is still active")
