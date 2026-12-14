@@ -4,6 +4,20 @@
 
 面向 Linux 上的大模型推理，建立从请求到系统指标、KV 缓存事件和性能报告的可复现实验链路。仓库提供 vLLM 小模型基线和 CPU LRU 缓存对照工具，可保存逐请求、指标和迁移任务记录。
 
+## 自优化演示
+
+打开 [离线实测回放](app/static/demo.html)，或在服务主页点「实测回放」进入 `/demo`。可自动播放，也可用左右方向键分步讲解。页面内含数据，无需联网或启动 GPU。
+
+1. **监测与选型**。第一组 GPU 基线窗口有 86 次用例重访，本地命中率 9.2%。按当前规则试算，首选 CPU LRU。
+2. **对照与评估**。切换吞吐量和首 token P95。三组共 600 个请求成功，300 对短输出一致。吞吐都提高了，首 token P95 却分别增加 11.63%、13.59%、29.04%。采纳要求每组首 token P95 改善率都严格超过 5%，本例保留 GPU LRU。
+3. **现场验证**。在实验工作台选 Qwen3-8B-AWQ，点「加载 Qwen3 8GB 自动优化预设」，核对并启动。默认上下文 512、GPU 33 块、CPU 候选预算 72 块、并发 1、每次 100 个请求、最多生成 4 token。主页显示当前轮，报告页保留各轮选型和逐组核对。现场选型会随监测变化。加载预设不会修改已保存的主页配置。
+
+回放将 2026-12-14 的六次独立运行按相邻时间配对，用当前窗口试算及成对评估函数复盘。它没有在后台执行新的闭环，也不能推断长输出一致性。保留本机原始归档时，可以在项目根目录用 TraceKV 的 Linux 环境重新导出。
+
+```bash
+python -m tools.export_demo work/offload-check-1214/after app/static/demo.html
+```
+
 ## 当前实测
 
 - 环境：WSL 2 Ubuntu 24.04、RTX 5070 Laptop GPU、vLLM 0.11.2、PyTorch 2.9.0+cu128。
@@ -21,16 +35,18 @@ Gemma 4 E4B GGUF 使用本地 llama.cpp b12359。若安装位置不同，将 `TR
 
 把 [Qwen3-8B-AWQ](https://huggingface.co/Qwen/Qwen3-8B-AWQ/tree/4da05a8edb55c6046cce958586c33b61da07bb79) 的完整目录放在 `/opt/tracekv/models/Qwen3-8B-AWQ`。工作台选择该模型，点击「加载 Qwen3 8GB 自动优化预设」，再启动对照。预设使用单并发、512 上下文、每次 100 个正式请求、每个请求最多 4 个生成 token，适合检查缓存行为和首 token 延迟。它不衡量长回答质量。原有主页预设需主动保存才会更改。
 
-默认从 GPU-LRU 开始，第一轮比较 GPU-LFU，第二轮由优化器根据监测结果选择 CPU 候选。每轮做三组配对，最多启动 13 次模型。通过 CLI 复现实验可使用
+预设从 GPU-LRU 开始。选择「按监测结果选择 GPU / CPU 算法」后，控制器每轮使用当前基线最近 60 秒的连续采样，与「试算推荐策略」使用同一套规则。候选列表限定可执行的范围。每轮做三组配对，最多启动 13 次模型。通过 CLI 复现实验可使用
 
 ```bash
 /opt/tracekv/venv/bin/python -m tools.optimize --config configs/qwen3-8b-awq.json \
-  --strategy adaptive_multi --gpu-policies gpu_lru gpu_lfu \
+  --strategy adaptive_multi --window-seconds 60 --gpu-policies gpu_lru gpu_lfu gpu_clock gpu_slru \
   --policies cpu_lru cpu_fifo cpu_lfu cpu_clock cpu_sieve cpu_random cpu_lru2 \
   --cpu-budgets 72 --max-rounds 2 --repetitions 3 --max-seconds 2400
 ```
 
-单 GPU 下，这个模型的 FP16 KV 每块占 2.25 MiB，33 块包含一个保留块，可容纳 512 个 token。启动器显式设置 KV 字节数，另需为权重和运行时留出显存。其他模型沿用原启动参数。工作区有未提交改动、同一请求的输出不一致或样本不够时，优化器不会采纳候选。只想验证 CPU 热切换时可用 `configs/qwen3-8b-awq-live.json` 配合 `--strategy adaptive_multi --live`。如果监测要求切换到纯 GPU，热切换模式会提前结束。
+单 GPU 下，这个模型的 FP16 KV 每块占 2.25 MiB，33 块包含一个保留块，可容纳 512 个 token。启动器显式设置 KV 字节数，另需为权重和运行时留出显存。其他模型沿用原启动参数。工作区有未提交改动、同一请求的输出不一致或样本不够时，优化器不会采纳候选。只想验证 CPU 热切换时可用 `configs/qwen3-8b-awq-live.json` 配合 `--strategy adaptive_multi --live`。
+
+试算后可将窗口和 CPU 预算带入自动优化，模型、负载和基线仍取自当前表单。启动后重新测量，采纳后分析胜出的候选，回退后分析本轮最后一组基线。普通多策略模式使用采样或 eBPF，缺少连续有效采样时停止。查看报告的「监测选型依据」可核对首选、实际候选及跳过原因。单个回载耗时告警不能证明关闭卸载更快，控制器还会核对总命中率和块复用。热切换固定 CPU 容量，跳过需要重启的建议，内存充足时可继续验证有证据的 CPU 替代算法。
 
 ## Linux 可视化监测平台
 
@@ -108,7 +124,7 @@ sudo sh collector/ebpf/install.sh
 | 至少观察到 8 个完整的块驻留周期，其中至少 75% 的块从写入到淘汰都没被回读 | SIEVE |
 | 样本足够，但没有出现上述规律 | Random，作为对照 |
 
-监测建议关闭卸载时，普通优化任务会在相同 GPU 预算下自动安排 GPU-only 对照。已测试过该配置时，控制器继续检查允许的 CPU 候选。热切换任务固定使用同一个 CPU 缓存服务，遇到这项建议时会保存停止原因 `gpu_only_comparison_requires_restart`。主机内存不足会阻止新的 CPU 候选，跨层干扰会暂停选型。样本不足或读取旧实验时保留配置中的试验顺序。候选仍需通过重复对照才能成为最佳配置。
+单项监测规则的建议保留在原始报告中。多策略控制器结合窗口内总命中率和回载成本决定是否对照 GPU-only。热切换无法执行 GPU-only 且没有其他安全可用的候选时，停止原因为 `gpu_only_comparison_requires_restart`。主机内存不足会阻止新的 CPU 候选，严重跨层干扰会暂停选型。候选仍需通过重复对照才能成为最佳配置。
 
 也可在实验工作台选 CPU 缓存策略和正数块预算，再选“CPU 算法热切换”。每次连续运行只加载一次模型。初始策略为基线，控制器在请求窗口之间等待迁移结束，切换淘汰算法并核对引擎返回的版本。LRU-2 优先淘汰未被重复加载的块，其余按倒数第二次加载的先后排序。
 

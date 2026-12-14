@@ -118,6 +118,11 @@ def optimization_report(folder, state):
              f"- 接受门槛为每组成对实验首 token P95 改善超过 {state.get('minimum_ttft_gain_pct', '—')}%。"]
     if (state.get("options") or {}).get("live"):
         lines += ["- 热切换模式共用已预热的缓存，前一窗口可能影响下一窗口。结果仅适用于本次连续负载。"]
+    last = state.get("last_window") or {}
+    if last:
+        lines.append(f"- 最后窗口 {last.get('source_run_id')} · {last.get('reason')}")
+        for item in last.get("skipped", []):
+            lines.append(f"- 未执行 {item['id']}（{item['skip']}）")
     bars = []
     for step in state.get("rounds") or []:
         if not isinstance(step, dict):
@@ -126,7 +131,10 @@ def optimization_report(folder, state):
         reason = str(step.get("candidate_reason") or "")
         has_caveat = reason.endswith(":with_diagnostic_caveat")
         base_reason = reason.removesuffix(":with_diagnostic_caveat")
-        if base_reason == "compare_gpu_eviction_at_fixed_capacity":
+        selection = step.get("selection") or {}
+        if selection:
+            reason = selection["reason"]
+        elif base_reason == "compare_gpu_eviction_at_fixed_capacity":
             base_gpu = (step.get("baseline_config") or {}).get("gpu_policy", "gpu_lru")
             cand_gpu = (step.get("candidate_config") or {}).get("gpu_policy", "gpu_lru")
             reason = f"固定容量与 CPU 配置，对照 GPU 淘汰算法 {base_gpu} → {cand_gpu}"
@@ -141,8 +149,15 @@ def optimization_report(folder, state):
             "，配对 TTFT P95 改善 " + ", ".join(f"{g:+.2f}%" if _is_finite_number(g) else str(g) for g in gains)
             if gains else ""
         )
-        lines += ["", f"## 第 {step.get('round', '—')} 轮", "", f"- 建议来源 {step.get('source_run_id', '—')}",
-                  f"- 尝试原因 {reason}", "- 配置变更 " + json.dumps(step.get("config_diff", {}), ensure_ascii=False),
+        lines += ["", f"## 第 {step.get('round', '—')} 轮", "", f"- 建议来源 {step.get('source_run_id', '—')}"]
+        if selection:
+            lines.append(f"- 回看 {selection['window_seconds']} 秒，连续采样 {selection['samples']} 次，"
+                         f"试算首选 {(selection.get('preview') or {}).get('id', '无')}，实际对照 {selection['selected']['id']}")
+            if selection.get("cost_warning"):
+                lines.append("- " + selection["cost_warning"])
+            for item in selection["skipped"]:
+                lines.append(f"- 跳过 {item['id']}（{item['skip']}）")
+        lines += [f"- 尝试原因 {reason}", "- 配置变更 " + json.dumps(step.get("config_diff", {}), ensure_ascii=False),
                   f"- 结论 {step.get('outcome', '—')}，依据 {step.get('reason', '等待实验完成')}，遥测置信度 {tc}{gain_str}",
                   "| 重复 | 角色 | run_id | GPU 算法 | 命中块次 | 淘汰块次 | TTFT P95 ms | 输出吞吐 token/s | 与同组基线输出一致 | SLO 达标吞吐 req/s | 可用主机内存最低 MB |",
                   "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]

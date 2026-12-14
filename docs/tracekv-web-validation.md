@@ -102,15 +102,16 @@ systemctl --user restart tracekv-web-8010.service
 
 | 自动搜索策略 | 适用场景 | 需要留意 |
 | --- | --- | --- |
-| 只比较 GPU 算法 | 验证 GPU-LRU、GPU-LFU、GPU-CLOCK、GPU-SLRU | 候选顺序填 `gpu_lru,gpu_lfu,gpu_clock,gpu_slru`，保持 GPU 容量固定 |
-| 先比较 GPU，再优化 CPU | 验证分阶段选型 | 可将最大轮次调到 6，CPU 预算填 `72,96`。候选由监测结果和剩余预算决定 |
+| 只比较 GPU 算法 | 验证按访问特征选择 GPU 淘汰算法 | 候选范围填 `gpu_lru,gpu_lfu,gpu_clock,gpu_slru`，保持 GPU 容量固定 |
+| 按监测结果选择 GPU / CPU 算法 | 验证试算和闭环使用同一套规则 | 初次可用 60 秒、2 轮、CPU 预算 72。按证据挑选候选，可能提前停止 |
 | CPU 算法热切换 | 验证模型常驻期间切换 CPU 淘汰策略 | 先将 CPU 卸载改为 CPU LRU，CPU 块数填 72。只允许切换 CPU 算法 |
 
 **先确认触发了淘汰。** 查看 `analysis.json` 中的 `gpu_cache.evicted_blocks` 和 `gpu_policy`。如果两边都没有淘汰，无法展示淘汰算法差异。仓库的 [GPU 压力配置](../configs/gpu-optimization.json) 同时使用 33 个 GPU 块和 512 的模型长度。在实验页使用 GPU 压力预设，核对模型长度为 512、GPU 块数为 33。
 
 监测主页可 **暂停闭环**、**继续上次闭环** 或 **停止任务**。暂停在当前子实验结束后保存检查点。查看 [优化任务列表](http://localhost:8010/api/v1/optimizations)，按任务编号找到结果目录中的 `.optimizations/<optimization_id>/history.json`。
 
-- 查看 `initial`、`rounds[].candidate_reason` 和 `config_diff`，确认为什么选择该候选。
+- 在「策略预评估与推荐配置试算」选择已完成的基线。点击「将本次窗口和预算用于自动优化」后确认模型、负载、基线和候选范围，再启动闭环。新测窗口与历史数据可能不同。
+- 查看报告中的「监测选型依据」或 `rounds[].selection`。使用同一 `source_run_id` 和回看时长重新试算，核对 `preview`、`selected` 和 `skipped`。若没有可执行的候选，查看 `last_window`。
 - 查看 `pairs`、`paired_ttft_p95_gain_pct` 和 `outcome`。默认评价器要求至少 3 组有效配对，每组 TTFT P95 改善都要严格超过设定阈值，还要满足输出一致、身份、内存和已启用的 SLO 约束。
 - 查看 `best_config` 和 `stop_reason`。只有 `accept` 更新最佳配置。`rollback` 保留原配置，`inconclusive` 说明证据不足。初始采集证据不足时也可能直接结束，轮数为零。
 - 固定对照的主要观察量是 E2E P95，自循环的采纳依据是配对 TTFT P95。报告中应分别标明。

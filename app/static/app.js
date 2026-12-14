@@ -15,7 +15,6 @@
     selectedComparisonId: "",
     selectedOptimizationId: "",
     activeJob: null,
-    wasRunning: false,
     timelineCursor: null,
     trendData: null,
     trendPoints: [],
@@ -228,7 +227,8 @@
     const opt = preset.optimization_options || {};
     if (isGguf(rc.model_path)) return rc.model_path.split("/").pop() + " · llama.cpp · " + rc.requests + " req";
     if (preset.mode === "long_auto_loop") {
-      const scope = opt.gpu_policies?.length && !opt.policies?.length ? "GPU 算法对照" : opt.strategy || "adaptive_lru";
+      const scope = opt.gpu_policies?.length && !opt.policies?.length ? "GPU 算法对照" :
+        opt.strategy === "adaptive_multi" ? (opt.live ? "CPU 热切换" : "监测选型") : opt.strategy || "adaptive_lru";
       return `${scope} · ${cacheLabel(rc)} · 最多 ${opt.max_rounds || 3} 轮 · ${rc.requests || 6} req`;
     }
     if (preset.mode === "fixed_comparison") {
@@ -243,7 +243,7 @@
     const c = String(code || "").toLowerCase();
     if (["adopt_candidate", "accept", "improved", "ok", "completed", "passed"].includes(c)) return "accept";
     if (["reject_candidate", "output_mismatch", "reject", "regression", "regressed", "failed", "error"].includes(c)) return "regression";
-    if (["insufficient_data", "incomparable", "requires_repeated_comparison", "defer_for_cpu_contention", "warn", "warning"].includes(c)) return "insufficient";
+    if (["run_incomplete", "insufficient_data", "incomparable", "requires_repeated_comparison", "defer_for_cpu_contention", "warn", "warning"].includes(c)) return "insufficient";
     if (["keep_baseline", "keep", "unchanged"].includes(c)) return "keep";
     if (c === "running") return "running";
     return "";
@@ -753,8 +753,8 @@
       "compare_exp",
       "eval_api",
       "evaluate",
-      branch,
-      "continue",
+      ...(["accept", "keep", "regression"].includes(decisionKind) ? [branch, "continue"] :
+        decisionKind === "insufficient" ? ["insufficient"] : []),
       loopBack ? "controller" : "report",
     ];
   }
@@ -802,15 +802,15 @@
         let gainVal = null;
         if (Array.isArray(gainRaw)) {
           const nums = gainRaw.map(Number).filter(Number.isFinite);
-          if (nums.length) gainVal = nums.reduce((a, b) => a + b, 0) / nums.length;
+          if (nums.length) gainVal = Math.min(...nums);
         } else if (gainRaw != null && gainRaw !== "" && Number.isFinite(Number(gainRaw))) {
           gainVal = Number(gainRaw);
         }
-        const gainTxt = gainVal != null ? ` ${fmtSignedPct(gainVal)}` : "";
+        const gainTxt = gainVal != null && r.reason !== "output_mismatch" ? ` · 最低 ${fmtSignedPct(gainVal)}` : "";
         return el("span", {
           class: `pill ${tone} loop-round-chip`,
-          title: r.reason || r.candidate_reason || "",
-          text: `R${r.round} · ${outcomeLabels[out] || out || "完成"}${gainTxt}`,
+          title: [r.selection?.selected?.id, r.selection?.reason || r.candidate_reason, r.reason].filter(Boolean).join(" · "),
+          text: `R${r.round} · ${r.reason === "output_mismatch" ? "输出不一致" : outcomeLabels[out] || out || "完成"}${gainTxt}`,
         });
       })
     );
@@ -884,7 +884,8 @@
       bar.classList.toggle("running", Boolean(isRunning) || runningCount > 0);
     }
 
-    const pillParts = [isRunning ? `运行中 · ${displayPct}%` : `${displayPct}% 完成`];
+    const pillParts = [isRunning ? `运行中 · ${displayPct}%` :
+      snapshot.decisionCode === "run_incomplete" ? `已停止 · ${displayPct}%` : `${displayPct}% 完成`];
     if (isRunning && plannedRequests && plannedRequests > 0) {
       pillParts.push(`采集 ${recordedRequests ?? 0}/${plannedRequests}`);
     }
@@ -972,10 +973,10 @@
           note = "等待评价";
         } else if (decisionKind === "regression") {
           cls = "state-alert";
-          note = "已回退基线";
+          note = snapshot.decisionCode === "output_mismatch" ? "输出不一致" : "已回退基线";
         } else if (decisionKind) {
           cls = "state-muted";
-          note = "未退化";
+          note = "未触发";
         }
       } else if (name === "insufficient") {
         if (!hasReached("insufficient") && !hasReached("accept")) {
@@ -983,10 +984,10 @@
           note = "等待评价";
         } else if (decisionKind === "insufficient") {
           cls = "state-warn";
-          note = "待补充实验";
+          note = snapshot.decisionCode === "run_incomplete" ? "对照未完成" : "待补充实验";
         } else if (decisionKind) {
           cls = "state-muted";
-          note = "样本充足";
+          note = "未触发";
         }
       } else if (name === "evaluate" && !hasReached("evaluate")) {
         cls = "";
@@ -1248,7 +1249,7 @@
       : (targetSnapshot.isCompleted ? 100 : rawPct);
     pacer.maxPct = targetSnapshot.isRunning ? targetPct : rawPct;
 
-    if (instant || !pacer.current) {
+    if (instant || !pacer.current || targetSnapshot.decisionCode === "run_incomplete" || targetSnapshot.noTrial) {
       stopLoopPacerTimer();
       stopCollectSubLoop();
       pacer.queue = [];
@@ -1381,9 +1382,11 @@
     const svg = qs("#loop-flow");
     if (!svg) return;
 
-    const decisionKind = classifyDecision(opts.decisionCode) || classifyDecision(opts.lastRoundDecisionCode);
+    const decisionCode = opts.decisionCode === "running" && opts.lastRoundDecisionCode ?
+      opts.lastRoundDecisionCode : opts.decisionCode;
+    const decisionKind = classifyDecision(decisionCode);
     const isRunning = Boolean(opts.isRunning);
-    const isCompleted = Boolean(opts.isCompleted);
+    const isCompleted = Boolean(opts.isCompleted) && decisionCode !== "run_incomplete";
     const activePhase = String(opts.activePhase || "").toLowerCase();
     const mode = opts.mode || "static";
 
@@ -1431,6 +1434,8 @@
     const evaluatedCount = (Array.isArray(opts.rounds) ? opts.rounds : []).filter((r) => r && r.evaluated).length;
     const snapshot = {
       stageMap,
+      decisionCode,
+      noTrial: !isRunning && opts.maxRounds > 0 && opts.rounds?.length === 0,
       decisionKind,
       isRunning,
       isCompleted,
@@ -2128,6 +2133,93 @@
     return state.monitorRefresh;
   }
 
+  function renderTrials(box, rv, latestOnly = false) {
+    if (!box) return;
+    box.hidden = rv?.kind !== "optimization";
+    if (box.hidden) return;
+    const rp = rv.round_progress || {};
+    const threshold = rp.minimum_ttft_gain_pct;
+    const rounds = rv.rounds || [];
+    const running = rv.basic?.status === "running";
+    const note = text => el("div", {class: "section-sub", text});
+    const rows = [el("div", {class:"trial-head"}, [
+      el("h3", {text: latestOnly ? (running ? "本轮对照" : "最近一轮对照") : "监测选型与成对评估"}),
+      latestOnly && rv.id ? el("a", {href:"/report?optimization_id=" + encodeURIComponent(rv.id), text:"查看完整闭环 →"}) : null,
+    ])];
+    if (!rounds.length) rows.push(note(running ? "正在采集基线，等待连续监测窗口选出候选策略。" :
+      rv.basic?.final_decision?.label || "未执行对照"));
+    for (const r of latestOnly ? rounds.slice(-1) : rounds) {
+      const s = r.selection || {}, m = s.metrics || {};
+      const pairs = r.pairs || [];
+      const completed = pairs.filter(p => p.baseline && p.candidate).length;
+      const mismatch = r.reason === "output_mismatch";
+      const pending = r.evaluated === false || r.outcome === "running";
+      const label = pending ? (running ? "对照中" : "对照未完成") : mismatch ? "输出不一致，拒绝候选" :
+        ({accept:"已采纳", rollback:"已回退", inconclusive:"证据不足", stop:"已停止"})[r.outcome] || "未评估";
+      const config = cfg => cacheLabel(cfg) + (cfg.cpu_kv_blocks ? " (" + cfg.cpu_kv_blocks + " 块)" : "");
+      const title = r.baseline_config && r.candidate_config ?
+        config(r.baseline_config) + " → " + config(r.candidate_config) : s.selected?.id || "候选策略";
+      const evidence = [
+        s.samples != null && s.samples + " 次采样",
+        s.preview?.id && "试算首选 " + s.preview.id,
+        s.selected?.id && "实际选择 " + s.selected.id,
+        m.prefix_hit_ratio != null && "本地命中率 " + (100*m.prefix_hit_ratio).toFixed(1) + "%",
+        m.total_hit_ratio != null && "总命中率 " + (100*m.total_hit_ratio).toFixed(1) + "%",
+        m.reload_ms_p95 != null && "回载 P95 " + fmtNum(m.reload_ms_p95,1,"ms"),
+      ].filter(Boolean);
+      const card = el("div",{class:"glass-inset mt-2 trial-card"},[
+        el("div",{class:"trial-head"},[
+          el("strong",{text:"第 " + r.round + " 轮 · " + title}),
+          el("span",{class:"pill " + (pending ? "pill-info" : mismatch || r.outcome === "rollback" ?
+            "pill-alert" : r.outcome === "accept" ? "pill-ok" : "pill-warn"),text:label}),
+        ]),
+        note(evidence.join(" · ")),
+        el("div",{text:s.reason || s.selected?.reason || r.candidate_label || r.candidate_reason}),
+        note([s.cost_warning, ...(s.skipped || []).map(c => "跳过 " + c.id + "（" + c.skip + "）")].filter(Boolean).join(" · ")),
+      ]);
+      if (pairs.length) {
+        const head = ["组次","首 token P95 (ms)","改善率","输出核对","端到端 P95 (ms)","吞吐 (请求/s)"];
+        const body = el("tbody");
+        let passed = 0;
+        pairs.forEach(({baseline:a,candidate:b,repeat},idx)=>{
+          const before = a?.request_summary, after = b?.request_summary;
+          const compare = (key, n=1) => [before,after].map(x=>x?.[key] == null ? "—" : fmtNum(x[key],n)).join(" → ");
+          const x = before?.client_ttft_ms_p95, y = after?.client_ttft_ms_p95;
+          const gain = x > 0 && y != null ? (x-y)/x*100 : null;
+          const checked = !!(a?.output_digest && b?.output_digest);
+          const equal = checked && a.output_digest === b.output_digest;
+          const match = !checked ? (a && b ? "缺少摘要" : "待核对") : !equal ? "不一致" :
+            a.output_count > 0 && a.output_count === b.output_count ? a.output_count + " 对一致" : "数量待核对";
+          const ok = equal && !mismatch && gain != null && threshold != null && gain > threshold;
+          if (ok) passed++;
+          body.append(el("tr",{},[
+            el("th",{scope:"row",text:repeat || idx+1}),
+            el("td",{text:compare("client_ttft_ms_p95")}),
+            el("td",{class:gain == null || threshold == null || !equal || mismatch ? "" : ok ? "trial-pass" : "trial-miss",
+              text:gain == null ? "—" : fmtSignedPct(gain)}),
+            el("td",{class:checked && !equal ? "trial-miss" : "",text:match}),
+            el("td",{text:compare("client_e2e_ms_p95")}),
+            el("td",{text:compare("successful_requests_per_second",2)}),
+          ]));
+        });
+        card.append(el("div",{class:"trial-scroll"},[el("table",{class:"trial-table"},[
+          el("thead",{},[el("tr",{},head.map(text=>el("th",{scope:"col",text})))]),body])]));
+        card.append(note("基线 → 候选 · 已完成 " + completed + "/" + pairs.length + " 组" +
+          (mismatch ? " · 输出核对失败，性能数据仅供参考" :
+            (threshold == null ? "" : " · 首 token P95 改善率须每组 > " + threshold + "%，当前 " + passed + " 组达标") +
+            " · 采纳还需通过一致性与运行条件检查")));
+      }
+      if (r.reason_label) card.append(el("div",{text:r.reason_label}));
+      if (!latestOnly) card.append(note([s.source_run_id || r.source_run_id,
+        s.window_seconds && "回看 " + s.window_seconds + " 秒"].filter(Boolean).join(" · ")));
+      rows.push(card);
+    }
+    if (rv.last_window?.reason) rows.push(note(["停止选型", rv.last_window.reason,
+      ...(rv.last_window.skipped || []).map(c => "跳过 " + c.id + "（" + c.skip + "）")].join(" · ")));
+    if (!running && rp.stop_label) rows.push(note("停止原因 · " + rp.stop_label));
+    box.replaceChildren(...rows);
+  }
+
   async function runMonitorTick() {
     try {
       const [runsPayload, compsPayload, optsPayload] = await Promise.all([
@@ -2147,23 +2239,25 @@
       state.resumableOpt = resumableOpt || null;
       const runningRun = state.runs.find((r) => r.status === "running");
       const runningComp = state.comparisons.find((c) => c.status === "running");
+      const previous = state.activeJob;
       if (runningOpt) state.activeJob = { kind: "optimization", id: runningOpt.optimization_id };
-      else if (runningRun) state.activeJob = { kind: "run", id: runningRun.run_id };
       else if (runningComp) state.activeJob = { kind: "comparison", id: runningComp.comparison_id };
+      else if (runningRun) state.activeJob = { kind: "run", id: runningRun.run_id };
       else state.activeJob = null;
 
       const isRunning = Boolean(state.activeJob);
-      if (state.wasRunning && !isRunning && state.runs[0]) {
+      if (previous && !isRunning) {
+        const ended = previous.kind === "optimization" && optimizations.find(o => o.optimization_id === previous.id);
+        const label = {cancelled:"已取消", paused:"已暂停", interrupted:"已中断", failed:"执行失败", completed:"已完成"};
         showToast("#home-action-toast", [
-          el("span", { text: `优化任务已完成：${state.runs[0].run_id} ` }),
+          el("span", { text: `任务${label[ended?.status] || "已停止运行"} · ${previous.id} ` }),
           el("a", {
-            href: `/report?run_id=${encodeURIComponent(state.runs[0].run_id)}`,
+            href: `/report?${previous.kind}_id=${encodeURIComponent(previous.id)}`,
             class: "text-strong ml-2",
             text: "查看最新报告与收益变化 →",
           }),
         ], 8000);
       }
-      state.wasRunning = isRunning;
 
       const launchBtn = qs("#home-launch-btn");
       const pauseBtn = qs("#home-pause-btn");
@@ -2179,7 +2273,7 @@
         }
       }
       if (launchBtn) {
-        launchBtn.disabled = isRunning;
+        launchBtn.disabled = isRunning || !!state.capacityError;
         launchBtn.classList.toggle("is-running", isRunning);
         if (isRunning && runningOpt) {
           launchBtn.textContent = `闭环优化中 (第 ${Math.max(1, runningOpt.rounds || 1)} 轮)…`;
@@ -2276,14 +2370,16 @@
       }
 
       const targetRunId = ctxRunId || state.runs[0]?.run_id;
-      const loopReportUrl = runningOpt
-        ? `/api/v1/optimizations/${encodeURIComponent(runningOpt.optimization_id)}/report-view`
+      const trackedOpt = runningOpt || (!ctxRunId && !isRunning && optimizations.find(
+        o => o.optimization_id && o.optimization_id === state.runs[0]?.optimization_id));
+      const loopReportUrl = trackedOpt
+        ? `/api/v1/optimizations/${encodeURIComponent(trackedOpt.optimization_id)}/report-view`
         : runningComp
         ? `/api/v1/comparisons/${encodeURIComponent(runningComp.comparison_id)}/report-view`
         : targetRunId
         ? `/api/v1/runs/${encodeURIComponent(targetRunId)}/report-view`
         : null;
-      const loopRunKey = state.activeJob
+      const loopRunKey = trackedOpt ? `optimization:${trackedOpt.optimization_id}` : state.activeJob
         ? `${state.activeJob.kind}:${state.activeJob.id}`
         : targetRunId
         ? `run:${targetRunId}`
@@ -2306,6 +2402,7 @@
         renderCollapsedHistoryRows(qs("#monitor-history-rows"), qs("#home-detail-drawer"), trend.items || []);
       }
 
+      renderTrials(qs("#home-trial"), rvRes.value, true);
       if (rvRes.status === "fulfilled" && rvRes.value) {
         const rv = rvRes.value;
         const dec = rv.basic?.final_decision || {};
@@ -2405,7 +2502,13 @@
       const preset = await apiJson("/api/v1/launch-preset");
       state.preset = preset;
       setText("#home-preset-badge", mapPresetLabel(preset.mode));
-      setText("#home-preset-summary", summarizePreset(preset));
+      const cfg = preset.mode === "fixed_comparison" ? preset.comparison_config?.base_config || preset.run_config : preset.run_config;
+      state.capacityError = capacityWarning(cfg);
+      setText("#home-preset-summary", state.capacityError || summarizePreset(preset));
+      if (state.capacityError) {
+        qs("#home-launch-btn").disabled = true;
+        qs("#home-preset-summary").classList.add("capacity-error");
+      }
     } catch {
       setText("#home-preset-badge", "单次优化");
       setText("#home-preset-summary", "使用默认实验参数配置");
@@ -2657,6 +2760,7 @@
     }
     setText("#rpt-decision-badge", decision.label || decision.decision || "--");
     setText("#rpt-decision-summary", decision.summary || "--");
+    renderTrials(qs("#rpt-window-selection"), rv);
 
     if (rv.urls) {
       const dlMd = qs("#rpt-dl-md");
@@ -3117,6 +3221,11 @@
   function collectOptimizationOptions() {
     const mode = qs("#opt-strategy")?.value || "adaptive_lru";
     const search = {};
+    if (mode !== "adaptive_lru") {
+      search.window_seconds = Number(qs("#opt-window").value);
+      if (!Number.isInteger(search.window_seconds) || search.window_seconds < 1 || search.window_seconds > 3600)
+        throw new Error("回看时长应为 1 到 3600 秒的整数");
+    }
     if (mode === "gpu_multi" || mode === "adaptive_multi") {
       search.gpu_policies = qs("#gpu-candidates").value.split(",").map((name) => name.trim()).filter(Boolean);
       if (!search.gpu_policies.length) throw new Error("请填写 GPU 候选算法");
@@ -3148,7 +3257,8 @@
     if (activeMode === "long_auto_loop") {
       const maxRounds = Math.max(1, Number(qs("#opt-max-rounds")?.value || 3));
       const threshold = Number(qs("#opt-threshold")?.value || 5);
-      setText("#batch-result", `闭环预设：最多 ${maxRounds} 轮，收益 < ${threshold}% 时停止。`);
+      const windowHint = qs("#opt-strategy")?.value === "adaptive_lru" ? "" : `每轮回看 ${qs("#opt-window").value} 秒，按监测结果选型。`;
+      setText("#batch-result", `${windowHint}最多 ${maxRounds} 轮，各组首 token P95 改善均超过 ${threshold}% 且通过校验才采纳。`);
     } else if (activeMode === "fixed_comparison") {
       const policies = (qs("#batch-policies")?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
       const traces = (qs("#batch-traces")?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -3218,16 +3328,25 @@
     syncBatchSummary(mode);
   }
 
+  function capacityWarning(cfg) {
+    if (!/\/qwen3-8b-awq\/?$/i.test(cfg?.model_path || "")) return "";
+    const length = Number(cfg.max_model_len), blocks = Number(cfg.gpu_kv_blocks);
+    const required = Math.ceil(length / 16) + 1;
+    if (!length || !Number.isFinite(blocks) || blocks >= required) return "";
+    return `当前 ${blocks} 块不足。上下文 ${length} 至少需要 ${required} 块（含 1 个保留块）。请调整预设，8 GB 显存可用 512 上下文、33 块。`;
+  }
+
   function syncQwen3BlockWarning() {
     const warning = qs("#qwen3-block-warning");
     if (!warning) return;
-    const path = qs("#model-path").value.trim();
-    const length = Number(qs("#max-model-len").value);
-    const blocks = Number(qs("#gpu-kv-blocks").value);
-    const required = Math.ceil(length / 16) + 1;
-    warning.hidden = !/\/qwen3-8b-awq\/?$/i.test(path) || !length || blocks >= required;
-    warning.textContent = warning.hidden ? "" :
-      `当前 ${blocks} 块不足。上下文 ${length} 至少需要 ${required} 块（含 1 个保留块）。8 GB 显存可先试 512 上下文、33 块。`;
+    const input = qs("#gpu-kv-blocks");
+    const message = capacityWarning({model_path: qs("#model-path").value.trim(),
+      max_model_len: qs("#max-model-len").value, gpu_kv_blocks: input.value});
+    warning.hidden = !message;
+    warning.textContent = message;
+    warning.classList.add("capacity-error");
+    input.setCustomValidity(message);
+    return message;
   }
 
   function applyPresetToForm(preset) {
@@ -3280,6 +3399,8 @@
 
     const opt = preset.optimization_options || {};
     if (preset.optimization_options) {
+      setVal("#opt-window", opt.window_seconds ?? 60);
+      setVal("#advice-window", opt.window_seconds ?? 60);
       setVal("#opt-repetitions", opt.repetitions ?? Math.max(3, cc.repetitions ?? 3));
       qs("#cpu-candidates").value = (opt.policies || []).join(",");
     }
@@ -3293,6 +3414,7 @@
   }
 
   async function saveWorkbenchPreset(redirectHome = false) {
+    if (syncQwen3BlockWarning()) throw new Error(qs("#qwen3-block-warning").textContent);
     const mode = qs("#mode-switcher .seg-btn.active")?.dataset?.mode || "single";
     let optimizationOptions;
     if (mode === "long_auto_loop") {
@@ -3533,6 +3655,7 @@
       if (!stratEl || !budgetsEl) return;
       const mode = stratEl.value;
       if (gpuRow) gpuRow.hidden = !["gpu_multi", "adaptive_multi"].includes(mode);
+      qs("#opt-window-row").hidden = mode === "adaptive_lru";
       qs("#cpu-candidates-row").hidden = !["live_multi", "adaptive_multi"].includes(mode);
       const disabled = ["gpu_multi", "live_multi"].includes(mode);
       budgetsEl.disabled = disabled;
@@ -3550,7 +3673,7 @@
       if (qs("#opt-strategy")?.value === "adaptive_multi" && rounds && rounds.value === "3") rounds.value = "6";
       syncBatchSummary();
     });
-    for (const id of ["#opt-max-rounds", "#opt-threshold", "#batch-policies", "#batch-traces", "#batch-repetitions"]) {
+    for (const id of ["#opt-window", "#opt-max-rounds", "#opt-threshold", "#batch-policies", "#batch-traces", "#batch-repetitions"]) {
       qs(id)?.addEventListener("input", () => syncBatchSummary());
     }
 
@@ -3565,14 +3688,15 @@
           requests: 100, concurrency: 1, max_tokens: 4, max_model_len: 512, max_num_seqs: 1,
           warmup: 1, seed: 42, trace_profile: "sampling", sample_interval_ms: 250, batch_invariant: false,
         },
-        optimization_options: { strategy: "adaptive_multi", repetitions: 3, gpu_policies: ["gpu_lru", "gpu_lfu"],
-          policies: ["cpu_lru"], max_rounds: 2, threshold: 5, budgets: [72] },
+        optimization_options: { strategy: "adaptive_multi", repetitions: 3, gpu_policies: gpuStrategies.map(s => s.id),
+          policies: (strategies.strategies || []).filter(s => s.id.startsWith("cpu_")).map(s => s.id),
+          max_rounds: 2, threshold: 5, budgets: [72], window_seconds: 60 },
       });
       syncCpuBlocksState(false);
       syncGpuSearch();
       syncBatchSummary();
       syncProbes();
-      showToast("#exp-toast", "已填入 Qwen3 对照参数，先比较 GPU，再优化 CPU。每次 100 请求，最多 2 轮。主页预设未修改。");
+      showToast("#exp-toast", "已填入 Qwen3 参数，按监测选择算法。每次 100 请求，最多 2 轮。主页预设未修改。");
     });
 
     qs("#preset-gpu-pressure-btn")?.addEventListener("click", () => {
@@ -3677,6 +3801,7 @@
 
     const launchBatchOrOptimization = async () => {
       try {
+        if (syncQwen3BlockWarning()) throw new Error(qs("#qwen3-block-warning").textContent);
         const base_config = collectRunFormConfig();
         if (qs("#mode-switcher .seg-btn.active")?.dataset.mode === "long_auto_loop") {
           const task = await apiJson("/api/v1/optimizations", {
@@ -3737,6 +3862,18 @@
     const budget = qs("#advice-budget");
     const preview = qs("#advice-preview");
     const evaluateButton = qs("#evaluate-advice-btn");
+    const useWindow = qs("#use-advice-window");
+    useWindow.addEventListener("click", () => {
+      if (isGguf(modelInput.value.trim()) || !budget.reportValidity()) return;
+      qs('#mode-switcher [data-mode="long_auto_loop"]').click();
+      qs("#opt-strategy").value = "adaptive_multi";
+      qs("#opt-window").value = duration.value;
+      qs("#opt-budgets").value = budget.value;
+      syncGpuSearch();
+      syncBatchSummary();
+      qs("#opt-window").focus();
+      showToast("#exp-toast", "已带入窗口和预算。启动后按表单基线重新测量，保留候选范围，不直接套用历史结论。");
+    });
     budget.value = qs("#batch-cpu-blocks")?.value || "72";
     const controls = [source, duration, budget, evaluateButton];
     const setAdviceBusy = (busy) => {
@@ -3759,10 +3896,14 @@
       setAdviceBusy(false);
     }
     for (const control of [source, duration, budget]) {
-      control.addEventListener("change", () => { preview.textContent = "参数已更新，请重新试算。"; });
+      control.addEventListener("input", () => {
+        useWindow.hidden = true;
+        preview.textContent = "参数已更新，请重新试算。";
+      });
     }
     evaluateButton.addEventListener("click", async () => {
       if (!budget.reportValidity()) return;
+      useWindow.hidden = true;
       setAdviceBusy(true);
       preview.textContent = "正在分析监测窗口…";
       try {
@@ -3778,6 +3919,7 @@
           method: "POST", body: JSON.stringify(body),
         });
         renderWindowAdvice(preview, advice);
+        useWindow.hidden = advice.reason_codes.includes("INSUFFICIENT_DATA");
       } catch (err) {
         preview.textContent = "策略评估失败：" + err.message;
       } finally {
@@ -3807,7 +3949,7 @@
     if (e.case_reuse.requests) facts.push(["重复用例请求", e.case_reuse.repeats + " / " + e.case_reuse.requests]);
     if (blocks.loads != null) facts.push(["块加载次数", blocks.loads], ["淘汰前未加载", pct(blocks.unused_eviction_fraction)],
       ["稳定热点加载占比", pct(blocks.stable_hot_load_fraction)], ["短间隔复用占比", pct(blocks.recent_repeat_fraction)]);
-    const matches = e.candidates.filter(c => c.reason && !c.selected);
+    const matches = (e.ranked || []).slice(1);
     box.replaceChildren(
       el("strong", { text: label + " " + cacheLabel(next) }),
       el("div", { class: "mt-2", text: advice.reason }),
@@ -3820,7 +3962,8 @@
           el("span", { class: "decision-meta-label", text: name }),
           el("span", { class: "decision-meta-val", text: value }),
         ]))),
-      ...matches.map(c => el("div", { class: "section-sub mt-2", text: "其他对照 · " + c.id + "　" + c.reason })),
+      ...matches.map(c => el("div", { class: "section-sub mt-2", text: "备选 · " + c.id + "　" + c.reason })),
+      ...(e.cost_warning ? [el("div", { class: "section-sub mt-2", text: e.cost_warning })] : []),
       el("div", { class: "field-help mt-2", text: (blocks.loads == null ? "无 CPU 块事件，无法判断具体的块淘汰规律。" : "") +
         " 用例重复不等同于块命中。请在相同负载下重复对照，核实首字延迟与吞吐量。" })
     );

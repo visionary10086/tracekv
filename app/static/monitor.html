@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TraceKV — 实时监测与自优化闭环</title>
-  <link rel="stylesheet" href="/static/style.css?v=13">
+  <link rel="stylesheet" href="/static/style.css?v=14">
 </head>
 <body data-page="monitor">
   <div class="app-shell">
@@ -67,6 +67,7 @@
           </div>
         </div>
         <div class="topbar-actions">
+          <a class="btn btn-sm" href="/demo" target="_blank" rel="noopener">实测回放 ↗</a>
           <select id="run-context" class="glass-select w-240" aria-label="选择监测上下文">
             <option value="">自动追踪最新实时流</option>
           </select>
@@ -104,6 +105,7 @@
       </section>
 
       <!-- 首屏核心：实时闭环状态与架构进度图（节点支持点击定位） -->
+      <section id="home-trial" class="glass-card" hidden></section>
       <section id="loop-section" class="glass-card">
         <div class="section-head">
           <div>
@@ -302,6 +304,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=17"></script>
+  <script src="/static/app.js?v=20"></script>
 </body>
 </html>

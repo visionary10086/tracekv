@@ -11,14 +11,19 @@ from policy.monitoring import collect_metrics, epoch
 from policy.window_advice import choose, request_reuse
 
 
-def recommend(jobs, monitor, request):
+class WindowUnavailable(ValueError):
+    """No contiguous evidence at the end of the measurement."""
+
+
+def analyze_window(jobs, monitor, request):
+    """Pure replay for the preview endpoint and the multi-policy controller."""
     run_id = request.run_id or monitor.run_id
     folder = jobs.resolve(run_id) if request.run_id else None
 
     def rows(name):
         if folder:
             for row in records(folder / name):
-                if row.get("run_id") == run_id and not row.get("synthetic"):
+                if isinstance(row, dict) and row.get("run_id") == run_id and not row.get("synthetic"):
                     yield row
 
     if folder:
@@ -32,7 +37,7 @@ def recommend(jobs, monitor, request):
         start = epoch(manifest.get("measurement_started_at_utc"))
         end = epoch(manifest.get("measurement_finished_at_utc"))
         if start is None or end is None or end <= start:
-            raise ValueError("缺少正式测量区间，请选择带采样的已完成实验。")
+            raise WindowUnavailable("缺少正式测量区间，请选择带采样的已完成实验。")
         samples = rows("snapshots.jsonl")
     else:
         current = request.current_config
@@ -56,7 +61,7 @@ def recommend(jobs, monitor, request):
         window.append(sample)
         last = ts
     if not window or end - last > gap:
-        raise ValueError("窗口末尾没有有效采样，请检查采集状态或选择有采样的实验。")
+        raise WindowUnavailable("窗口末尾没有有效采样，请检查采集状态或选择有采样的实验。")
     start = max(start, epoch(window[0]["timestamp"]))
     scoped = dict(manifest, measurement_started_at_utc=stamp(start), measurement_finished_at_utc=stamp(end))
     profile = MonitoringProfile.model_validate(config.get("monitoring_profile") or {})
@@ -79,4 +84,9 @@ def recommend(jobs, monitor, request):
         "block_reuse": reuse, "case_reuse": request_reuse(requests, start, end),
     }
     advice = choose(current.model_dump(), evidence, profile.thresholds, request.candidate_cpu_kv_blocks)
-    return register(jobs, advice, window[-1], current.model_dump())
+    return advice, window[-1]
+
+
+def recommend(jobs, monitor, request):
+    advice, snapshot = analyze_window(jobs, monitor, request)
+    return register(jobs, advice, snapshot, advice["evidence"]["current_config"])

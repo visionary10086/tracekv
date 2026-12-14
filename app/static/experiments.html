@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TraceKV — 实验工作台与主页预设</title>
-  <link rel="stylesheet" href="/static/style.css?v=13">
+  <link rel="stylesheet" href="/static/style.css?v=14">
 </head>
 <body data-page="experiments">
   <div class="app-shell">
@@ -63,6 +63,7 @@
           <p class="topbar-sub">完成参数配置并保存后，日常只需停留在“实时监测”主页点击“启动优化”即可自动运行。</p>
         </div>
         <div class="topbar-actions">
+          <a class="btn btn-sm" href="/demo" target="_blank" rel="noopener">实测回放 ↗</a>
           <div id="mode-switcher" class="segmented" role="group" aria-label="主页启动模式">
             <button class="seg-btn active" type="button" data-mode="single">单次优化</button>
             <button class="seg-btn" type="button" data-mode="fixed_comparison">固定多次对照</button>
@@ -291,18 +292,23 @@
               <label class="field-group">
                 <span class="field-label">自动搜索策略 (strategy)</span>
                 <select id="opt-strategy" class="glass-select">
-                  <option value="adaptive_lru" selected>adaptive_lru</option>
+                  <option value="adaptive_multi" selected>按监测结果选择 GPU / CPU 算法</option>
+                  <option value="adaptive_lru">仅优化 CPU LRU 卸载与预算</option>
                   <option value="live_multi">CPU 算法热切换（固定当前 CPU 块数）</option>
                   <option value="gpu_multi">只比较 GPU 算法</option>
-                  <option value="adaptive_multi">先比较 GPU，再优化 CPU</option>
                 </select>
+              </label>
+              <label class="field-group" id="opt-window-row">
+                <span class="field-label">每轮回看时长（秒）</span>
+                <input id="opt-window" class="glass-input num" type="number" min="1" max="3600" value="60">
+                <span class="field-help">每轮从当前基线重新试算。候选列表只限定范围，证据不足时停止。</span>
               </label>
               <label class="field-group span-2" id="cpu-candidates-row" hidden>
                 <span class="field-label">CPU 候选策略（逗号分隔）</span>
                 <input id="cpu-candidates" class="glass-input" type="text" placeholder="留空使用全部 CPU 策略" autocomplete="off">
               </label>
               <label class="field-group span-2" id="gpu-candidates-row" hidden>
-                <span class="field-label">GPU 候选顺序（逗号分隔）</span>
+                <span class="field-label">GPU 候选算法（逗号分隔）</span>
                 <input id="gpu-candidates" class="glass-input" type="text" autocomplete="off">
               </label>
               <label class="field-group span-2">
@@ -350,6 +356,7 @@
             <button id="evaluate-advice-btn" class="btn btn-sm" type="button">试算推荐策略</button>
           </div>
           <div id="advice-preview" class="glass-inset text-sm" aria-live="polite">试算只生成下一轮建议，不修改运行中的服务。</div>
+          <button id="use-advice-window" class="btn btn-sm mt-2" type="button" hidden>将本次窗口和预算用于自动优化</button>
         </div>
       </details>
 
@@ -365,6 +372,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=18"></script>
+  <script src="/static/app.js?v=20"></script>
 </body>
 </html>

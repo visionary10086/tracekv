@@ -9,6 +9,7 @@ from pathlib import Path
 from time import monotonic_ns, thread_time_ns
 from itertools import tee, islice
 
+import torch
 from vllm.v1.kv_offload.cpu import CPUOffloadingSpec
 from vllm.v1.kv_offload.mediums import GPULoadStoreSpec
 from vllm.v1.kv_offload.worker.worker import OffloadingHandler
@@ -140,6 +141,11 @@ class TracedTransfer(OffloadingHandler):
             "gpu_blocks": len(gpu_spec.block_ids),
             "submitted_ns": monotonic_ns(),
         }
+        if is_store:
+            # vLLM 0.11.2 submits stores from wait_for_save while the forward
+            # kernels can still be writing KV on the current CUDA stream.
+            # Order the copy after those writes without blocking the host.
+            self.handler.d2h_stream.wait_stream(torch.cuda.current_stream())
         if not self.handler.transfer_async(job_id, spec):
             append_event(self.path, **job, status="submission_failed")
             return False

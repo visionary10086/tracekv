@@ -22,7 +22,7 @@ from app.provenance import output_digest, read_json, snapshot_run
 from app.runtime import alive, identity, signal_verified
 from collector.quality import comparable
 from contracts.cache import CPU_POLICIES, GPU_POLICIES, GpuPolicy
-from contracts.platform import Contract
+from contracts.platform import Contract, WindowStrategyRequest
 from contracts.schema import utc_now
 from policy.optimization import monitors, strategies
 from tools.report import optimization_report
@@ -43,6 +43,7 @@ class Options(Contract):
     gpu_policies: list[GpuPolicy] = Field(default_factory=list)
     monitors: list[str] = Field(default_factory=list)
     explore_candidates: bool = True
+    window_seconds: StrictInt = Field(60, ge=1, le=3600)
 
     @model_validator(mode="before")
     @classmethod
@@ -228,6 +229,10 @@ class Controller:
         config = validate_config(config)
         if config["backend"] == "llama_cpp":
             raise ValueError("GGUF does not support vLLM cache optimization")
+        from tools.kv_capacity import check_capacity
+        check_capacity(config)
+        if options.strategy == "adaptive_multi" and config["trace_profile"] == "off":
+            raise ValueError("监测选型需要连续采样，请选择 sampling 或 eBPF。")
         if options.live:
             if config["policy"] not in CPU_POLICIES or options.strategy != "adaptive_multi":
                 raise ValueError("Live optimization requires a CPU cache and adaptive_multi")
@@ -435,7 +440,8 @@ class Controller:
         snapshot["monitor_results"] = {name: monitors[name](deepcopy(analysis)) for name in self.options.monitors}
         runs[-1]["checksums"] = {name: entry["sha256"] for name, entry in snapshot["artifacts"].items()
                                  if name in ("manifest.json", "requests.jsonl", "request_summary.json",
-                                             "sched_summary.json", "sched_events.jsonl")}
+                                             "sched_summary.json", "sched_events.jsonl", "snapshots.jsonl",
+                                             "kv_transfers.jsonl", "kv_cpu_occupancy.jsonl", "kv_block_events.jsonl")}
         runs[-1]["checksums"]["analysis.json"] = hashlib.sha256((out / "analysis.json").read_bytes()).hexdigest()
         runs[-1]["source_status"] = analysis.get("source_status", {})
         runs[-1]["status"] = "completed"
@@ -456,15 +462,31 @@ class Controller:
             "gpu_policies": list(self.options.gpu_policies),
             "explore_candidates": self.options.explore_candidates,
             "telemetry_confidence": "degraded" if ebpf_degraded else "ok",
-            "tested_gpu": {cfg.get("gpu_policy", "gpu_lru") for cfg in tried},
+            "tested_gpu": {cfg.get("gpu_policy", "gpu_lru") for cfg in tried
+                           if (cfg["policy"], cfg["cpu_kv_blocks"]) == (best["policy"], best["cpu_kv_blocks"])},
             "tested": {(cfg["policy"], cfg["cpu_kv_blocks"]) for cfg in tried
                        if cfg.get("gpu_policy", "gpu_lru") == gpu_policy},
             "mismatched": {step["candidate_config"]["policy"] for step in rounds
                            if step.get("reason") == "output_mismatch"
                            and step["candidate_config"]["gpu_policy"] == gpu_policy},
         }
+        if self.options.strategy == "adaptive_multi":
+            from app.window_advice import WindowUnavailable, analyze_window
+            self.state.pop("last_window", None)
+            query = WindowStrategyRequest(run_id=source["run_id"], window_seconds=self.options.window_seconds,
+                                          candidate_cpu_kv_blocks=self.options.budgets[0])
+            try:
+                analysis["window_advice"], _ = analyze_window(self.jobs, None, query)
+            except WindowUnavailable as exc:
+                # Older runners supply only aggregate monitoring. Native runs
+                # must never turn an invalid or stale window into a blind search.
+                if "kv_usage_peak" in analysis["kv_monitoring"]["metrics"] or best["trace_profile"] == "off":
+                    self.state["last_window"] = {"source_run_id": source["run_id"], "reason": str(exc)}
+                    raise StopTask("completed", "insufficient_window_evidence") from exc
         candidate, reason = self.policy.propose(deepcopy(best), analysis, list(self.options.budgets))
         if candidate is None:
+            if "selection" in analysis:
+                self.state["last_window"] = analysis["selection"]
             raise StopTask("completed", reason)
         candidate = validate_config(dict(best, **candidate))
         if self.options.live and (candidate["policy"] not in CPU_POLICIES or
@@ -489,7 +511,9 @@ class Controller:
                 "telemetry_confidence": "degraded" if ebpf_degraded else "ok",
                 "pairs": pairs, "outcome": "running"}
         self.state["rounds"].append(step)
-        if "gpu_policy" not in changes and analysis.get("block_reuse"):
+        if "selection" in analysis:
+            step["selection"] = analysis["selection"]
+        elif "gpu_policy" not in changes and analysis.get("block_reuse"):
             step["block_reuse"] = analysis["block_reuse"]
         self.save()
         return step

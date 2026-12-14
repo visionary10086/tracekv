@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import unittest
 import tempfile
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from pydantic import ValidationError
 from contracts.monitoring import DetectorRule, MonitoringProfile
@@ -284,6 +284,29 @@ class AlgorithmEntryPointTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("vllm"), "Native manager tests require the pinned vLLM environment")
 class NativeReplacementTests(unittest.TestCase):
+    def test_store_waits_for_current_kv_writer_before_each_copy(self):
+        from tools.tracekv_offload import TracedTransfer
+        from vllm.v1.kv_offload.mediums import CPULoadStoreSpec, GPULoadStoreSpec
+
+        handler = Mock()
+        handler.transfer_async.return_value = True
+        writers = [object(), object()]
+        gpu, cpu = GPULoadStoreSpec([5, 2]), CPULoadStoreSpec([0, 1])
+        with tempfile.TemporaryDirectory() as folder, patch(
+            "tools.tracekv_offload.torch.cuda.current_stream", side_effect=writers
+        ):
+            transfer = TracedTransfer(handler, Path(folder) / "transfers.jsonl")
+            self.assertTrue(transfer.transfer_async(0, (gpu, cpu)))
+            self.assertTrue(transfer.transfer_async(1, (cpu, gpu)))
+            self.assertTrue(transfer.transfer_async(2, (gpu, cpu)))
+        self.assertEqual(handler.mock_calls, [
+            call.d2h_stream.wait_stream(writers[0]),
+            call.transfer_async(0, (gpu, cpu)),
+            call.transfer_async(1, (cpu, gpu)),
+            call.d2h_stream.wait_stream(writers[1]),
+            call.transfer_async(2, (gpu, cpu)),
+        ])
+
     def test_duplicate_and_failed_reservations_preserve_cpu_pool(self):
         from tools.tracekv_offload import PolicyOffloadingManager
         from vllm.v1.kv_offload.backends.cpu import CPUBackend

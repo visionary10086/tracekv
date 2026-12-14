@@ -173,6 +173,8 @@ def validate_config(config, *, check_paths=True):
 def create_run(config, result_root, origin="cli", comparison_id=None, recommendation=None, optimization_id=None):
     """Create one validated, isolated experiment, shared by CLI and web API."""
     cfg = validate_config(config)
+    from tools.kv_capacity import check_capacity
+    check_capacity(cfg)
     root = Path(result_root).resolve()
     root.mkdir(parents=True, exist_ok=True)
     name = run_id(cfg["policy"])

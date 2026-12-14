@@ -1004,8 +1004,8 @@ def optimization_progress(
     last = rounds[-1] if rounds else None
     completed_slots, total_slots = _round_slots(last) if last else (0, 0)
     round_fraction = 0.0
-    if not is_running:
-        pct = 100.0 if status != "unknown" else 0.0
+    if status == "completed" and not (last and last.get("evaluated") is False):
+        pct = 100.0
         active_node = "report"
     else:
         segments = 1 + max_rounds
@@ -1020,7 +1020,9 @@ def optimization_progress(
                 round_fraction = frac
             acc += frac
         pct = _BATCH_SPAN * acc / segments
-        if not baseline_done:
+        if not is_running:
+            active_node = "report"
+        elif not baseline_done:
             active_node = (current or {}).get("active_node") or "collect"
         elif last and last.get("outcome") == "running" and not last.get("evaluated"):
             if total_slots and completed_slots >= total_slots:
@@ -1450,11 +1452,49 @@ def build_optimization_report_view(
     rounds = state.get("rounds") or []
     runs = state.get("runs") or []
     last_round = rounds[-1] if rounds else None
+    last_window = state.get("last_window") or {}
+    selected = ((last_round or {}).get("selection") or {}).get("selected")
     opt_status_str = state.get("status") or "unknown"
     is_running = opt_status_str == "running"
     max_rounds = state.get("max_rounds") or (state.get("options") or {}).get("max_rounds") or 3
     current_round = len(rounds)
     last_outcome = (last_round or {}).get("outcome") or ""
+    threshold = state.get("minimum_ttft_gain_pct", (state.get("options") or {}).get("threshold"))
+    stop = state.get("stop_reason")
+    reasons = {
+        "user_cancelled": "用户已取消", "user_paused": "用户已暂停", "server_shutdown": "服务已停止",
+        "time_budget_reached": "已达到时间上限", "round_budget_reached": "已达到轮次上限",
+        "experiment_budget_reached": "已达到实验次数上限",
+        "insufficient_window_evidence": "当前窗口没有足够的连续监测数据",
+        "candidate_already_tested": "候选已测试", "candidates_exhausted": "可用候选已测试完毕",
+        "no_supported_candidate": "当前约束下没有可用候选",
+        "gpu_only_comparison_requires_restart": "切换到仅 GPU 需重启实例",
+        "ebpf_quality_degraded_exploration_only": "eBPF 采集质量不足，本轮仅供参考",
+        "compare_gpu_eviction_at_fixed_capacity": "固定 GPU 容量，对照不同淘汰算法",
+        "compare_cache_algorithms": "保持工作负载不变，对照不同缓存策略",
+        "insufficient_host_memory_evidence_or_headroom": "主机内存记录或可用空间不足",
+        "repeat_with_host_contention_controlled": "请在主机资源竞争缓解后复测",
+        "no_cpu_budgets": "没有可用的 CPU 缓存预算",
+        "reduce_cpu_kv_blocks_or_disable_offload": "需减少 CPU 缓存块数或关闭卸载",
+        "monitoring_recommends_offload": "监测结果建议对照 CPU 卸载",
+        "monitoring_recommends_disabling_offload": "监测结果建议对照关闭 CPU 卸载",
+        "test_larger_budget_after_cache_churn": "缓存频繁淘汰，尝试增加预算",
+        "paired_ttft_gain_below_threshold": "至少一组首 token P95 改善率未超过采纳门槛",
+        "paired_ttft_gain_above_threshold": "每组首 token P95 改善率均超过采纳门槛",
+        "output_mismatch": "输出摘要校验未通过，不能据此采纳候选",
+        "insufficient_paired_repeats": "有效对照少于三组",
+        "insufficient_successful_requests": "成功请求数不足或存在失败请求",
+        "no_gpu_eviction_observed": "未发生 GPU 淘汰，无法比较淘汰策略",
+        "candidate_failed_slo": "候选未满足服务目标",
+        "candidate_host_memory_below_floor": "候选可用主机内存低于或等于安全下限",
+        "candidate_host_memory_unobserved": "缺少候选主机内存记录",
+        "unverified_or_changed_experiment_identity": "实验身份无法验证或实验条件发生变化",
+        "gpu_policy_unverified": "无法验证 GPU 淘汰策略", "ttft_unavailable": "缺少有效的首 token 延迟",
+    }
+    stop_text = reasons.get(stop, stop)
+    display_rounds = [dict(r, reason_label=reasons.get(r.get("reason"), r.get("reason")),
+                           candidate_label=reasons.get(r.get("candidate_reason"), r.get("candidate_reason")))
+                      for r in rounds]
 
     opt_trace_profile = (state.get("best_config") or {}).get("trace_profile", "sampling")
     opt_channels = _member_channels(runs, [opt_trace_profile], is_running)
@@ -1465,7 +1505,10 @@ def build_optimization_report_view(
         if prev_done:
             p_out = prev_done.get("outcome")
             p_round = prev_done.get("round")
-            if p_out == "accept":
+            if prev_done.get("reason") == "output_mismatch":
+                prev_eval_stage = {"status": "regression", "note": f"第 {p_round} 轮输出不一致"}
+                prev_dec_code = "output_mismatch"
+            elif p_out == "accept":
                 prev_eval_stage = {"status": "accept", "note": f"第 {p_round} 轮已采纳"}
                 prev_dec_code = "adopt_candidate"
             elif p_out == "rollback":
@@ -1479,6 +1522,8 @@ def build_optimization_report_view(
             candidate = last_round.get("candidate_config") or {}
             candidate_note = (f"{candidate.get('gpu_policy', 'gpu_lru')} / {candidate['policy']}"
                               if candidate.get("policy") else last_round.get("candidate_reason") or "自适应候选")
+            if selected:
+                candidate_note = f"{selected['id']} · {selected['reason']}"
             completed_slots = sum(1 for p in pairs for role in p.get("order", []) if role in p)
             total_slots = sum(len(p.get("order", [])) for p in pairs)
             if not prev_done and completed_slots > 0:
@@ -1539,7 +1584,12 @@ def build_optimization_report_view(
                 and (last_round.get("paired_ttft_p95_gain_pct") is not None or state.get("schema_version") == 1)
             )
         if opt_status_str != "completed" or (last_round and not last_round_evaluated):
-            eval_st, dec_code, dec_label = "warning", "run_incomplete", state.get("stop_reason") or opt_status_str
+            status_label = {"cancelled": "已取消", "failed": "执行失败", "paused": "已暂停",
+                            "interrupted": "已中断"}.get(opt_status_str, stop_text or "未完成")
+            stage = "未执行对照" if not last_round else ("任务停止" if last_round_evaluated else "对照未完成")
+            eval_st, dec_code, dec_label = "warning", "run_incomplete", f"{stage} · {status_label}"
+        elif not last_round:
+            eval_st, dec_code, dec_label = "insufficient_data", "insufficient_data", "未执行对照"
         elif (last_round or {}).get("reason") == "output_mismatch":
             eval_st, dec_code, dec_label = "regression", "output_mismatch", "输出不一致，拒绝候选策略"
         elif (last_round or {}).get("reason") == "no_gpu_eviction_observed":
@@ -1559,21 +1609,24 @@ def build_optimization_report_view(
         else:
             eval_st = "keep" if opt_status_str == "completed" else "warning"
             dec_code = "keep_baseline" if opt_status_str == "completed" else "run_incomplete"
-            dec_label = state.get("stop_reason") or opt_status_str
+            dec_label = "保留当前基线"
 
         report_file = hist_file.parent / "report.md"
         loop_stages = {
             "collect": {"status": _collection_status(opt_channels), "note": f"共 {len(runs)} 次子实验", "channels": opt_channels},
-            "diagnose": {"status": "ok" if rounds else "warning", "note": f"完成 {current_round} 轮闭环"},
-            "strategy": {"status": "proposed" if rounds else "keep", "note": (state.get("options") or {}).get("strategy") or "adaptive_lru"},
-            "controller": {"status": opt_status_str, "note": state.get("stop_reason") or f"{current_round}/{max_rounds} 轮"},
+            "diagnose": {"status": "ok" if rounds else "warning", "note": f"已完成 {current_round - int(not last_round_evaluated)} 轮对照"},
+            "strategy": {"status": "proposed" if rounds else "insufficient_data",
+                         "note": (f"{selected['id']} · {selected['reason']}" if selected else
+                                  last_window.get("reason") or (state.get("options") or {}).get("strategy") or "adaptive_lru")},
+            "controller": {"status": opt_status_str, "note": stop_text or f"{current_round}/{max_rounds} 轮"},
             "evaluate": {"status": eval_st, "note": dec_label},
             "report": {"status": "ready" if report_file.is_file() else "pending", "note": "闭环报告已归档" if report_file.is_file() else "等待报告"},
         }
         decision = {
             "decision": dec_code,
             "label": dec_label,
-            "summary": (last_round or {}).get("reason") or state.get("stop_reason") or f"闭环任务状态：{opt_status_str}",
+            "summary": (stop_text if dec_code == "run_incomplete" else None) or last_window.get("reason")
+                       or (display_rounds and display_rounds[-1]["reason_label"]) or stop_text or dec_label,
             "next_action": ("inspect_mismatch" if dec_code == "output_mismatch" else
                             "resume" if opt_status_str in ("paused", "interrupted", "failed") else "review_report"),
         }
@@ -1603,6 +1656,8 @@ def build_optimization_report_view(
         },
         "round_progress": {
             "current_round": current_round,
+            "minimum_ttft_gain_pct": threshold,
+            "stop_label": stop_text,
             "max_rounds": max_rounds,
             "completed_runs": len([r for r in runs if r.get("status") == "completed"]),
             "total_runs": len(runs),
@@ -1615,7 +1670,8 @@ def build_optimization_report_view(
             "round_fraction": progress["round_fraction"],
         },
         "loop_stages": loop_stages,
-        "rounds": rounds,
+        "rounds": display_rounds,
+        "last_window": last_window,
         "best_config": best_cfg,
         "urls": {
             "report_md": f"/api/v1/optimizations/{task_id}/files/report.md",
@@ -1855,7 +1911,8 @@ def _default_optimization_options() -> dict[str, Any]:
         "repetitions": 3,
         "budgets": [72, 96],
         "threshold": 5,
-        "strategy": "adaptive_lru",
+        "strategy": "adaptive_multi",
+        "window_seconds": 60,
     }
 
 

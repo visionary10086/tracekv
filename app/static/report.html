@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TraceKV — 趋势曲线与报告</title>
-  <link rel="stylesheet" href="/static/style.css?v=13">
+  <link rel="stylesheet" href="/static/style.css?v=14">
 </head>
 <body data-page="report">
   <div class="app-shell">
@@ -64,6 +64,7 @@
         </div>
 
         <div class="topbar-actions">
+          <a class="btn btn-sm" href="/demo" target="_blank" rel="noopener">实测回放 ↗</a>
           <div class="btn-group">
             <a id="rpt-dl-md" class="btn btn-sm" href="#">导出 MD</a>
             <a id="rpt-dl-json" class="btn btn-sm" href="#">导出 JSON</a>
@@ -165,7 +166,8 @@
         </div>
       </section>
 
-      <!-- 问题高亮与单次量化对比图 -->
+        <section id="rpt-window-selection" class="glass-card" hidden></section>
+        <!-- 问题高亮与单次量化对比图 -->
       <section class="grid-2">
         <article id="report-issues-section" class="glass-card">
           <div class="section-head">
@@ -300,6 +302,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=17"></script>
+  <script src="/static/app.js?v=20"></script>
 </body>
 </html>

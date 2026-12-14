@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TraceKV · 自优化实验回放</title>
+<style>
+*{box-sizing:border-box}
+:root{--navy:#122741;--muted:#566981;--blue:#265cdc;--teal:#008477;--warn:#b74620;--line:#dae3ed}
+body{margin:0;background:#f2f6fa;color:var(--navy);font:15px/1.55 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1200px;width:93%;margin:auto;padding:22px 0}
+button{cursor:pointer;color:inherit;background:white;border:1px solid var(--line);border-radius:8px;padding:9px 16px;font:inherit;font-weight:600}
+button:hover:not(:disabled){border-color:var(--blue);color:var(--blue)}
+button:focus-visible,summary:focus-visible{outline:3px solid #6d97ff;outline-offset:2px}
+button:disabled{opacity:.48;cursor:default}
+header,.row,.legend,footer,nav,.tabs,.actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.row,footer{justify-content:space-between}
+.logo{display:flex;align-items:center;gap:10px;font-size:21px;font-weight:730;letter-spacing:-.5px}
+.logo span{border-left:1px solid #c8d3e1;margin-left:6px;padding-left:16px;font-size:17px;font-weight:500}
+.badge{background:#def3ed;color:#096950;padding:6px 12px;border-radius:20px;font-size:13px;font-weight:650}
+nav{margin:20px 0 16px;gap:8px;display:grid;grid-template-columns:repeat(4,1fr)}
+nav button{background:transparent;text-align:left;border:0;border-bottom:3px solid var(--line);border-radius:0;padding:10px;color:var(--muted)}
+nav button[aria-current]{color:var(--blue);border-color:var(--blue);background:#e5edff;border-radius:8px 8px 0 0}
+nav b{font-family:Consolas,monospace;margin-right:12px}
+.layout{display:grid;grid-template-columns:1fr 2.1fr;gap:16px}
+article,.chart{border-radius:16px;padding:26px}
+article{color:#fff;background:#112c4a;display:flex;flex-direction:column}
+small,.sub,details,footer{color:var(--muted);font-size:13px}
+article small{color:#8ee4de;font-weight:600;letter-spacing:1px}
+h1{margin:10px 0;font-size:clamp(21px,2.15vw,29px);line-height:1.36}
+p{margin:0 0 18px;color:#dfebf8;font-size:15px;line-height:1.8}
+dl{margin:auto 0 0}
+dl div{display:flex;align-items:center;justify-content:space-between;border-top:1px solid #ffffff2b;padding:10px 0 6px;gap:6px}
+dt{font-size:14px;color:#bed1e6}dd{margin:0;font-size:19px;font-weight:650}
+.chart{border:1px solid var(--line);background:white;min-width:0}
+h2{font-size:18px;margin:0}
+.tabs{gap:3px;background:#edf2f8;padding:4px;border-radius:9px}
+.tabs button{border:0;background:transparent;padding:5px 10px;font-size:13px;color:var(--muted)}
+.tabs button[aria-pressed=true]{color:var(--blue);background:#fff;box-shadow:0 1px 4px #1535521a}
+.legend{margin:16px 0 6px;color:var(--muted);font-size:13px}
+.legend span:before{content:"";display:inline-block;width:10px;height:10px;border-radius:3px;background:var(--blue);margin-right:6px}
+.legend span+span:before{background:var(--teal)}
+.legend small{margin-left:auto}
+.pair{display:grid;grid-template-columns:58px 1fr 86px;gap:12px;align-items:center;padding:15px 0;border-bottom:1px solid #edf1f6;font-size:14px}
+.track{display:grid;grid-template-columns:1fr 58px;align-items:center;gap:6px;text-align:right}
+.track+.track{margin-top:4px}
+.track div{height:12px;border-radius:3px;background:#eff3f9}
+.track i{display:block;height:100%;background:var(--blue);border-radius:3px}
+.track+.track i{background:var(--teal)}
+.gain{color:var(--teal);text-align:right;font-weight:650;font-size:16px}
+.loss{color:var(--warn)}
+#note{margin-top:16px;padding:12px 14px;border-radius:8px;background:#edf4ff;color:#20499a;font-size:14px}
+#note.stop{background:#fff2e7;color:#9e401b}
+footer{margin:16px 0}
+.primary{background:var(--blue);color:white;border-color:var(--blue);min-width:112px}
+.primary:hover:not(:disabled){background:#1646b7;color:white}
+details{border-top:1px solid var(--line);padding-top:12px;overflow-wrap:anywhere}
+summary{cursor:pointer}li{margin:6px 0}
+[hidden]{display:none!important}
+@media(max-width:900px){.layout{grid-template-columns:1fr}article,.chart{padding:18px}dl{display:flex;gap:14px;flex-wrap:wrap}dl div{display:block;flex:1}footer{justify-content:center}}
+@media(max-width:560px){main{padding:14px 0}nav{gap:4px;margin:10px 0}nav button{padding:6px 0;font-size:13px;text-align:center}nav b{display:block;margin:0}.logo span{font-size:14px}.badge{padding:4px 8px;font-size:11px}.pair{grid-template-columns:36px 1fr 58px;gap:7px;font-size:12px}.track{grid-template-columns:1fr 44px}.gain{font-size:13px}dt{font-size:12px}dd{font-size:15px}.actions{gap:6px}.actions button{padding:8px 10px}.legend small{margin:0}.chart{padding:14px}}
+</style>
+</head>
+<body>
+<main>
+<header><div class="logo"><svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true"><rect width="34" height="34" rx="9" fill="#235cdd"/><path d="M5 18h6l4-10 5 18 3-8h6" stroke="white" fill="none" stroke-width="2.5" stroke-linejoin="round"/></svg>TraceKV<span>自优化实验回放</span></div>
+<div class="badge">历史实测 · 离线复盘</div></header>
+<nav aria-label="回放阶段">
+<button><b>01</b>监测基线</button><button><b>02</b>诊断选型</button><button><b>03</b>成对对照</button><button><b>04</b>评估回退</button>
+</nav>
+<div class="layout">
+<article aria-live="polite"><small id="tag"></small><h1 id="headline"></h1><p id="story"></p><dl id="metrics"></dl></article>
+<section class="chart">
+<div class="row"><h2 id="unit"></h2><div class="tabs" aria-label="图表指标"><button>首 token</button><button>端到端</button><button>吞吐量</button></div></div>
+<div class="legend"><span>仅 GPU · LRU</span><span id="candidate">GPU + CPU · LRU</span><small id="direction"></small></div>
+<div id="bars"></div><div id="note"></div>
+</section>
+</div>
+<footer><div>Qwen3-8B-AWQ　/　并发 1　/　每次 100 请求　/　最多生成 4 token</div>
+<div class="actions"><button id="prev" title="键盘左方向键">← 上一步</button><button id="play" class="primary">▶ 播放</button><button id="next" title="键盘右方向键">下一步 →</button></div></footer>
+<details><summary>实验来源与判定规则 · 2026-12-14　/　6 次运行　/　600 个正式请求</summary>
+<ul><li>按当前自优化规则复盘独立历史实验。相邻两次运行配成一组，执行顺序为 CPU 先、GPU 先、CPU 先。回放不启动推理，也不会修改线上配置。</li>
+<li>vLLM 0.11.2 · kv-reuse-pressure.jsonl · 上下文 512 · GPU 33 块 · CPU 0 或 72 块。选型取第一组各自正式测量末尾最多 60 秒的连续窗口，图表使用每次完整测量。</li>
+<li>首 token 延迟改善率 =（基线 − 候选）/ 基线。吞吐量增幅方向相反。核对实验身份、成功数、输出摘要、主机内存等条件后，至少三组首 token P95 改善率均须严格超过 5%。只验证此次短输出。</li>
+<li id="later"></li></ul><ol id="ids"></ol></details>
+</main>
+<script type="application/json" id="data">{"windows": {"cpu_lru": {"policy": "cpu_lru", "samples": 57, "reason": "至少 75% 已结束驻留的块未被加载，试用 SIEVE 保护访问过的块。", "first": "cpu_sieve", "repeats": 95, "prefix_hit_ratio": 0.10072740320318362, "total_hit_ratio": 0.6956975568385687, "kv_usage_peak": 0.71875, "reload_ms_p95": 32.290689}, "gpu_only": {"policy": "gpu_only", "samples": 58, "reason": "重访 86 次，本地命中率仅 9.2%，最低可用内存 4720 MB，先试 CPU LRU 并采集块事件。", "first": "cpu_lru", "repeats": 86, "prefix_hit_ratio": 0.09203564961119198, "total_hit_ratio": 0.09203564961119198, "kv_usage_peak": 0.71875, "reload_ms_p95": null}}, "outcome": "rollback", "reason": "paired_ttft_gain_below_threshold", "pairs": [{"a": ["20261214T104935Z-gpu-only-cac2ebd812", 137.07442640001375, 242.73770390001346, 4.992202741689119], "b": ["20261214T104834Z-cpu-lru-8a94c2bbed", 153.02143764999698, 242.51823175001306, 5.5767333998548105], "gain": -11.63383401907975, "matched": 100}, {"a": ["20261214T105033Z-gpu-only-972b09cb03", 139.31016434997332, 255.6061735500208, 4.8947233848928375], "b": ["20261214T105133Z-cpu-lru-e34e794d8c", 158.24304990000257, 252.7679477499731, 5.39681597545813], "gain": -13.59045525383653, "matched": 100}, {"a": ["20261214T105337Z-gpu-only-5a82236088", 136.00367759998733, 240.29876385000645, 5.181441120928939], "b": ["20261214T105231Z-cpu-lru-ea97f1dc55", 175.49636035003573, 258.90365155001405, 5.210582205415654], "gain": -29.037952095827794, "matched": 100}]}</script>
+<script>
+const $ = id => document.getElementById(id);
+const {pairs,windows} = JSON.parse($("data").textContent);
+const gpu=windows.gpu_only, cpu=windows.cpu_lru;
+const pct=n=>(n*100).toFixed(1)+"%";
+const signed=n=>(n>0?"+":"")+n.toFixed(2)+"%";
+const matched=pairs.reduce((s,p)=>s+p.matched,0);
+const passed=pairs.filter(p=>p.gain>5).length;
+const steps=[
+ ["01   /   基线窗口","重复请求能命中缓存吗？","同一批用例反复出现。先看仅用 GPU 时有多少前缀能直接复用，再判断是否值得尝试 CPU 缓存。",
+ [["连续采样",gpu.samples+" 次"],["用例重访",gpu.repeats+" 次"],["本地命中率",pct(gpu.prefix_hit_ratio)]],
+ "每条蓝柱代表一次独立的 GPU 基线实验。首 token P95 表示 95% 的请求在该时间内收到第一个 token。"],
+ ["02   /   试算推荐","试用 CPU LRU",gpu.reason,
+ [["试算首选",gpu.first],["CPU 缓存","72 块"],["GPU 缓存","保持 33 块"]],
+ "第一组实测中，加入 CPU 后总命中率达到 "+pct(cpu.total_hit_ratio)+"，但回载 P95 也达到 "+cpu.reload_ms_p95.toFixed(1)+" ms。命中率提高能否换来更低延迟？"],
+ ["03   /   一致性与性能","吞吐增加，首 token 却变慢","每组使用相同模型与工作负载。三组短输出摘要均一致。切换图表可以看到，单位时间内成功的请求更多，但等到首个 token 的时间更长。",
+ [["成功请求","600 / 600"],["短输出一致",matched+" / 300"],["吞吐提升",pairs.filter(p=>p.b[3]>p.a[3]).length+" / 3 组"]],
+ "右侧百分比按组计算改善率，正值表示更优。吞吐量和端到端耗时用于解释差异，采纳取决于首 token P95。"],
+ ["04   /   评估结论","回退，保留 GPU LRU","三组首 token P95 全部变慢。即使输出一致、吞吐量提高，候选策略仍未达到本次延迟目标。",
+ [["采纳条件","每组 > 5%"],["达标组数",passed+" / 3"],["最差改善率",signed(Math.min(...pairs.map(p=>p.gain)))]],
+ "本轮未采纳 CPU LRU。结论仅适用于这组负载和短输出设置，其他场景需要重新测量。"]
+];
+let stage=0,metric=1,timer=null;
+const nav=[...document.querySelectorAll("nav button")],tabs=[...document.querySelectorAll(".tabs button")];
+function node(tag,text,cls){
+ const e=document.createElement(tag);e.textContent=text||"";if(cls)e.className=cls;return e;
+}
+function render(){
+ const [tag,title,story,metrics,note]=steps[stage];
+ $("tag").textContent=tag;$("headline").textContent=title;$("story").textContent=story;
+ $("metrics").replaceChildren(...metrics.map(([k,v])=>{const row=node("div");row.append(node("dt",k),node("dd",v));return row}));
+ $("note").textContent=note;$("note").classList.toggle("stop",stage===3);
+ $("candidate").hidden=stage===0;
+ $("direction").textContent=metric===3?"越高越好 ↑":"越低越好 ↓";
+ $("unit").textContent=["","首 token P95 · ms","端到端 P95 · ms","成功吞吐量 · 请求/秒"][metric];
+ const max=Math.ceil(Math.max(...pairs.flatMap(p=>[p.a[metric],p.b[metric]]))*1.05);
+ const track=value=>{
+   const line=node("div","","track"),rail=node("div"),bar=node("i");
+   bar.style.width=value/max*100+"%";rail.append(bar);line.append(rail,node("b",value.toFixed(2)));return line;
+ };
+ $("bars").replaceChildren(...pairs.map(({a,b},i)=>{
+   const row=node("div","","pair"),group=node("div");
+   const gain=(a[metric]-b[metric])/a[metric]*100*(metric===3?-1:1);
+   group.append(track(a[metric]));
+   const revealed=stage>=2||stage===1&&i===0;
+   if(revealed)group.append(track(b[metric]));
+   else group.append(node("div",stage?"待对照":"仅基线","sub"));
+   row.append(node("b","组 0"+(i+1)),group,node("span",revealed?signed(gain):"",revealed&&gain<0?"gain loss":"gain"));
+   return row;
+ }));
+ nav.forEach((btn,i)=>i===stage?btn.setAttribute("aria-current","step"):btn.removeAttribute("aria-current"));
+ tabs.forEach((btn,i)=>btn.setAttribute("aria-pressed",String(i+1===metric)));
+ $("prev").disabled=!stage;$("next").disabled=stage===3;
+ $("play").textContent=timer?"Ⅱ 暂停":stage===3?"↻ 重播":"▶ 播放";
+}
+function pause(){clearInterval(timer);timer=null}
+function go(to,auto=false){
+ stage=Math.min(3,Math.max(0,to));metric=stage===2?3:1;
+ if(!auto||stage===3)pause();render();
+}
+$("play").onclick=()=>{
+ if(timer)pause();else{if(stage===3)go(0);timer=setInterval(()=>go(stage+1,true),9000)}
+ render();
+};
+$("prev").onclick=()=>go(stage-1);$("next").onclick=()=>go(stage+1);
+nav.forEach((btn,i)=>btn.onclick=()=>go(i));
+tabs.forEach((btn,i)=>btn.onclick=()=>{pause();metric=i+1;render()});
+document.addEventListener("keydown",e=>{
+ if(e.altKey||e.ctrlKey||e.metaKey)return;
+ if(e.key==="ArrowRight")go(stage+1);
+ if(e.key==="ArrowLeft")go(stage-1);
+});
+$("later").textContent="若对候选窗口独立试算，首选为 "+cpu.first+"。"+cpu.reason+"本案例未实测该后续候选。";
+pairs.forEach(p=>$("ids").append(node("li",p.a[0]+"　↔　"+p.b[0])));
+render();
+</script>
+</body>
+</html>

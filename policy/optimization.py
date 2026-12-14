@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from typing import Callable
 
-from contracts.cache import CPU_POLICIES
+from contracts.cache import CPU_POLICIES, GPU_POLICIES
 
 
 @dataclass(frozen=True)
@@ -60,8 +60,73 @@ def propose(config, analysis, budgets):
     return None, "no_supported_candidate"
 
 
+def _window_candidate(config, analysis, budgets):
+    """Filter the preview ranking without changing the baseline or running trials."""
+    search = analysis["search"]
+    advice = analysis["window_advice"]
+    evidence = advice["evidence"]
+    monitoring = analysis["kv_monitoring"]
+    free = monitoring["metrics"]["host_available_mb_min"]["value"]
+    thresholds = monitoring["profile"]["thresholds"]
+    live = search["live"]
+    ranked = list(evidence["ranked"])
+    # Whole-run safety and explicitly configured rules take priority over a short window.
+    low = free is not None and free <= thresholds["host_available_mb_low"]
+    explicit_disable = any(f.get("status") == "triggered" and f.get("next_action") == "compare_gpu_only"
+                           and f.get("id") != "offload_cost" for f in monitoring.get("findings", []))
+    if config["policy"] != "gpu_only" and (low or explicit_disable):
+        ranked = [dict(id="gpu_only", code="HOST_MEMORY_LOW" if low else "MONITOR_GPU_ONLY",
+                       reason="整轮主机内存触及下限，需对照关闭卸载。" if low else "监测规则指定对照关闭卸载。")]
+    blocked = free is None or free < thresholds["host_available_mb_for_offload"]
+    skipped = []
+    selection = analysis["selection"] = {
+        "source_run_id": advice["run_id"], "window_seconds": evidence["window_seconds"],
+        "start": evidence["start"], "end": evidence["end"], "samples": evidence["samples"],
+        "preview": (evidence["ranked"] or [None])[0], "skipped": skipped,
+        "case_reuse": evidence["case_reuse"], "cost_warning": evidence.get("cost_warning"),
+        "metrics": {name: row["value"] for name, row in evidence["metrics"].items()},
+        "block_reuse": evidence["block_reuse"],
+    }
+    for item in ranked:
+        name = item["id"]
+        gpu = name in GPU_POLICIES
+        disable = name == "gpu_only"
+        if live and (gpu or disable):
+            skipped.append(dict(item, skip="需重启推理服务"))
+            continue
+        if (gpu and name not in search["gpu_policies"]) or (
+                not gpu and (not search["policies"] or not disable and name not in search["policies"])):
+            skipped.append(dict(item, skip="不在候选范围"))
+            continue
+        if blocked and not disable and (not gpu or config["policy"] != "gpu_only"):
+            skipped.append(dict(item, skip="主机内存证据或余量不足"))
+            continue
+        if not gpu and name in search["mismatched"]:
+            skipped.append(dict(item, skip="此前输出不一致"))
+            continue
+        if gpu:
+            candidate = dict(config, gpu_policy=name)
+            tried = name in search["tested_gpu"]
+        else:
+            desired = advice["config_patch"]["cpu_kv_blocks"] or config["cpu_kv_blocks"] or budgets[0]
+            blocks = 0 if disable else min(budgets, key=lambda b: (abs(b - desired), b))
+            candidate = dict(config, policy=name, cpu_kv_blocks=blocks)
+            tried = (name, blocks) in search["tested"]
+        if tried or candidate == config:
+            skipped.append(dict(item, skip="已对照或当前配置"))
+            continue
+        selection.update(selected=item, reason=item["reason"])
+        return candidate, item["code"]
+    selection["reason"] = advice["reason"] if not skipped else "没有可执行的窗口候选。"
+    if live and any(i["id"] == "gpu_only" for i in skipped):
+        return None, "gpu_only_comparison_requires_restart"
+    if not ranked and advice["reason_codes"][0] == "INSUFFICIENT_DATA":
+        return None, "insufficient_window_evidence"
+    return None, "candidates_exhausted" if skipped else "no_supported_candidate"
+
+
 def propose_multi(config, analysis, budgets):
-    """Compare GPU eviction at fixed capacity, then tune CPU offload on the winner."""
+    """Use the current incumbent's evidence, constrained by the configured search space."""
     search = analysis["search"]
     monitoring = analysis["kv_monitoring"]
     diagnosis = analysis.get("diagnosis") or {}
@@ -76,6 +141,10 @@ def propose_multi(config, analysis, budgets):
         if not explore or diagnosis.get("severity") == "CRITICAL":
             return None, "repeat_with_host_contention_controlled"
         caveat = ":with_diagnostic_caveat"
+    if "window_advice" in analysis:
+        candidate, reason = _window_candidate(config, analysis, budgets)
+        return candidate, reason + caveat if candidate else reason
+    # Backwards compatibility for aggregate-only analysis providers.
     patch = monitoring["next_detection"]["cache_config_patch"]
     if search["policies"] and patch.get("policy") == "gpu_only" and config["policy"] != "gpu_only":
         if search.get("live"):

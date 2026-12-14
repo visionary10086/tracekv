@@ -209,6 +209,9 @@ class Comparisons:
         config=validate_request(data)
         if str(Path(config["base_config"]["model_path"]).resolve()) not in self.jobs.models():
             raise ValueError("Select a configured model")
+        from tools.kv_capacity import check_capacity
+        self.jobs.validate_paths(config["base_config"])
+        check_capacity(config["base_config"])
         with self.lock,self.jobs.lock:
             if self.thread and self.thread.is_alive() or self.jobs.reservation is not None or any(r["status"]=="running" for r in self.jobs.list()):
                 raise RuntimeError("An experiment/comparison is already active")

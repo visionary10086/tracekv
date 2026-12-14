@@ -123,7 +123,7 @@ def snapshot_run(jobs, comparison_id, member, optimization_id=None):
     if diagnosis and (diagnosis["run_id"] != folder.name or diagnosis["comparison_id"] != comparison_id):
         raise ValueError("Diagnosis does not belong to the selected run")
     sources = {"manifest.json", "requests.jsonl", "request_summary.json", "snapshots.jsonl", "kv_monitoring.json",
-               "kv_transfers.jsonl", "kv_cpu_occupancy.jsonl", "diagnosis_record.json"}
+               "kv_transfers.jsonl", "kv_cpu_occupancy.jsonl", "kv_block_events.jsonl", "diagnosis_record.json"}
     if config.get("trace_profile") == "ebpf":
         sources.update(("sched_summary.json", "sched_events.jsonl"))
     artifacts = {}

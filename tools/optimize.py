@@ -20,6 +20,7 @@ def arguments(parser):
         group.add_argument("--" + action, metavar="ID")
     group.add_argument("--list", action="store_true")
     parser.add_argument("--max-rounds", type=int)
+    parser.add_argument("--window-seconds", type=int, default=60, help="Lookback for adaptive_multi recommendations")
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--cpu-budgets", type=int, nargs="+", default=[72, 96])
     parser.add_argument("--min-gain-pct", type=float, default=5)
@@ -41,7 +42,7 @@ def command(args):
         path = optimize(read_json(args.config), root, **search,
                         repetitions=args.repetitions, budgets=args.cpu_budgets, threshold=args.min_gain_pct,
                         max_seconds=args.max_seconds, max_runs=args.max_runs, live=args.live,
-                        strategy=args.strategy, monitors=args.monitors)
+                        strategy=args.strategy, monitors=args.monitors, window_seconds=args.window_seconds)
         result = status(path)
     elif args.resume:
         path = Controller(root).resume(args.resume)
