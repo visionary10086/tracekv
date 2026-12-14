@@ -83,33 +83,34 @@ def run_orchestrated_experiment(
     gpu_mon = GpuMonitor(run_id=run_id, output_path=gpu_path, interval_sec=bucket_sec)
     gpu_mon.start()
 
-    print("[+] Starting SystemMonitor (/proc Linux telemetry + PSI)...")
-    sys_mon = SystemMonitor(run_id=run_id, output_path=sys_path, interval_sec=bucket_sec, target_pid=target_pid)
-    sys_mon.start()
+    try:
+        print("[+] Starting SystemMonitor (/proc Linux telemetry + PSI)...")
+        sys_mon = SystemMonitor(run_id=run_id, output_path=sys_path, interval_sec=bucket_sec, target_pid=target_pid)
+        sys_mon.start()
 
-    # 2. Run eBPF Unified Scheduler Tracer
-    used_script = script_path or (_REPO_ROOT / "collector" / "ebpf" / "telemetry_full.bt")
-    if not Path(used_script).exists():
-        used_script = _REPO_ROOT / "collector" / "ebpf" / "sched_latency.bt"
-    print(f"[+] Starting eBPF Unified Tracer ({Path(used_script).name}) for {duration_s}s...")
-    target_pids = [target_pid] if target_pid is not None else None
-    t0 = time.time()
+        try:
+            # 2. Run eBPF Unified Scheduler Tracer
+            used_script = script_path or (_REPO_ROOT / "collector" / "ebpf" / "telemetry_full.bt")
+            if not Path(used_script).exists():
+                used_script = _REPO_ROOT / "collector" / "ebpf" / "sched_latency.bt"
+            print(f"[+] Starting eBPF Unified Tracer ({Path(used_script).name}) for {duration_s}s...")
+            target_pids = [target_pid] if target_pid is not None else None
+            t0 = time.time()
 
-    sched_res = run_collector(
-        run_id=run_id,
-        duration_seconds=duration_s,
-        output_path=sched_events_path,
-        target_pids=target_pids,
-        target_comm=target_comm,
-        script_path=used_script,
-    )
-    elapsed = time.time() - t0
-    print(f"[+] eBPF collection completed in {elapsed:.2f}s.")
-
-    # 3. Stop background monitors
-    print("[+] Stopping background GPU and System monitors...")
-    gpu_count = gpu_mon.stop()
-    sys_count = sys_mon.stop()
+            sched_res = run_collector(
+                run_id=run_id,
+                duration_seconds=duration_s,
+                output_path=sched_events_path,
+                target_pids=target_pids,
+                target_comm=target_comm,
+                script_path=used_script,
+            )
+            elapsed = time.time() - t0
+            print(f"[+] eBPF collection completed in {elapsed:.2f}s.")
+        finally:
+            sys_count = sys_mon.stop()
+    finally:
+        gpu_count = gpu_mon.stop()
     print(f"    - GPU samples collected:    {gpu_count}")
     print(f"    - System samples collected: {sys_count}")
 

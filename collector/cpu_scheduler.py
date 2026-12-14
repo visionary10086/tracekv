@@ -22,6 +22,8 @@ Author: 邓智文 (DAGER)
 
 from __future__ import annotations
 
+import logging
+
 import json
 import math
 import os
@@ -1236,7 +1238,6 @@ def find_kernel_headers() -> Path | None:
 
     search_roots = [
         Path.home(),
-        Path("/home/dager"),
         Path("/tmp"),
     ]
     suffixes = [
@@ -1253,7 +1254,7 @@ def find_kernel_headers() -> Path | None:
                 return cand
 
     # Fallback: wildcard glob for any kernel-headers* directory with kconfig.h
-    for pat in ["/home/dager/kernel-headers*", "/tmp/kernel-headers*", str(Path.home() / "kernel-headers*")]:
+    for pat in ["/tmp/kernel-headers*", str(Path.home() / "kernel-headers*")]:
         for p in sorted(glob.glob(pat)):
             cand = Path(p)
             if (cand / "include" / "linux" / "kconfig.h").exists():
@@ -1282,6 +1283,7 @@ def run_collector(
     session_leader: int | None = None,
     profile: str = "full",
     progress: dict | None = None,
+    on_started=None,
 ) -> CollectorResult:
     """Launch bpftrace and collect scheduler latency events in real-time.
 
@@ -1428,7 +1430,7 @@ def run_collector(
                 for err_line in proc.stderr:
                     stderr_chunks.append(err_line)
             except Exception:
-                pass
+                logging.getLogger(__name__).exception("Cannot read bpftrace stderr")
 
     stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
     stderr_thread.start()
@@ -1464,6 +1466,8 @@ def run_collector(
         stop_thread.start()
 
     try:
+        if on_started is not None:
+            on_started(proc.pid)
         if output_path is not None:
             output_path.parent.mkdir(parents=True, exist_ok=True)
             output_file = open(output_path, "w", encoding="utf-8")

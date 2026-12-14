@@ -100,8 +100,10 @@ def evaluate_series(rule, points, max_gap_seconds):
                 final_status = "insufficient_data"
                 continue
         value = point["value"]
-        if value is None:
+        if type(value) not in (int, float) or not math.isfinite(value):
             resets += 1
+            value = None
+            point = dict(point, value=None)
         result = detector.update(value)
         final_status = result["status"]
         alarm_count += final_status == "triggered"

@@ -10,8 +10,26 @@
     "reanalyze": "POST /api/v1/runs/{run_id}/analyze",
     "run_decision": "GET /api/v1/runs/{run_id}/decision",
     "comparison_decision": "GET /api/v1/comparisons/{comparison_id}/decision",
+    "window_recommendation": "POST /api/v1/strategies/evaluate-window",
+    "optimizations": "GET /api/v1/optimizations",
+    "start_optimization": "POST /api/v1/optimizations",
+    "optimization": "GET /api/v1/optimizations/{task}",
+    "optimization_control": "POST /api/v1/optimizations/{task}/{action}",
+    "optimization_report": "GET /api/v1/optimizations/{task}/report-view",
+    "optimization_file": "GET /api/v1/optimizations/{task}/files/{filename}",
     "recommendation_detail": "GET /api/v1/recommendations/{recommendation_id}",
     "monitoring_strategies": "GET /api/v1/monitoring/strategies"
+  },
+  "ebpf": {
+    "probe_set": {
+      "enum": [
+        "full",
+        "light",
+        "memory",
+        "sync"
+      ],
+      "default": "full"
+    }
   },
   "guide_url": "/api/v1/interfaces/guide",
   "example_urls": {
@@ -230,6 +248,18 @@
               "default": "ns",
               "title": "Unit",
               "type": "string"
+            },
+            "ret": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Ret"
             }
           },
           "required": [
@@ -1575,6 +1605,198 @@
         "final_decision"
       ],
       "title": "DecisionRecord",
+      "type": "object"
+    },
+    "window_strategy_request": {
+      "$defs": {
+        "StrategyConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "policy": {
+              "default": "gpu_only",
+              "enum": [
+                "gpu_only",
+                "cpu_lru",
+                "cpu_fifo",
+                "cpu_lfu",
+                "cpu_clock",
+                "cpu_sieve",
+                "cpu_random",
+                "cpu_lru2"
+              ],
+              "title": "Policy",
+              "type": "string"
+            },
+            "gpu_policy": {
+              "default": "gpu_lru",
+              "enum": [
+                "gpu_lru",
+                "gpu_lfu",
+                "gpu_clock",
+                "gpu_slru"
+              ],
+              "title": "Gpu Policy",
+              "type": "string"
+            },
+            "gpu_kv_blocks": {
+              "default": 64,
+              "maximum": 100000,
+              "minimum": 1,
+              "title": "Gpu Kv Blocks",
+              "type": "integer"
+            },
+            "cpu_kv_blocks": {
+              "default": 0,
+              "maximum": 100000,
+              "minimum": 0,
+              "title": "Cpu Kv Blocks",
+              "type": "integer"
+            }
+          },
+          "title": "StrategyConfig",
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9_-]{1,100}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Run Id"
+        },
+        "current_config": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StrategyConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "window_seconds": {
+          "default": 60,
+          "maximum": 3600,
+          "minimum": 1,
+          "title": "Window Seconds",
+          "type": "integer"
+        },
+        "candidate_cpu_kv_blocks": {
+          "default": 72,
+          "maximum": 100000,
+          "minimum": 1,
+          "title": "Candidate Cpu Kv Blocks",
+          "type": "integer"
+        }
+      },
+      "title": "WindowStrategyRequest",
+      "type": "object"
+    },
+    "optimization_options": {
+      "additionalProperties": false,
+      "properties": {
+        "max_rounds": {
+          "default": 3,
+          "maximum": 10,
+          "minimum": 1,
+          "title": "Max Rounds",
+          "type": "integer"
+        },
+        "repetitions": {
+          "default": 3,
+          "maximum": 10,
+          "minimum": 3,
+          "title": "Repetitions",
+          "type": "integer"
+        },
+        "max_runs": {
+          "default": 201,
+          "maximum": 1000,
+          "minimum": 1,
+          "title": "Max Runs",
+          "type": "integer"
+        },
+        "max_seconds": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Seconds"
+        },
+        "budgets": {
+          "items": {
+            "type": "integer"
+          },
+          "minItems": 1,
+          "title": "Budgets",
+          "type": "array"
+        },
+        "threshold": {
+          "default": 5,
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Threshold",
+          "type": "number"
+        },
+        "strategy": {
+          "default": "adaptive_lru",
+          "title": "Strategy",
+          "type": "string"
+        },
+        "live": {
+          "default": false,
+          "title": "Live",
+          "type": "boolean"
+        },
+        "policies": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Policies",
+          "type": "array"
+        },
+        "gpu_policies": {
+          "items": {
+            "enum": [
+              "gpu_lru",
+              "gpu_lfu",
+              "gpu_clock",
+              "gpu_slru"
+            ],
+            "type": "string"
+          },
+          "title": "Gpu Policies",
+          "type": "array"
+        },
+        "monitors": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Monitors",
+          "type": "array"
+        },
+        "explore_candidates": {
+          "default": true,
+          "title": "Explore Candidates",
+          "type": "boolean"
+        }
+      },
+      "title": "Options",
       "type": "object"
     }
   },

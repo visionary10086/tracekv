@@ -96,6 +96,7 @@ def correlate(out, manifest, monitoring):
         categories.add(category)
         result["findings"].append({
             "category": category,
+            "coverage": "full_three_layer" if evidence["requests"] else "kernel_cache_only",
             "hypothesis": "kernel_stall_with_kv_pressure_or_reload" if high_kv else "kernel_stall_with_kv_observation",
             "window_start_utc": stamp(start + index * width), "window_end_utc": stamp(min(end, start + (index + 1) * width)),
             "evidence": evidence, "next_action": next_action,

@@ -13,6 +13,8 @@ Project: TraceKV
 
 from __future__ import annotations
 
+import logging
+
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
@@ -94,6 +96,7 @@ def build_unified_snapshot(
             if vllm_adapter.last_window_ms:
                 eff_window_ms = vllm_adapter.last_window_ms
         except Exception:
+            logging.getLogger(__name__).debug("vLLM sampling failed", exc_info=True)
             kv_source = "unavailable"
 
     # Base contract snapshot
@@ -133,7 +136,7 @@ def build_unified_snapshot(
             "mean_us": mean_us,
             "unmatched_switch_count": unmatched,
             "event_count": ev_count,
-            "dropped_count": sched_summary.get("dropped_events_count", 0),
+            "dropped_count": sched_summary.get("dropped_events_count"),
         }
         sys_source = f"{sys_source}+ebpf_sched"
 

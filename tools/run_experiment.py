@@ -89,11 +89,11 @@ def run_id(policy):
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + policy.replace("_", "-") + "-" + uuid4().hex[:10]
 
 
-def validate_config(config):
+def validate_config(config, *, check_paths=True):
     if not isinstance(config,dict):
         raise ValueError("Experiment configuration must be an object")
     cfg = {
-        "model_path": "/opt/tracekv/models/qwen2.5-0.5b-instruct",
+        "model_path": str(Path(os.environ.get("TRACEKV_MODEL_ROOT", "/opt/tracekv/models")) / "qwen2.5-0.5b-instruct"),
         "backend": "vllm", "served_name": "tracekv-model", "vllm_version": "0.11.2",
         "workload_path": "workloads/smoke.jsonl", "policy": "gpu_only",
         "requests": 6, "warmup": 1, "concurrency": 1, "max_tokens": 32,
@@ -135,9 +135,9 @@ def validate_config(config):
         value = cfg[key]
         if value is not None and (isinstance(value, bool) or not isinstance(value, (int,float)) or not math.isfinite(value) or value <= 0):
             raise ValueError(key + " must be a positive finite number or null")
-    if cfg["policy"] != "gpu_only" and cfg["policy"] not in CPU_POLICIES:
+    if not isinstance(cfg["policy"], str) or cfg["policy"] not in ("gpu_only", *CPU_POLICIES):
         raise ValueError("Unknown cache policy")
-    if cfg["gpu_policy"] not in GPU_POLICIES:
+    if not isinstance(cfg["gpu_policy"], str) or cfg["gpu_policy"] not in GPU_POLICIES:
         raise ValueError("Unknown GPU cache policy")
     if (cfg["policy"] == "gpu_only") != (cfg["cpu_kv_blocks"] == 0):
         raise ValueError("gpu_only requires zero CPU blocks; CPU cache policies require positive CPU blocks")
@@ -150,15 +150,17 @@ def validate_config(config):
         raise ValueError("Backend does not match model format")
     cfg["backend"] = backend
     if backend == "llama_cpp":
-        if not is_gguf(model):
+        if check_paths and not is_gguf(model):
             raise ValueError("Expected a local GGUF model file with a valid header")
         if cfg["policy"] != "gpu_only" or cfg["gpu_policy"] != "gpu_lru" or cfg["batch_invariant"]:
             raise ValueError("GGUF uses native llama.cpp caching without vLLM cache policies or batch invariance")
     else:
         if cfg["vllm_version"] != "0.11.2":
             raise ValueError("This runner is verified for vLLM 0.11.2")
-        if not model.is_dir():
+        if check_paths and not model.is_dir():
             raise ValueError("Local model directory does not exist")
+    if not check_paths:
+        return cfg
     workload = Path(cfg["workload_path"])
     if not workload.is_absolute():
         workload = ROOT / workload

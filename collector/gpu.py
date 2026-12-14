@@ -18,6 +18,8 @@ Project: TraceKV
 
 from __future__ import annotations
 
+import logging
+
 import argparse
 import ctypes
 from datetime import datetime, timezone
@@ -76,6 +78,7 @@ class _NvmlDriver:
                         self.initialized = True
                         break
             except Exception:
+                logging.getLogger(__name__).debug("NVML init failed: %s", candidate, exc_info=True)
                 self.lib = None
                 self.initialized = False
 
@@ -98,7 +101,7 @@ class _NvmlDriver:
                 try:
                     cls._instance.lib.nvmlShutdown()
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).exception("NVML shutdown failed")
                 cls._instance.initialized = False
                 cls._instance = None
 
@@ -193,6 +196,7 @@ class _NvmlDriver:
                 "source": "nvml",
             }
         except Exception:
+            logging.getLogger(__name__).exception("NVML sampling failed")
             return None
 
 
@@ -403,7 +407,8 @@ def collect_gpu_metrics(
             "pcie_rx_kb_per_s": None,
             "source": "nvidia-smi",
         }
-    except (subprocess.TimeoutExpired, OSError, ValueError, IndexError):
+    except (subprocess.TimeoutExpired, OSError, ValueError, IndexError) as exc:
+        logging.getLogger(__name__).warning("nvidia-smi sampling failed: %s", exc)
         return base_unavailable
 
 

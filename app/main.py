@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, Query
-from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, FileResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.jobs import ARTIFACTS, Jobs
@@ -27,6 +27,7 @@ monitor = Monitor(os.environ.get("TRACEKV_VLLM_METRICS_URL", "http://127.0.0.1:8
 jobs = Jobs(results_root())
 comparisons = Comparisons(jobs)
 active_optimizer = None
+_analyzing = set()
 # Keep background host sampling out of every managed run, comparison, or optimization.
 from app.runtime import port_busy
 
@@ -64,7 +65,27 @@ async def lifespan(app):
         monitor.close()
 
 
-app = FastAPI(title="TraceKV Linux Monitor", version="0.3", lifespan=lifespan)
+app = FastAPI(title="TraceKV Linux Monitor", version="0.3", lifespan=lifespan, docs_url=None, redoc_url=None)
+
+
+@app.get("/docs", response_class=HTMLResponse, include_in_schema=False)
+def offline_docs():
+    from html import escape
+    schema = app.openapi()
+    sections = []
+    for path, methods in sorted(schema["paths"].items()):
+        for method, operation in methods.items():
+            title = escape(f"{method.upper()} {path} · {operation.get('summary', '')}")
+            body = escape(json.dumps(operation, ensure_ascii=False, indent=2))
+            sections.append(f"<details><summary>{title}</summary><pre>{body}</pre></details>")
+    models = escape(json.dumps(schema.get("components", {}), ensure_ascii=False, indent=2))
+    return ("""<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>TraceKV 接口文档</title>
+    <style>body{font:16px/1.6 system-ui;max-width:75rem;margin:2rem auto;padding:0 1rem;color:#16334a}
+    summary{cursor:pointer;padding:.6rem;border-bottom:1px solid #dfe7ee}pre{background:#f3f7fa;
+    padding:1rem;overflow:auto}a{color:#1758a3}</style><h1>TraceKV 接口文档</h1>
+    <p>展开接口查看参数及响应。 <a href="/openapi.json">OpenAPI JSON</a> ·
+    <a href="/api/v1/interfaces/guide">集成指南</a></p>""" + "".join(sections)
+            + f"<details><summary>数据模型</summary><pre>{models}</pre></details></html>")
 
 
 @app.middleware("http")
@@ -244,10 +265,21 @@ def reanalyze(run_id: str, profile: MonitoringProfile | None = None):
         out = jobs.resolve(run_id)
         with jobs.lock:
             manifest = json.loads((out / "manifest.json").read_text())
+            if not isinstance(manifest, dict) or not isinstance(manifest.get("config"), dict):
+                raise ValueError("Invalid experiment manifest")
             if manifest.get("status") == "running":
                 raise HTTPException(409, "Stop or finish the experiment before offline analysis")
+            if out in _analyzing:
+                raise HTTPException(409, "Analysis already running for this experiment")
+            _analyzing.add(out)
+        try:
             return analyze(out, profile.model_dump() if profile is not None else None)
-    except (OSError, ValueError) as exc:
+        finally:
+            with jobs.lock:
+                _analyzing.discard(out)
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(422, f"Invalid experiment data: {exc}") from exc
+    except OSError as exc:
         raise HTTPException(404, "Experiment data not found") from exc
 
 
@@ -478,6 +510,10 @@ def control_optimization(task: str, action: str):
     try:
         if action == "resume":
             state = get_optimization(task)
+            if state["status"] not in ("paused", "interrupted", "failed"):
+                raise HTTPException(409, "Only paused, failed or interrupted tasks can resume")
+            if not isinstance(state.get("best_config"), dict):
+                raise ValueError("Missing optimizer configuration")
             return schedule_optimization(validate_config(state["best_config"]), task=state["optimization_id"])
         return control(jobs.root, task, action)
     except FileNotFoundError as exc:
@@ -678,11 +714,17 @@ def run_history(run_id: str):
     try:
         out = jobs.resolve(run_id)
         manifest = json.loads((out / "manifest.json").read_text())
+        config = manifest.get("config") if isinstance(manifest, dict) else None
+        if (not isinstance(config, dict) or type(config.get("sample_interval_ms")) is not int
+                or config["sample_interval_ms"] <= 0 or not isinstance(manifest.get("status"), str)):
+            raise ValueError("Missing or invalid manifest config, sample interval or status")
         rows = list(deque((r for r in records(out / "snapshots.jsonl") if not r.get("_invalid_line")),maxlen=180))
         return {"run_id":run_id,"samples":rows,"interval_ms":manifest["config"]["sample_interval_ms"],
                 "status":manifest["status"],"source_status":manifest.get("sources",{})}
-    except (OSError,ValueError) as exc:
-        raise HTTPException(404,"Experiment not found") from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(404, "Experiment not found") from exc
 
 
 @app.get("/api/v1/runs/{run_id}/snapshot")

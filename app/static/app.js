@@ -1720,7 +1720,7 @@
       },
     ];
 
-    if (!specs.some((s) => Number.isFinite(s.val) && s.val > 0)) {
+    if (!specs.some((s) => Number.isFinite(s.val) && s.val >= 0)) {
       container.replaceChildren(
         el("div", { class: "empty-inline", text: "等待加载单次指标对比" })
       );
@@ -1728,11 +1728,11 @@
     }
 
     const cards = specs.map((s) => {
-      const cur = Number.isFinite(s.val) && s.val > 0 ? s.val : 0;
+      const cur = Number.isFinite(s.val) && s.val >= 0 ? s.val : null;
       const baseRaw = s.change?.baseline;
       const hasBase = baseRaw !== null && baseRaw !== undefined && baseRaw !== "" && Number.isFinite(Number(baseRaw)) && Number(baseRaw) > 0;
       const base = hasBase ? Number(baseRaw) : null;
-      const pct = s.change?.relative_change_pct != null
+      const pct = cur == null ? null : s.change?.relative_change_pct != null
         ? Number(s.change.relative_change_pct)
         : hasBase
         ? ((cur - base) / base) * 100
@@ -1740,10 +1740,10 @@
       const isGood = pct != null && (s.lowerIsBetter ? pct <= 0 : pct >= 0);
       const isBad = pct != null && (s.lowerIsBetter ? pct > 2 : pct < -2);
       const pillTone = pct == null ? "pill-neutral" : isGood ? "pill-ok" : isBad ? "pill-alert" : "pill-neutral";
-      const pillText = pct != null ? fmtSignedPct(pct) : "单次基线";
+      const pillText = cur == null ? "未采集" : pct != null ? fmtSignedPct(pct) : "单次基线";
 
       const maxV = Math.max(cur, base || 0, 1);
-      const curPx = Math.max(10, Math.round((cur / maxV) * 64));
+      const curPx = cur > 0 ? Math.max(10, Math.round((cur / maxV) * 64)) : 0;
       const basePx = hasBase ? Math.max(10, Math.round((base / maxV) * 64)) : 0;
 
       const bars = [];
@@ -1759,7 +1759,7 @@
           ])
         );
       }
-      bars.push(
+      if (cur != null) bars.push(
         el("div", { class: "metric-bar-col" }, [
           el("div", {
             class: "metric-bar-fill",
@@ -1776,7 +1776,7 @@
           el("span", { class: `pill ${pillTone}`, text: pillText }),
         ]),
         el("div", { class: "metric-mini-val" }, [
-          document.createTextNode(cur > 0 ? cur.toFixed(1) : "--"),
+          document.createTextNode(cur != null ? cur.toFixed(1) : "--"),
           el("span", { class: "kpi-unit", text: s.unit }),
         ]),
         el("div", { class: "metric-mini-bars" }, bars),
@@ -3729,7 +3729,11 @@
     const evaluateButton = qs("#evaluate-advice-btn");
     budget.value = qs("#batch-cpu-blocks")?.value || "72";
     const controls = [source, duration, budget, evaluateButton];
-    controls.forEach(node => node.disabled = true);
+    const setAdviceBusy = (busy) => {
+      controls.forEach(node => node.disabled = busy);
+      evaluateButton.disabled = busy || isGguf(modelInput.value.trim());
+    };
+    setAdviceBusy(true);
     try {
       const { runs } = await apiJson("/api/v1/runs");
       for (const run of runs) {
@@ -3742,14 +3746,14 @@
     } catch {
       preview.textContent = "未能获取实验列表，仍可使用实时监测。";
     } finally {
-      controls.forEach(node => node.disabled = false);
+      setAdviceBusy(false);
     }
     for (const control of [source, duration, budget]) {
       control.addEventListener("change", () => { preview.textContent = "参数已更新，请重新试算。"; });
     }
     evaluateButton.addEventListener("click", async () => {
       if (!budget.reportValidity()) return;
-      controls.forEach(node => node.disabled = true);
+      setAdviceBusy(true);
       preview.textContent = "正在分析监测窗口…";
       try {
         const body = { window_seconds: Number(duration.value), candidate_cpu_kv_blocks: Number(budget.value) };
@@ -3767,7 +3771,7 @@
       } catch (err) {
         preview.textContent = "策略评估失败：" + err.message;
       } finally {
-        controls.forEach(node => node.disabled = false);
+        setAdviceBusy(false);
       }
     });
   }

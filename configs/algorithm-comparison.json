@@ -1,6 +1,5 @@
 {
   "base_config": {
-    "model_path": "/opt/tracekv/models/qwen2.5-0.5b-instruct",
     "workload_path": "workloads/kv-reuse-pressure.jsonl",
     "policy": "gpu_only",
     "cpu_kv_blocks": 0,

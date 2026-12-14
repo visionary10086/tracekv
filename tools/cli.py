@@ -36,7 +36,7 @@ def _cmd_runs(args) -> int:
         runs = [r for r in runs if r.get("status") == args.status]
     runs = runs[: args.limit]
     if args.json:
-        print(json.dumps({"runs": runs}, ensure_ascii=False, indent=2))
+        print(json.dumps({"runs": runs}, ensure_ascii=False, indent=2, allow_nan=False))
         return 0
     if not runs:
         print("暂无实验记录。")
@@ -55,7 +55,7 @@ def _cmd_comparisons(args) -> int:
     comp = Comparisons(Jobs(args.results_dir))
     items = comp.list()[: args.limit]
     if args.json:
-        print(json.dumps({"comparisons": items}, ensure_ascii=False, indent=2))
+        print(json.dumps({"comparisons": items}, ensure_ascii=False, indent=2, allow_nan=False))
         return 0
     if not items:
         print("暂无多轮对照记录。")
@@ -155,7 +155,7 @@ def _cmd_run(args) -> int:
     code = execute(out, validate_config(manifest["config"]))
     record = load_run_decision_record(out)
     if args.json:
-        print(json.dumps({"run_id": manifest["run_id"], "result_dir": str(out), "exit_code": code, "decision_record": record}, ensure_ascii=False, indent=2))
+        print(json.dumps({"run_id": manifest["run_id"], "result_dir": str(out), "exit_code": code, "decision_record": record}, ensure_ascii=False, indent=2, allow_nan=False))
     else:
         print(f"run_id: {manifest['run_id']} | result_dir: {out}")
         if record:
@@ -190,7 +190,7 @@ def _cmd_compare(args) -> int:
     record = load_comparison_decision_record(folder)
     data = comp.get(cid)
     if args.json:
-        print(json.dumps(data, ensure_ascii=False, indent=2))
+        print(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False))
     else:
         print(f"comparison_id: {cid} | status: {data['manifest']['status']}")
         if record:
@@ -211,6 +211,13 @@ def _add_common(subparser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     return subparser
 
 
+def positive_limit(value):
+    limit = int(value)
+    if limit < 1:
+        raise argparse.ArgumentTypeError("--limit must be positive")
+    return limit
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="TraceKV 统一 CLI：操作实验、策略评估、多轮对照与统一决策报告")
     parser.add_argument("--results-dir", type=Path, default=results_root(), help="实验结果根目录")
@@ -223,11 +230,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_runs = _add_common(sub.add_parser("runs", help="列出历史运行记录"))
     p_runs.add_argument("--status", default=None, help="按状态筛选 (running/completed/failed/interrupted/orphaned)")
-    p_runs.add_argument("--limit", type=int, default=20)
+    p_runs.add_argument("--limit", type=positive_limit, default=20)
     p_runs.set_defaults(func=_cmd_runs)
 
     p_cmps = _add_common(sub.add_parser("comparisons", help="列出多轮对照批次"))
-    p_cmps.add_argument("--limit", type=int, default=20)
+    p_cmps.add_argument("--limit", type=positive_limit, default=20)
     p_cmps.set_defaults(func=_cmd_comparisons)
 
     p_show = _add_common(sub.add_parser("show", help="读取统一决策记录与报告摘要"))

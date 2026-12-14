@@ -15,6 +15,9 @@ MODELS = {"ebpf": EbpfBatch, "cache": CacheBatch}
 
 
 def contracts():
+    from app.optimization import Options
+    from collector.ebpf.probe_registry import PROFILES
+    from contracts.platform import WindowStrategyRequest
     return {
         "interface_version": "1.0",
         "endpoints": {
@@ -27,16 +30,24 @@ def contracts():
             "reanalyze": "POST /api/v1/runs/{run_id}/analyze",
             "run_decision": "GET /api/v1/runs/{run_id}/decision",
             "comparison_decision": "GET /api/v1/comparisons/{comparison_id}/decision",
-            "recommendation": "POST /api/v1/strategies/evaluate",
+            "window_recommendation": "POST /api/v1/strategies/evaluate-window",
+            "optimizations": "GET /api/v1/optimizations",
+            "start_optimization": "POST /api/v1/optimizations",
+            "optimization": "GET /api/v1/optimizations/{task}",
+            "optimization_control": "POST /api/v1/optimizations/{task}/{action}",
+            "optimization_report": "GET /api/v1/optimizations/{task}/report-view",
+            "optimization_file": "GET /api/v1/optimizations/{task}/files/{filename}",
             "recommendation_detail": "GET /api/v1/recommendations/{recommendation_id}",
             "monitoring_strategies": "GET /api/v1/monitoring/strategies",
         },
+        "ebpf": {"probe_set": {"enum": list(PROFILES), "default": "full"}},
         "guide_url": "/api/v1/interfaces/guide",
         "example_urls": {name: "/api/v1/interfaces/examples/" + name for name in ("ebpf", "cache", "strategy-request", "strategy-response")},
         "schemas": {name: model.model_json_schema() for name, model in
                     (("strategy_request", StrategyRequest), ("ebpf_batch", EbpfBatch), ("cache_batch", CacheBatch),
                      ("strategy_advice", StrategyAdvice), ("monitoring_profile", MonitoringProfile),
-                     ("decision_record", DecisionRecord))},
+                     ("decision_record", DecisionRecord), ("window_strategy_request", WindowStrategyRequest),
+                     ("optimization_options", Options))},
         "rules": [
             "一个 batch_id 在同一 run/source 下不可变；同内容重试不重复计数，不同内容返回 409。",
             "事件时钟为 monotonic ns，UTC = clock.wall_ns + timestamp_ns - clock.monotonic_ns。",

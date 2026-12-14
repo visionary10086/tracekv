@@ -106,7 +106,7 @@ systemctl --user restart tracekv-web-8010.service
 | 先比较 GPU，再优化 CPU | 验证分阶段选型 | 可将最大轮次调到 6，CPU 预算填 `72,96`。候选由监测结果和剩余预算决定 |
 | CPU 算法热切换 | 验证模型常驻期间切换 CPU 淘汰策略 | 先将 CPU 卸载改为 CPU LRU，CPU 块数填 72。只允许切换 CPU 算法 |
 
-**先确认触发了淘汰。** 查看 `analysis.json` 中的 `gpu_cache.evicted_blocks` 和 `gpu_policy`。如果两边都没有淘汰，无法展示淘汰算法差异。仓库的 [GPU 压力配置](../configs/gpu-optimization.json) 同时使用 33 个 GPU 块和 512 的模型长度。当前网页没有模型长度输入框，不能仅把块数改成 33 来复现该配置。
+**先确认触发了淘汰。** 查看 `analysis.json` 中的 `gpu_cache.evicted_blocks` 和 `gpu_policy`。如果两边都没有淘汰，无法展示淘汰算法差异。仓库的 [GPU 压力配置](../configs/gpu-optimization.json) 同时使用 33 个 GPU 块和 512 的模型长度。在实验页使用 GPU 压力预设，核对模型长度为 512、GPU 块数为 33。
 
 监测主页可 **暂停闭环**、**继续上次闭环** 或 **停止任务**。暂停在当前子实验结束后保存检查点。查看 [优化任务列表](http://localhost:8010/api/v1/optimizations)，按任务编号找到结果目录中的 `.optimizations/<optimization_id>/history.json`。
 
@@ -124,7 +124,7 @@ systemctl --user restart tracekv-web-8010.service
 | P0 | 排查 CPU 卸载输出一致性 | 配对请求摘要、失败样本及复现配置 |
 | P0 | 复核 GPU 淘汰、CPU 热切换与自动回退 | 实际算法、淘汰数、引擎进程记录、候选理由和最佳配置 |
 | P0 | 细分跨层诊断的优化方向 | 能区分调度争用、同步等待和内存回收，并提出单变量验证方案 |
-| P1 | 补齐界面上的模型长度和压力负载预设 | 网页能完整复现仓库压力配置 |
+| P1 | 核对模型长度和压力负载预设 | 网页参数与仓库压力配置一致 |
 | P1 | 量化采集开销，增加聚合模式及按轮次选探针 | 同一负载下的开销对照、切换原因和缺失指标说明 |
 | P1 | 整理演示材料与可复现报告 | 配置、运行编号、图表、限制说明和可下载报告 |
 

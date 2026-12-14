@@ -284,6 +284,27 @@ class AlgorithmEntryPointTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("vllm"), "Native manager tests require the pinned vLLM environment")
 class NativeReplacementTests(unittest.TestCase):
+    def test_duplicate_and_failed_reservations_preserve_cpu_pool(self):
+        from tools.tracekv_offload import PolicyOffloadingManager
+        from vllm.v1.kv_offload.backends.cpu import CPUBackend
+        backend = CPUBackend(block_size=16, num_blocks=2)
+        manager = PolicyOffloadingManager(backend, "clock", enable_events=True)
+        result = manager.prepare_store([b"A", b"A", b"B"])
+        self.assertEqual(result.block_hashes_to_store, [b"A", b"B"])
+        manager.complete_store([b"A", b"B"])
+        events = list(manager.events)
+        before = manager.blocks.copy()
+        with patch.object(backend, "get_load_store_spec", side_effect=ValueError("failed")):
+            with self.assertRaises(ValueError):
+                manager.prepare_store([b"C"])
+        self.assertEqual(manager.blocks, before)
+        self.assertEqual(list(manager.replacement.entries), list(before))
+        self.assertEqual(list(manager.events), events)
+        self.assertEqual(backend.get_num_free_blocks(), 0)
+        self.assertEqual(manager.prepare_store([b"C"]).block_hashes_evicted, [b"A"])
+        manager.complete_store([b"C", b"C"], success=False)
+        self.assertEqual(backend.get_num_free_blocks(), 1)
+
     def test_live_switch_preserves_blocks_and_rejects_busy_manager(self):
         from tools.tracekv_offload import PolicyOffloadingManager
         from vllm.v1.kv_offload.backends.cpu import CPUBackend

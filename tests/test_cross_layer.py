@@ -37,12 +37,14 @@ class CrossLayerTests(unittest.TestCase):
             self.assertEqual([(x["batch_id"], x["value_ms"]) for x in kernel], [("one", 12)])
             self.assertIn("ttft", result["missing"])
             self.assertEqual(result["aligned_windows"], 0)
+            self.assertEqual(result["findings"][0]["coverage"], "kernel_cache_only")
             self.assertEqual(json.loads((out / "diagnosis_record.json").read_text())["cross_layer"], result)
             append_json(out / "requests.jsonl", {"request_id": 7, "success": True, "ttft_ms": 50,
                         "started_at_utc": "1970-01-01T00:00:01Z", "finished_at_utc": "1970-01-01T00:00:01.2Z"})
             from app.cross_layer import correlate
             aligned = correlate(out, manifest, {"profile": {"thresholds": {"gpu_pressure_ratio": .9}}})
             self.assertEqual(aligned["aligned_windows"], 1)
+            self.assertEqual(aligned["findings"][0]["coverage"], "full_three_layer")
             self.assertEqual(aligned["findings"][0]["evidence"]["requests"], [{"request_id": 7, "ttft_ms": 50}])
 
     def test_managed_batch_and_its_raw_file_count_once(self):

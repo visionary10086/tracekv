@@ -318,6 +318,9 @@ def generate_aligned_snapshots(
 
     has_anchor = wall_anchor_ns is not None and mono_anchor_ns is not None
 
+    from collector.ebpf.probe_registry import PROFILES
+    enabled = summary.get("probes", PROFILES.get(summary.get("probe_set")))
+
     # 2. Ingest scheduler and multi-subsystem kernel stall events
     sched_events: list[tuple[float, float, bool]] = []   # (epoch_sec, latency_us, is_target)
     runwait_events: list[tuple[float, float, bool]] = [] # (epoch_sec, wait_us, is_target)
@@ -672,8 +675,7 @@ def generate_aligned_snapshots(
             "kv_intervals": kv_intervals,
         }
 
-        if "probes" in summary:
-            enabled = summary["probes"]
+        if enabled is not None:
             if "scheduler" not in enabled:
                 snapshot.pop("sched")
             else:
@@ -689,6 +691,18 @@ def generate_aligned_snapshots(
                     system_section["page_faults"].update(minor=None, major=None)
             if "futex" not in enabled:
                 snapshot.pop("synchronization")
+        else:
+            # Legacy files without a profile only establish probes with observed events.
+            if not reclaim_events:
+                memory_stalls_section["direct_reclaim_stall_ms"] = None
+            if not compact_events:
+                memory_stalls_section["compaction_stall_ms"] = None
+            if not (minor_fault_events or major_fault_events):
+                memory_stalls_section.update(minor_page_faults=None, major_page_faults=None)
+            if not (user_fault_events or kernel_fault_events):
+                memory_stalls_section.update(user_page_faults=None, kernel_page_faults=None)
+            if not futex_events:
+                snapshot["synchronization"] = dict.fromkeys(sync_section)
         # Strict validation
         validated = validate_snapshot(snapshot)
         snapshots.append(validated)

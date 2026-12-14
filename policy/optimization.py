@@ -28,11 +28,20 @@ def register_monitor(name, analyze):
     monitors[name] = analyze
 
 
+def _memory_reclaim(analysis):
+    findings = (analysis.get("diagnosis") or {}).get("cross_layer", {}).get("findings") or []
+    return any(isinstance(f, dict) and f.get("category") == "memory_reclaim" for f in findings)
+
+
 def propose(config, analysis, budgets):
+    if not budgets:
+        return None, "no_cpu_budgets"
     monitoring = analysis["kv_monitoring"]
     patch = monitoring["next_detection"]["cache_config_patch"]
     if patch.get("policy") == "gpu_only":
         return dict(config, **patch), "monitoring_recommends_disabling_offload"
+    if _memory_reclaim(analysis):
+        return None, "reduce_cpu_kv_blocks_or_disable_offload"
     decision = analysis.get("decision_record", {}).get("final_decision", {})
     if decision.get("decision") == "defer_for_cpu_contention" or analysis["diagnosis"].get("cross_layer", {}).get("findings"):
         return None, "repeat_with_host_contention_controlled"
@@ -56,6 +65,8 @@ def propose_multi(config, analysis, budgets):
     search = analysis["search"]
     monitoring = analysis["kv_monitoring"]
     diagnosis = analysis.get("diagnosis") or {}
+    if _memory_reclaim(analysis):
+        return None, "reduce_cpu_kv_blocks_or_disable_offload"
     decision = analysis.get("decision_record", {}).get("final_decision", {})
     has_contention = (decision.get("decision") == "defer_for_cpu_contention"
                       or bool(diagnosis.get("cross_layer", {}).get("findings")))
@@ -81,6 +92,8 @@ def propose_multi(config, analysis, budgets):
             return None, "candidates_exhausted"
     if not can_offload:
         return None, "insufficient_host_memory_evidence_or_headroom"
+    if not budgets:
+        return None, "no_cpu_budgets"
     desired = patch.get("cpu_kv_blocks") or config["cpu_kv_blocks"] or min(budgets)
     reuse = analysis.get("block_reuse", {})
     preferred = reuse.get("preferred", {}) if reuse.get("status") == "ranked" else {}
@@ -96,6 +109,8 @@ def propose_multi(config, analysis, budgets):
 
 def evaluate_pairs(pairs, threshold):
     gains = []
+    if not pairs:
+        return "inconclusive", "insufficient_paired_repeats", gains
     identity = pairs[0]["baseline"]["identities"]
     for pair in pairs:
         base, candidate = pair["baseline"], pair["candidate"]

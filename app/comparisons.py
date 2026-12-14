@@ -17,20 +17,20 @@ from app.provenance import build_decision, read_json, output_digest
 from tools.run_experiment import validate_config, write_json, analyze
 
 
-def validate_request(data):
+def validate_request(data, *, preset=False):
     allowed = {"base_config","policies","trace_profiles","repetitions","cpu_kv_blocks","order_seed","effect_threshold_pct","optimization_id"}
     if not isinstance(data,dict) or set(data)-allowed:
         raise ValueError("Unknown comparison fields")
     task = data.get("optimization_id")
     if task is not None and (not isinstance(task, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", task)):
         raise ValueError("Invalid optimization_id")
-    base = validate_config(data.get("base_config",{}))
+    base = validate_config(data.get("base_config",{}), check_paths=not preset)
     if base["backend"] == "llama_cpp":
         raise ValueError("GGUF supports single experiments only")
     policies = data.get("policies",["gpu_only","cpu_lru"])
     traces = data.get("trace_profiles",["off","sampling"])
     for values, valid, name in ((policies,{"gpu_only", *CPU_POLICIES},"policies"),(traces,{"off","sampling","ebpf"},"trace_profiles")):
-        if not isinstance(values,list) or not values or len(set(values))!=len(values) or any(v not in valid for v in values):
+        if not isinstance(values,list) or not values or any(not isinstance(v, str) or v not in valid for v in values) or len(set(values))!=len(values):
             raise ValueError("Invalid unique "+name)
     repetitions = data.get("repetitions",3)
     cpu = data.get("cpu_kv_blocks",72)
@@ -44,7 +44,7 @@ def validate_request(data):
         raise ValueError("order_seed must be a nonnegative 32-bit integer")
     if isinstance(threshold,bool) or not isinstance(threshold,(int,float)) or not math.isfinite(threshold) or not 0<=threshold<=100:
         raise ValueError("effect_threshold_pct must be finite in [0,100]")
-    if "ebpf" in traces:
+    if not preset and "ebpf" in traces:
         try:
             require_profile(capability(), base["ebpf"]["probe_set"])
         except RuntimeError as exc:

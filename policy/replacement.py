@@ -111,7 +111,7 @@ class ReplacementPolicy:
         while len(selected) < count:
             key = self.ring[self.hand]
             self.hand = (self.hand + 1) % len(self.ring)
-            if key not in eligible or key in selected:
+            if key is None or key not in eligible or key in selected:
                 continue
             if self.entries[key].visited:
                 self.entries[key].visited = False

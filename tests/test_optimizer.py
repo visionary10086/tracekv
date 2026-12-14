@@ -141,6 +141,46 @@ class OptimizerTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             Controller(self.root, run).resume(path.parent.name)
 
+    def test_resume_rejects_unregistered_extensions_without_changing_checkpoint(self):
+        def pause(out):
+            self.fixture(out)
+            control(self.root, "latest", "pause")
+
+        path = optimize(self.config, self.root, runner=pause)
+        for options in ({"strategy": "missing"}, {"monitors": ["missing"]}):
+            state = read_json(path)
+            state["options"] = Options().model_dump() | options
+            write_json(path, state)
+            with self.assertRaisesRegex(ValueError, "Unknown strategy or monitoring algorithm"):
+                Controller(self.root, self.fixture).resume(path.parent.name)
+            self.assertEqual(read_json(path), state)
+
+    def test_live_pause_resume_reopens_session_and_keeps_capacity(self):
+        calls = []
+
+        def measure(out, check):
+            self.fixture(out)
+            cfg = read_json(out / "manifest.json")["config"]
+            calls.append((cfg["policy"], cfg["cpu_kv_blocks"]))
+            if len(calls) == 2:
+                control(self.root, "latest", "pause")
+            return {"policy": cfg["policy"]}
+
+        config = dict(self.config, policy="cpu_lru", cpu_kv_blocks=72)
+        with patch("tools.live_cache.LiveSession") as session, patch("tools.live_cache.switch", return_value={}) as switch:
+            session.return_value.measure.side_effect = measure
+            path = Controller(self.root).start(config, Options(live=True, strategy="adaptive_multi",
+                                                              policies=["cpu_lfu"], max_rounds=1))
+            self.assertEqual(read_json(path)["status"], "paused")
+            session.return_value.close.assert_called_once()
+            Controller(self.root).resume(path.parent.name)
+            self.assertEqual(read_json(path)["status"], "completed")
+            self.assertEqual(session.call_count, 2)
+            self.assertEqual(session.return_value.close.call_count, 2)
+            switch.assert_called_once_with(session.return_value.path, "cpu_lru")
+        self.assertEqual(len(calls), 7)
+        self.assertEqual(set(calls), {("cpu_lru", 72), ("cpu_lfu", 72)})
+
     def test_checkpoint_detects_changed_requests(self):
         def pause(out):
             self.fixture(out)

@@ -1894,11 +1894,26 @@ def save_launch_preset(results_root: Path | str, payload: dict[str, Any]) -> dic
     if mode not in ("single", "fixed_comparison", "long_auto_loop"):
         raise ValueError("mode must be single, fixed_comparison, or long_auto_loop")
     run_cfg = payload.get("run_config")
-    cmp_cfg = payload.get("comparison_config") or {}
-    opt_cfg = payload.get("optimization_options") or _default_optimization_options()
+    cmp_cfg = payload.get("comparison_config", {})
+    opt_cfg = payload.get("optimization_options", _default_optimization_options())
     if not isinstance(run_cfg, dict) or not isinstance(cmp_cfg, dict) or not isinstance(opt_cfg, dict):
         raise ValueError("run_config, comparison_config, and optimization_options must be JSON objects")
     from app.optimization import Options
+    from app.comparisons import validate_request
+    from tools.run_experiment import validate_config
+    # Presets may be partial and portable across machines. Resolve paths at launch.
+    def with_defaults(config):
+        if not isinstance(config, dict):
+            raise ValueError("base_config must be an object")
+        if config.get("policy", "gpu_only") != "gpu_only":
+            return {"cpu_kv_blocks": 72, **config}
+        return config
+
+    validate_config(with_defaults(run_cfg), check_paths=False)
+    base = cmp_cfg.get("base_config", run_cfg if mode == "fixed_comparison" else {})
+    if mode != "fixed_comparison" and base == run_cfg:
+        base = {}
+    validate_request({**cmp_cfg, "base_config": with_defaults(base)}, preset=True)
     Options.model_validate(opt_cfg)
     preset = {
         "mode": mode,

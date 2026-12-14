@@ -84,6 +84,8 @@ class DetectorRule(Contract):
 
     @model_validator(mode="after")
     def bounds(self):
+        if "warmup" not in self.model_fields_set:
+            self.warmup = min(8, self.window)
         if self.warmup > self.window:
             raise ValueError("Detector warmup must not exceed window")
         if self.algorithm == "m_of_n" and self.breaches > self.window:

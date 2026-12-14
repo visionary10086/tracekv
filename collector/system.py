@@ -16,6 +16,9 @@ Project: TraceKV
 
 from __future__ import annotations
 
+import logging
+import math
+
 import argparse
 from datetime import datetime, timezone
 import json
@@ -130,9 +133,15 @@ def _read_psi(pressure_dir: str | Path = "/proc/pressure") -> dict[str, float | 
                 tag = parts[0]
                 for item in parts[1:]:
                     if item.startswith("avg10="):
-                        out[tag] = float(item.split("=")[1])
-        except (OSError, ValueError, IndexError):
-            pass
+                        try:
+                            value = float(item.split("=", 1)[1])
+                            if not math.isfinite(value):
+                                raise ValueError("non-finite avg10")
+                            out[tag] = value
+                        except ValueError as exc:
+                            logging.getLogger(__name__).warning("Invalid PSI %s %s: %s", path, tag, exc)
+        except OSError as exc:
+            logging.getLogger(__name__).debug("Cannot read PSI %s: %s", path, exc)
         return out
 
     cpu_p = parse_psi_file(base / "cpu")

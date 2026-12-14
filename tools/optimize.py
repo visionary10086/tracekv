@@ -55,7 +55,7 @@ def command(args):
     if not args.json and (args.config or args.resume):
         print(path)
     else:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
     return 0
 
 
@@ -66,5 +66,5 @@ if __name__ == "__main__":
     arguments(parser)
     try:
         command(parser.parse_args())
-    except (OSError, ValueError, RuntimeError) as exc:
+    except (OSError, ValueError, RuntimeError, KeyError) as exc:
         parser.error(str(exc))

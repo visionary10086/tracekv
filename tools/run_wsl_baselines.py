@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
@@ -29,9 +30,12 @@ def main():
     env=os.environ.copy()
     env.update({'HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1',
                 'VLLM_NO_USAGE_STATS':'1','DO_NOT_TRACK':'1','OMP_NUM_THREADS':'4',
-                'XDG_CACHE_HOME':'/opt/tracekv/cache','HF_HOME':'/opt/tracekv/cache/huggingface',
-                'TRITON_CACHE_DIR':'/opt/tracekv/cache/triton','VLLM_CACHE_ROOT':'/opt/tracekv/cache/vllm',
-                'CUDA_CACHE_PATH':'/opt/tracekv/cache/cuda','TOKENIZERS_PARALLELISM':'false'})
+                'TOKENIZERS_PARALLELISM':'false'})
+    cache = Path(env.get('XDG_CACHE_HOME') or Path.home() / '.cache')
+    for name, suffix in [('HF_HOME', 'huggingface'), ('TRITON_CACHE_DIR', 'triton'),
+                         ('VLLM_CACHE_ROOT', 'vllm'), ('CUDA_CACHE_PATH', 'cuda')]:
+        env.setdefault(name, str(cache / suffix))
+    smi = shutil.which('nvidia-smi') or '/usr/lib/wsl/lib/nvidia-smi'
     command=[sys.executable,str(root/'tools/launch_vllm.py'),
              '--model',args.model,'--expected-version',args.version,
              '--served-name','tracekv-model','--port',str(args.port),
@@ -44,7 +48,7 @@ def main():
         with (args.out/'gpu_samples.jsonl').open('w') as handle:
             while not stop.is_set():
                 try:
-                    r=subprocess.run(['/usr/lib/wsl/lib/nvidia-smi',
+                    r=subprocess.run([smi,
                         '--query-gpu=memory.used,utilization.gpu,temperature.gpu,power.draw',
                         '--format=csv,noheader,nounits'],capture_output=True,text=True,timeout=5)
                     handle.write(json.dumps({'time_utc':datetime.now(timezone.utc).isoformat(),

@@ -1,6 +1,6 @@
 # 缓存替换与时序检测算法
 
-本版缓存路径支持 FIFO、LRU、LFU、CLOCK、SIEVE 和固定种子 Random。检测支持 SMA、EWMA、MAD、CUSUM 和 M-of-N。缓存算法通过真实 vLLM 0.11.2 CPU 卸载执行，时序检测复用实验快照、请求和搬运事件。
+本版缓存路径支持 FIFO、LRU、LRU-2、LFU、CLOCK、SIEVE 和固定种子 Random。检测支持 SMA、EWMA、MAD、CUSUM 和 M-of-N。缓存算法通过真实 vLLM 0.11.2 CPU 卸载执行，时序检测复用实验快照、请求和搬运事件。
 
 ## 缓存算法
 
@@ -8,6 +8,7 @@
 | --- | --- | --- |
 | cpu_fifo | FIFO | 按进入 CPU 缓存的顺序选择可淘汰块 |
 | cpu_lru | LRU | 保留原生 vLLM LRU 语义，作为既有基线 |
+| cpu_lru2 | LRU-2 | 优先淘汰回读不足两次的块，再按倒数第二次、最近一次访问顺序淘汰 |
 | cpu_lfu | LFU | 按完成 CPU 回读次数排序，同频按最近回读时间排序 |
 | cpu_clock | CLOCK | 环形槽位与访问位，插入置位，扫描时给一次机会 |
 | cpu_sieve | SIEVE | FIFO 队列与访问标记，插入未访问，命中只置位，淘汰时清位并扫描 |

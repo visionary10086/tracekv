@@ -1,5 +1,6 @@
 """Traced vLLM 0.11.2 CPU caching with protected block replacement."""
 
+from copy import copy, deepcopy
 import json
 import os
 import threading
@@ -69,27 +70,48 @@ class PolicyOffloadingManager(LRUOffloadingManager):
 
     @serialized
     def prepare_store(self, block_hashes):
-        keys = list(block_hashes)
-        new_keys = [key for key in keys if key not in self.blocks]
-        needed = max(0, len(new_keys) - self.backend.get_num_free_blocks())
+        keys = list(dict.fromkeys(block_hashes))
+        needed = max(0, sum(key not in self.blocks for key in keys) - self.backend.get_num_free_blocks())
         eligible = {key for key, block in self.blocks.items() if block.ref_cnt == 0 and block.is_ready}
-        victims = ([] if self.replacement.algorithm == "lru" else
-                   self.replacement.victims(eligible, needed))
-        if victims is None:
+        if needed > len(eligible):
             return None
-        for key in reversed(victims):
-            self.blocks.move_to_end(key, last=False)
-        result = super().prepare_store(keys)
-        if result is not None:
-            for key in result.block_hashes_evicted:
-                self.replacement.remove(key)
-            for key in result.block_hashes_to_store:
-                self.replacement.insert(key)
+
+        # Stage vLLM 0.11.2 CPUBackend bookkeeping. prepare_store allocates IDs
+        # but does not transfer data. Discard all staged mutations on failure.
+        blocks, backend, events = self.blocks, self.backend, self.events
+        staged = copy(backend)
+        staged.allocated_blocks_free_list = backend.allocated_blocks_free_list.copy()
+        policy = self.replacement
+        if needed and policy.algorithm in ("clock", "sieve", "random"):
+            policy = deepcopy(policy)
+        self.blocks, self.backend = blocks.copy(), staged
+        self.events = [] if events is not None else None
+        try:
+            if needed and policy.algorithm != "lru":
+                for key in reversed(policy.victims(eligible, needed)):
+                    self.blocks.move_to_end(key, last=False)
+            result = super().prepare_store(keys)
+            if result is None:
+                return None
+            staged_blocks, staged_events = self.blocks, self.events
+        finally:
+            self.blocks, self.backend, self.events = blocks, backend, events
+
+        backend.num_allocated_blocks = staged.num_allocated_blocks
+        backend.allocated_blocks_free_list = staged.allocated_blocks_free_list
+        self.blocks = staged_blocks
+        if events is not None:
+            events.extend(staged_events)
+        for key in result.block_hashes_evicted:
+            policy.remove(key)
+        for key in result.block_hashes_to_store:
+            policy.insert(key)
+        self.replacement = policy
         return result
 
     @serialized
     def complete_store(self, block_hashes, success=True):
-        keys = list(block_hashes)
+        keys = list(dict.fromkeys(block_hashes))
         super().complete_store(keys, success)
         if not success:
             for key in keys:
@@ -174,7 +196,7 @@ class TracedLRU:
 
     def prepare_store(self, block_hashes):
         start = thread_time_ns()
-        result = self.manager.prepare_store(block_hashes)
+        result = self.manager.prepare_store(dict.fromkeys(block_hashes))
         spent = thread_time_ns() - start
         if result is not None and result.block_hashes_to_store:
             self.block_event("reserve", result.block_hashes_evicted, manager_cpu_ns=spent)
@@ -182,7 +204,7 @@ class TracedLRU:
         return result
 
     def complete_store(self, block_hashes, success=True):
-        keys = list(block_hashes)
+        keys = list(dict.fromkeys(block_hashes))
         self.manager.complete_store(keys, success)
         if success and keys:
             self.block_event("store", keys)

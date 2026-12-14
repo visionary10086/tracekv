@@ -16,10 +16,12 @@ def serve(host: str = "127.0.0.1", port: int = 8010, results_dir: Path | None = 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--results-dir", type=Path)
     parser.add_argument("--port", type=int, default=8010)
     args = parser.parse_args()
     try:
-        serve(port=args.port)
+        serve(host=args.host, port=args.port, results_dir=args.results_dir)
     except RuntimeError as exc:
         parser.error(str(exc))
 
