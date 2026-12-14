@@ -8,6 +8,7 @@ import sys
 import threading
 
 from contracts.schema import utc_now
+from engine.llamacpp import is_gguf
 from app.runtime import alive, signal_verified, port_busy
 from tools.run_experiment import ROOT, create_run, validate_config, write_json
 
@@ -58,9 +59,16 @@ class Jobs:
         for root in self.model_roots():
             if not root.is_dir():
                 continue
-            for p in sorted(root.iterdir()):
-                resolved = str(p.resolve())
-                if p.is_dir() and (p / "config.json").is_file() and resolved not in seen:
+            children = sorted(root.iterdir())
+            # Keep directory models first so adding GGUF does not switch the default.
+            directories = [p for p in children if p.is_dir()]
+            candidates = [p for p in directories if (p / "config.json").is_file()]
+            for folder in [root, *directories]:
+                candidates.extend(p for p in sorted(folder.glob("*.[gG][gG][uU][fF]"))
+                                  if p.resolve().is_relative_to(root) and is_gguf(p))
+            for candidate in candidates:
+                resolved = str(candidate.resolve())
+                if resolved not in seen:
                     seen.add(resolved)
                     found.append(resolved)
         return found

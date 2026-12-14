@@ -33,6 +33,19 @@ class StrategyRequest(Contract):
     diagnosis: dict | None = None
 
 
+class WindowStrategyRequest(Contract):
+    run_id: Identifier | None = None
+    current_config: StrategyConfig | None = None
+    window_seconds: Annotated[StrictInt, Field(ge=1, le=3600)] = 60
+    candidate_cpu_kv_blocks: Annotated[StrictInt, Field(ge=1, le=100000)] = 72
+
+    @model_validator(mode="after")
+    def source(self):
+        if (self.run_id is None) == (self.current_config is None):
+            raise ValueError("请选择历史实验，或提供实时监测的当前配置。")
+        return self
+
+
 class ClockAnchor(Contract):
     wall_ns: Positive
     monotonic_ns: Count

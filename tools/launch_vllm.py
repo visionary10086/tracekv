@@ -38,6 +38,27 @@ def cpu_lru_config(cpu_blocks, output, eviction_policy="lru", seed=0):
     }
 
 
+def qwen3_awq_cache_args(model, blocks, max_len):
+    """Use the actual FP16 KV budget for the single-GPU Qwen3-8B-AWQ runner."""
+    config = Path(model) / "config.json"
+    if not blocks or not config.is_file():
+        return []
+    cfg = json.loads(config.read_text(encoding="utf-8"))
+    quant = cfg.get("quantization_config") or {}
+    if (cfg.get("model_type") != "qwen3" or cfg.get("hidden_size") != 4096
+            or cfg.get("num_hidden_layers") != 36 or cfg.get("torch_dtype") != "float16"
+            or quant.get("quant_method") != "awq" or quant.get("bits") != 4):
+        return []
+    # Reserve the null block. The other pages must fit at least one complete sequence.
+    page = 16
+    if (blocks - 1) * page < max_len:
+        raise ValueError(f"Qwen3-8B-AWQ needs at least {(max_len + page - 1) // page + 1} GPU KV blocks for {max_len} tokens")
+    # K and V, two bytes per element. Bound prefill workspace separately from KV.
+    per_token = 2 * 2 * cfg["num_hidden_layers"] * cfg["num_key_value_heads"] * cfg["head_dim"]
+    return ["--block-size", str(page), "--kv-cache-memory-bytes", str(blocks * page * per_token),
+            "--enable-chunked-prefill", "--max-num-batched-tokens", "512"]
+
+
 def main():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from policy.replacement import ALGORITHMS
@@ -92,6 +113,7 @@ def main():
         command += ["--revision", args.revision]
     if args.num_gpu_blocks_override is not None:
         command += ["--num-gpu-blocks-override", str(args.num_gpu_blocks_override)]
+        command += qwen3_awq_cache_args(args.model, args.num_gpu_blocks_override, args.max_model_len)
     env = None
     if args.cpu_kv_blocks is not None:
         command += ["--kv-transfer-config",

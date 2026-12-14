@@ -202,7 +202,9 @@ def run_report(out, manifest, analysis):
     gpu = analysis.get("gpu_cache") or {}
     lines = ["# TraceKV 实验报告", "", f"- run_id: {manifest['run_id']}",
              f"- 状态: {manifest['status']}", f"- 策略: {manifest['config']['policy']}",
-             f"- GPU 淘汰算法 {manifest['config'].get('gpu_policy', 'gpu_lru')}，引擎 PID {gpu.get('pid', '未记录')}",
+             ("- llama.cpp · GGUF 原生缓存，按每个并发槽的上下文长度分配，不应用 vLLM 块预算或淘汰算法。"
+              if manifest["config"].get("backend") == "llama_cpp" else
+              f"- GPU 淘汰算法 {manifest['config'].get('gpu_policy', 'gpu_lru')}，引擎 PID {gpu.get('pid', '未记录')}"),
              f"- 正式测量窗口内 GPU 前缀命中 {gpu.get('prefix_block_hits', '—')} 块次，"
              f"分配 {gpu.get('allocated_blocks', '—')} 块次，淘汰 {gpu.get('evicted_blocks', '—')} 块次",
              "- 缓存准备 " + ("常驻服务共享缓存，按窗口预热。" if manifest.get("live_policy") else "新服务启动后执行固定工作负载预热。"),

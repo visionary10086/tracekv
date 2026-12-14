@@ -17,6 +17,7 @@ import time
 from uuid import uuid4
 
 from app.monitor import Monitor
+from engine.llamacpp import LlamaCppAdapter, is_gguf, launch_command
 from app.runtime import identity, PortLease
 from app.collectors import capability, require_profile, SchedulerSession
 from collector.ebpf.probe_registry import PROFILES
@@ -59,7 +60,7 @@ def validate_config(config):
         raise ValueError("Experiment configuration must be an object")
     cfg = {
         "model_path": "/opt/tracekv/models/qwen2.5-0.5b-instruct",
-        "served_name": "tracekv-model", "vllm_version": "0.11.2",
+        "backend": "vllm", "served_name": "tracekv-model", "vllm_version": "0.11.2",
         "workload_path": "workloads/smoke.jsonl", "policy": "gpu_only",
         "requests": 6, "warmup": 1, "concurrency": 1, "max_tokens": 32,
         "gpu_policy": "gpu_lru", "gpu_kv_blocks": 64, "cpu_kv_blocks": 0,
@@ -109,10 +110,21 @@ def validate_config(config):
     for key in ("served_name", "vllm_version", "model_path", "workload_path"):
         if not isinstance(cfg[key], str) or not cfg[key].strip():
             raise ValueError(key + " must be a nonempty string")
-    if cfg["vllm_version"] != "0.11.2":
-        raise ValueError("This runner is verified for vLLM 0.11.2")
-    if not Path(cfg["model_path"]).is_dir():
-        raise ValueError("Local model directory does not exist")
+    model = Path(cfg["model_path"])
+    backend = "llama_cpp" if model.suffix.lower() == ".gguf" else "vllm"
+    if config.get("backend", backend) != backend:
+        raise ValueError("Backend does not match model format")
+    cfg["backend"] = backend
+    if backend == "llama_cpp":
+        if not is_gguf(model):
+            raise ValueError("Expected a local GGUF model file with a valid header")
+        if cfg["policy"] != "gpu_only" or cfg["gpu_policy"] != "gpu_lru" or cfg["batch_invariant"]:
+            raise ValueError("GGUF uses native llama.cpp caching without vLLM cache policies or batch invariance")
+    else:
+        if cfg["vllm_version"] != "0.11.2":
+            raise ValueError("This runner is verified for vLLM 0.11.2")
+        if not model.is_dir():
+            raise ValueError("Local model directory does not exist")
     workload = Path(cfg["workload_path"])
     if not workload.is_absolute():
         workload = ROOT / workload
@@ -377,6 +389,9 @@ def execute(out, cfg, live=None):
     sampling_thread = None
     sampler_stop = threading.Event()
     monitor = Monitor(f"http://{host}:{cfg['port']}/metrics", cfg["sample_interval_ms"] / 1000)
+    gguf = cfg.get("backend") == "llama_cpp"
+    if gguf:
+        monitor.adapter = LlamaCppAdapter(f"http://{host}:{cfg['port']}/metrics")
     monitor.run_id = out.name
     records = []
     manifest.setdefault("sources", {})
@@ -388,10 +403,14 @@ def execute(out, cfg, live=None):
     elif cfg["trace_profile"] == "sampling":
         manifest["sources"]["sched"] = {"status": "disabled", "error": "eBPF not requested in sampling profile"}
     manifest["instrumentation_note"] = "Profile controls platform GPU/system/vLLM sampling and optional eBPF; request logging, GPU block counters and CPU offload hooks are common to all profiles."
+    if gguf:
+        manifest["instrumentation_note"] = "llama.cpp native metrics. vLLM block budgets, eviction policies and stage histograms do not apply."
     coverage = {}
     measurement_start = None
     log = None
     try:
+        if gguf and live:
+            raise ValueError("GGUF requires an isolated experiment")
         if not live:
             lease.acquire(out.name)
             gpu_lease.acquire(out.name)
@@ -410,7 +429,7 @@ def execute(out, cfg, live=None):
             raise RuntimeError("Managed inference experiments require Linux")
         with socket.socket() as probe:
             if server is None and probe.connect_ex((host, cfg["port"])) == 0:
-                raise RuntimeError("vLLM port occupied; this runner will not stop an existing server")
+                raise RuntimeError("Inference port occupied; this runner will not stop an existing server")
         cases = load_cases(Path(cfg["workload_path"]))
         manifest["workload_sha256"] = hashlib.sha256(Path(cfg["workload_path"]).read_bytes()).hexdigest()
         manifest["cache_preparation"] = "fresh server, deterministic cyclic warmup; no per-request reset"
@@ -427,7 +446,8 @@ def execute(out, cfg, live=None):
             if file.exists():
                 manifest[filename + "_sha256"] = hashlib.sha256(file.read_bytes()).hexdigest()
         weight_hashes = []
-        for file in sorted(list(model.glob("*.safetensors")) + list(model.glob("*.bin"))):
+        weights = [model] if gguf else sorted([*model.glob("*.safetensors"), *model.glob("*.bin")])
+        for file in weights:
             digest = hashlib.sha256()
             with file.open("rb") as weight_file:
                 for chunk in iter(lambda: weight_file.read(8 * 1024 * 1024), b""):
@@ -437,22 +457,25 @@ def execute(out, cfg, live=None):
         manifest["model_weights_digest"] = hashlib.sha256(json.dumps(weight_hashes,sort_keys=True).encode()).hexdigest() if weight_hashes else None
         manifest["model_revision"] = None
         manifest["model_identity_note"] = "Local weight files and configs are hashed; upstream weight revision is not independently verified."
-        command = [sys.executable, str(ROOT / "tools/launch_vllm.py"),
-                   "--model", cfg["model_path"], "--expected-version", cfg["vllm_version"],
-                   "--served-name", cfg["served_name"], "--port", str(cfg["port"]),
-                   "--max-model-len", str(cfg["max_model_len"]), "--max-num-seqs", str(cfg["max_num_seqs"]),
-                   "--num-gpu-blocks-override", str(cfg["gpu_kv_blocks"]), "--enforce-eager",
-                   "--gpu-policy", cfg["gpu_policy"],
-                   "--out", str(out / "server")]
-        if cfg["policy"] in CPU_POLICIES:
-            command += ["--cpu-kv-blocks", str(cfg["cpu_kv_blocks"]),
-                        "--cpu-eviction-policy", CPU_POLICIES[cfg["policy"]],
-                        "--cache-policy-seed", str(cfg["seed"])]
-        manifest["server_command"] = command
         env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
                    VLLM_NO_USAGE_STATS="1", DO_NOT_TRACK="1", OMP_NUM_THREADS="4", TRACEKV_RUN_ID=out.name,
                    TOKENIZERS_PARALLELISM="false",
                    VLLM_BATCH_INVARIANT="1" if cfg["batch_invariant"] else "0")
+        if gguf:
+            command = launch_command(cfg, host, env)
+        else:
+            command = [sys.executable, str(ROOT / "tools/launch_vllm.py"),
+                       "--model", cfg["model_path"], "--expected-version", cfg["vllm_version"],
+                       "--served-name", cfg["served_name"], "--port", str(cfg["port"]),
+                       "--max-model-len", str(cfg["max_model_len"]), "--max-num-seqs", str(cfg["max_num_seqs"]),
+                       "--num-gpu-blocks-override", str(cfg["gpu_kv_blocks"]), "--enforce-eager",
+                       "--gpu-policy", cfg["gpu_policy"],
+                       "--out", str(out / "server")]
+            if cfg["policy"] in CPU_POLICIES:
+                command += ["--cpu-kv-blocks", str(cfg["cpu_kv_blocks"]),
+                            "--cpu-eviction-policy", CPU_POLICIES[cfg["policy"]],
+                            "--cache-policy-seed", str(cfg["seed"])]
+        manifest["server_command"] = command
         log = (out / "logs/server-launcher.log").open("w")
         cache_root = Path(os.environ.get("TRACEKV_RUNTIME_CACHE_ROOT", "/opt/tracekv/cache"))
         if cache_root.is_dir():
@@ -482,18 +505,19 @@ def execute(out, cfg, live=None):
             if stop.is_set():
                 raise InterruptedError("Experiment cancelled")
             if server.poll() is not None:
-                raise RuntimeError("vLLM exited; inspect logs/server-launcher.log and server/server.log")
+                raise RuntimeError("Inference server exited; inspect logs/server-launcher.log and server/server.log")
             try:
                 get_resource(base + "/health", 1)
                 break
             except OSError:
                 if time.monotonic() >= deadline:
-                    raise TimeoutError("vLLM startup timed out")
+                    raise TimeoutError("Inference server startup timed out")
                 stop.wait(1)
-        receipt = json.loads((trace_dir / "gpu_policy.json").read_text(encoding="utf-8"))
-        if receipt["gpu_policy"] != cfg["gpu_policy"] or receipt["blocks"] != cfg["gpu_kv_blocks"]:
-            raise RuntimeError("vLLM GPU cache policy or block budget differs from the scheduled configuration")
-        manifest["gpu_cache"] = receipt
+        if not gguf:
+            receipt = json.loads((trace_dir / "gpu_policy.json").read_text(encoding="utf-8"))
+            if receipt["gpu_policy"] != cfg["gpu_policy"] or receipt["blocks"] != cfg["gpu_kv_blocks"]:
+                raise RuntimeError("vLLM GPU cache policy or block budget differs from the scheduled configuration")
+            manifest["gpu_cache"] = receipt
         if live:
             from tools.live_cache import switch
             manifest["live_policy"] = switch(live["socket"], cfg["policy"])
@@ -552,7 +576,7 @@ def execute(out, cfg, live=None):
 
         if sampling_enabled:
             sample()  # counter baseline before the formal measurement
-        gpu_start = read_counters(trace_dir)
+        gpu_start = None if gguf else read_counters(trace_dir)
         manifest["measurement_started_at_utc"] = utc_now()
         measurement_start = time.monotonic()
         manifest["measurement_start_ns"] = time.monotonic_ns()
@@ -588,7 +612,7 @@ def execute(out, cfg, live=None):
                     server = None
                     raise InterruptedError("Experiment cancelled")
                 if server.poll() is not None:
-                    raise RuntimeError("vLLM exited during measurement")
+                    raise RuntimeError("Inference server exited during measurement")
                 if collector is not None and collector.error:
                     raise RuntimeError("Required collector failed: " + collector.error)
                 while next_index < cfg["requests"] and len(pending) < cfg["concurrency"]:
@@ -623,8 +647,9 @@ def execute(out, cfg, live=None):
         manifest["measurement_finished_at_utc"] = utc_now()
         manifest["measurement_end_ns"] = time.monotonic_ns()
         manifest["measurement_seconds"] = time.monotonic() - measurement_start
-        gpu_end = read_counters(trace_dir)
-        manifest["gpu_cache"].update({key: value - gpu_start[key] for key, value in gpu_end.items()})
+        if not gguf:
+            gpu_end = read_counters(trace_dir)
+            manifest["gpu_cache"].update({key: value - gpu_start[key] for key, value in gpu_end.items()})
         manifest["status"] = "completed" if all(r["success"] for r in records) else "failed"
         if manifest["status"] == "failed":
             manifest["error"] = "One or more requests failed"

@@ -99,7 +99,10 @@
     return `${sign}${num.toFixed(1)}%`;
   }
 
+  const isGguf = (path) => /\.gguf$/i.test(path || "");
+
   function cacheLabel(cfg) {
+    if (isGguf(cfg.model_path) || cfg.backend === "llama_cpp") return "llama.cpp 原生缓存";
     const gpu = (cfg.gpu_policy || "gpu_lru").replace("_", "-").toUpperCase();
     const tier = cfg.policy || cfg.strategy_id || "gpu_only";
     return tier === "gpu_only" ? gpu : `${gpu} + ${cfg.strategy_name || tier}`;
@@ -188,6 +191,7 @@
     const rc = preset.run_config || {};
     const cc = preset.comparison_config || {};
     const opt = preset.optimization_options || {};
+    if (isGguf(rc.model_path)) return rc.model_path.split("/").pop() + " · llama.cpp · " + rc.requests + " req";
     if (preset.mode === "long_auto_loop") {
       const scope = opt.gpu_policies?.length && !opt.policies?.length ? "GPU 算法对照" : opt.strategy || "adaptive_lru";
       return `${scope} · ${cacheLabel(rc)} · 最多 ${opt.max_rounds || 3} 轮 · ${rc.requests || 6} req`;
@@ -259,7 +263,7 @@
 
     const concl = record.final_decision || {};
     const pillClass = toneForDecision(concl.decision);
-    const reasonSummary = record.candidate_reasons?.summary;
+    const reasonSummary = formatReasonSummary(record.candidate_reasons);
     const strategyText = record.effective_params?.gpu_policy
       ? cacheLabel({ ...record, gpu_policy: record.effective_params.gpu_policy })
       : record.strategy_name || record.recommended_policy || record.strategy_id || record.policy || "--";
@@ -372,7 +376,7 @@
 
       const basic = rv.basic || {};
       const decision = basic.final_decision || {};
-      const issues = Array.isArray(rv.issues) ? rv.issues : [];
+      const issues = Array.isArray(rv.issues) ? rv.issues.map(formatIssue) : [];
       const diffs = (Array.isArray(rv.config_diff) ? rv.config_diff : []).filter((d) => d.changed);
       const changes = Array.isArray(rv.metric_changes) ? rv.metric_changes : [];
       const baselineRunId = rv.compared_baseline_run_id || prevRunId || "";
@@ -471,7 +475,7 @@
         parts.push(
           el("div", { class: "issue-list" }, issues.slice(0, 4).map((iss) =>
             el("div", { class: `issue-item ${iss.severity || "info"}` }, [
-              el("strong", { class: "text-xs text-strong", text: iss.title || "诊断项" }),
+              el("strong", { class: "text-xs text-strong", title: iss.diagnosisCode, text: iss.title || "诊断项" }),
               el("span", { class: "section-sub", text: iss.detail || "" }),
             ])
           ))
@@ -600,7 +604,15 @@
   }
 
   const DIAG_CODE_LABELS = {
-    NO_RULE_TRIGGERED: "未见瓶颈",
+    NO_RULE_TRIGGERED: "未触发诊断规则",
+    GPU_HIGH_UTILIZATION: "GPU 利用率偏高",
+    DIRECT_RECLAIM_MEMORY_STALL: "内存直接回收阻塞",
+    THP_COMPACTION_STALL: "内存规整阻塞",
+    CPU_PREEMPTION_CONTENTION: "CPU 抢占频繁",
+    HOST_SCHEDULING_CONTENTION: "主机调度竞争",
+    HIGH_PCIE_UTILIZATION: "PCIe 利用率偏高",
+    SYSTEM_MEMORY_IO_PRESSURE: "内存或 I/O 压力偏高",
+    INSUFFICIENT_DATA: "诊断数据不足",
     CPU_SCHED_CONTENTION: "CPU 调度竞争",
     FUTEX_LOCK_CONTENTION: "Futex 锁竞争",
     PAGE_FAULT_SPIKE: "缺页中断激增",
@@ -609,6 +621,43 @@
     GPU_EVICTION_PRESSURE: "GPU 淘汰压力",
     CPU_OFFLOAD_COST: "CPU 回读成本高",
   };
+
+  // Translate at display time so archived runs retain their original diagnostics.
+  const DIAG_DETAILS = {
+    GPU_HIGH_UTILIZATION: "采样期间，GPU 平均利用率较高。仅凭利用率无法判断瓶颈来自计算能力、显存带宽还是其他设备因素。",
+    DIRECT_RECLAIM_MEMORY_STALL: "Linux 内核直接回收内存时，申请内存的线程因等待页面扫描或内存规整而阻塞。",
+    THP_COMPACTION_STALL: "分配内存页时发生内存规整，内核迁移页面延长了 KV 缓存的分配时间。",
+    FUTEX_LOCK_CONTENTION: "工作线程在等待互斥锁或同步屏障时发生阻塞。",
+    CPU_PREEMPTION_CONTENTION: "可运行的线程频繁被抢占，在运行队列中等待 CPU 的时间较长。",
+    HOST_SCHEDULING_CONTENTION: "调度延迟或 CPU 压力指标（PSI）超过参考阈值。请先核对采样范围，再判断是否与推理线程有关。",
+    HIGH_PCIE_UTILIZATION: "采样流量相对 PCIe 链路的参考带宽较高，尚不能确定 KV 传输存在瓶颈。",
+    SYSTEM_MEMORY_IO_PRESSURE: "主机压力指标（PSI）显示内存或 I/O 压力较高。仅凭整机数据无法确定是否与内存换页或 KV 缓存有关。",
+    INSUFFICIENT_DATA: "缺少可用的调度、系统压力（PSI）或 GPU 采样数据，暂时无法判断运行是否正常。",
+    NO_RULE_TRIGGERED: "现有采样指标均未超过设定阈值，未采集的指标仍无法判断。",
+  };
+
+  function formatIssue(issue) {
+    const code = issue.value;
+    if (issue.source !== "diagnosis" || !Object.hasOwn(DIAG_CODE_LABELS, code)) return issue;
+    const raw = issue.detail || "";
+    let detail = DIAG_DETAILS[code] || raw;
+    const timing = raw.match(/\((peak |runwait P99 |P95 )([\d.]+) (ms|us)(?:, window sum ([\d.]+) ms)?\)/);
+    if (timing) {
+      const [, kind, value, unit, total] = timing;
+      const label = { "peak ": "峰值", "runwait P99 ": "排队等待时间 P99", "P95 ": "阻塞时间 P95" }[kind];
+      detail += `${label}为 ${value} ${unit === "us" ? "μs" : "ms"}${total ? `，窗口内累计 ${total} ms` : ""}。`;
+    }
+    return { ...issue, diagnosisCode: code, title: `诊断提示：${DIAG_CODE_LABELS[code]}`, detail };
+  }
+
+  function formatReasonSummary(reasons) {
+    const { summary, bottleneck_hypothesis: code, bottleneck_summary: detail } = reasons || {};
+    if (!summary || !code || !detail) return summary;
+    const issue = formatIssue({ source: "diagnosis", value: code, detail });
+    return issue.diagnosisCode
+      ? summary.replace(`诊断提示[${code}]：${detail}`, `${issue.title}。${issue.detail}`)
+      : summary;
+  }
 
   const LOOP_KEY_BRANCH_NODES = new Set(["evaluate", "accept", "regression", "insufficient", "continue", "report"]);
 
@@ -2466,7 +2515,7 @@
       if (dlJson && rv.urls.decision_json) dlJson.href = rv.urls.decision_json;
     }
 
-    const issues = Array.isArray(rv.issues) ? rv.issues : [];
+    const issues = Array.isArray(rv.issues) ? rv.issues.map(formatIssue) : [];
     setText("#rpt-issue-count", `${issues.length} 项`);
     const issueBox = qs("#rpt-issues");
     if (issueBox) {
@@ -2475,8 +2524,8 @@
           ? issues.map((iss) =>
               el("div", { class: `issue-item ${iss.severity || "info"}` }, [
                 el("div", { class: "flex-between" }, [
-                  el("strong", { class: "text-sm text-strong", text: iss.title || "问题" }),
-                  el("span", { class: "mono section-sub", text: fmtCompactVal(iss.value ?? iss.source ?? "") }),
+                  el("strong", { class: "text-sm text-strong", title: iss.diagnosisCode, text: iss.title || "问题" }),
+                  iss.diagnosisCode ? null : el("span", { class: "mono section-sub", text: fmtCompactVal(iss.value ?? iss.source ?? "") }),
                 ]),
                 el("span", { class: "section-sub", text: iss.detail || "" }),
               ])
@@ -2657,8 +2706,8 @@
           el("dd", { text: cfg.workload_path || "-" }),
           el("dt", { text: "请求 / 并发" }),
           el("dd", { text: `${cfg.requests ?? "-"} / ${cfg.concurrency ?? "-"}` }),
-          el("dt", { text: "GPU / CPU KV" }),
-          el("dd", { text: `${cfg.gpu_kv_blocks ?? "-"} / ${cfg.cpu_kv_blocks ?? "-"}` }),
+          el("dt", { text: isGguf(cfg.model_path) ? "每槽上下文长度" : "GPU / CPU KV" }),
+          el("dd", { text: isGguf(cfg.model_path) ? cfg.max_model_len : `${cfg.gpu_kv_blocks ?? "-"} / ${cfg.cpu_kv_blocks ?? "-"}` }),
         ])
       );
     }
@@ -2950,6 +2999,18 @@
     syncBatchSummary(mode);
   }
 
+  function syncQwen3BlockWarning() {
+    const warning = qs("#qwen3-block-warning");
+    if (!warning) return;
+    const path = qs("#model-path").value.trim();
+    const length = Number(qs("#max-model-len").value);
+    const blocks = Number(qs("#gpu-kv-blocks").value);
+    const required = Math.ceil(length / 16) + 1;
+    warning.hidden = !/\/qwen3-8b-awq\/?$/i.test(path) || !length || blocks >= required;
+    warning.textContent = warning.hidden ? "" :
+      `当前 ${blocks} 块不足。上下文 ${length} 至少需要 ${required} 块（含 1 个保留块）。8 GB 显存可先试 512 上下文、33 块。`;
+  }
+
   function applyPresetToForm(preset) {
     if (!preset) return;
     const mode = preset.mode || "single";
@@ -3003,6 +3064,7 @@
     const gpuOnly = opt.gpu_policies?.length && !opt.policies?.length;
     if (opt.strategy) setVal("#opt-strategy", opt.live ? "live_multi" : gpuOnly ? "gpu_multi" : opt.strategy);
     if (opt.gpu_policies?.length) setVal("#gpu-candidates", opt.gpu_policies.join(","));
+    syncQwen3BlockWarning();
   }
 
   async function saveWorkbenchPreset(redirectHome = false) {
@@ -3064,12 +3126,17 @@
       if (resetVal) cpuInput.value = enabled ? "72" : "0";
     };
 
-    fillSelect("#model-path-options", env.models || [], "path", "name");
     const modelInput = qs("#model-path");
-    if (modelInput && (env.models || []).length && !modelInput.value) {
-      const firstModel = env.models[0];
-      modelInput.value = typeof firstModel === "string" ? firstModel : firstModel.path || "";
+    const modelSelect = qs("#model-path-options");
+    for (const item of env.models || []) {
+      const path = typeof item === "string" ? item : item.path;
+      const file = path.split("/").pop();
+      const name = file.replace(/^gemma-4-e4b[_-]?/i, "Gemma 4 E4B · ").replace(/\.gguf$/i, "");
+      const engine = isGguf(path) ? "llama.cpp" : "vLLM";
+      modelSelect.append(el("option", { value: path, text: name + " · " + engine, title: path }));
     }
+    modelSelect.append(el("option", { value: "", text: "手动输入模型路径…" }));
+    modelInput.value = modelSelect.value;
     const workloadSelect = qs("#workload-path");
     if (workloadSelect) {
       workloadSelect.replaceChildren(
@@ -3138,7 +3205,64 @@
         missing.length ? "当前内核缺少 " + missing.join("、") : "同组对照使用相同探针，预热结束后开始采集。";
       setText("#probe-hint", hint);
     };
-    syncProbes();
+    // Retain the current vLLM form while trying a GGUF model, including unsaved edits.
+    const ggufDefaults = {
+      "#policy": "gpu_only", "#gpu-policy": "gpu_lru", "#cpu-kv-blocks": "0",
+      "#workload-path": "workloads/smoke.jsonl", "#trace-profile": "sampling",
+      "#requests": "6", "#max-tokens": "32", "#concurrency": "1", "#max-model-len": "1024",
+    };
+    let previousForm = null;
+    const syncModel = (initial = false) => {
+      const path = modelInput.value.trim();
+      const gguf = isGguf(path);
+      modelSelect.title = path;
+      if (gguf && !previousForm) {
+        if (!initial) {
+          const mode = qs("#mode-switcher .active")?.dataset.mode || "single";
+          const invariant = qs("#batch-invariant").checked;
+          const fields = Object.keys(ggufDefaults).map((id) => [id, qs(id).value]);
+          previousForm = { mode, invariant, fields };
+          for (const [id, value] of Object.entries(ggufDefaults)) qs(id).value = value;
+        }
+        qs("#policy").value = "gpu_only";
+        qs("#gpu-policy").value = "gpu_lru";
+        qs("#batch-invariant").checked = false;
+        qs('#mode-switcher [data-mode="single"]').click();
+      } else if (!gguf && previousForm) {
+        for (const [id, value] of previousForm.fields) qs(id).value = value;
+        qs("#batch-invariant").checked = previousForm.invariant;
+      }
+      for (const node of qsa('#mode-switcher [data-mode]:not([data-mode="single"]), #policy, #gpu-policy, #gpu-kv-blocks, #batch-invariant, #max-num-seqs, #preset-gpu-pressure-btn, #evaluate-advice-btn')) {
+        node.disabled = gguf;
+      }
+      if (!gguf && previousForm) {
+        qs('#mode-switcher [data-mode="' + previousForm.mode + '"]').click();
+        previousForm = null;
+      }
+      qs("#batch-config-card").hidden = gguf;
+      const qwen3 = /\/qwen3-8b-awq\/?$/i.test(path);
+      const qwenPreset = qs("#qwen3-live-preset");
+      if (qwenPreset) qwenPreset.hidden = !qwen3;
+      syncQwen3BlockWarning();
+      syncCpuBlocksState();
+      syncProbes();
+      setText("#model-hint", gguf
+        ? "llama.cpp 单次实验 · 按上下文长度和并发数分配缓存，不使用 vLLM 块预算或淘汰策略。"
+        : qwen3 ? "vLLM · 8 GB 显存建议从 512 上下文、单并发、33 个 GPU 块开始。"
+        : path ? "vLLM · 支持单次实验、策略对照和自动优化。" : env.model_root_hint || "");
+    };
+    modelSelect.value = modelInput.value;
+    modelInput.hidden = !!modelSelect.value;
+    modelSelect.addEventListener("change", () => {
+      modelInput.hidden = !!modelSelect.value;
+      if (modelSelect.value) modelInput.value = modelSelect.value;
+      else modelInput.select();
+      syncModel();
+    });
+    modelInput.addEventListener("input", () => syncModel());
+    for (const id of ["#max-model-len", "#gpu-kv-blocks"]) {
+      qs(id).addEventListener("input", syncQwen3BlockWarning);
+    }
     qs("#trace-profile").addEventListener("change", syncProbes);
     qs("#probe-set").addEventListener("change", syncProbes);
     qs("#batch-traces")?.addEventListener("input", syncProbes);
@@ -3172,6 +3296,28 @@
         syncWorkbenchModeUi(btn.dataset.mode || "single");
         syncProbes();
       });
+    });
+
+    syncModel(true);
+
+    qs("#qwen3-live-preset")?.addEventListener("click", () => {
+      applyPresetToForm({
+        mode: "long_auto_loop",
+        run_config: {
+          model_path: modelInput.value.trim(), workload_path: "workloads/kv-reuse-pressure.jsonl",
+          policy: "gpu_only", gpu_policy: "gpu_lru", gpu_kv_blocks: 33, cpu_kv_blocks: 0,
+          requests: 100, concurrency: 1, max_tokens: 4, max_model_len: 512, max_num_seqs: 1,
+          warmup: 1, seed: 42, trace_profile: "sampling", sample_interval_ms: 250, batch_invariant: false,
+        },
+        comparison_config: { repetitions: 3 },
+        optimization_options: { strategy: "adaptive_multi", gpu_policies: ["gpu_lru", "gpu_lfu"],
+          policies: ["cpu_lru"], max_rounds: 2, threshold: 5, budgets: [72] },
+      });
+      syncCpuBlocksState(false);
+      syncGpuSearch();
+      syncBatchSummary();
+      syncProbes();
+      showToast("#exp-toast", "已填入 Qwen3 对照参数，先比较 GPU，再优化 CPU。每次 100 请求，最多 2 轮。主页预设未修改。");
     });
 
     qs("#preset-gpu-pressure-btn")?.addEventListener("click", () => {
@@ -3246,6 +3392,29 @@
       }
     });
 
+    async function trackRun(id) {
+      if (id !== activeRunId) return;
+      try {
+        const { manifest } = await apiJson("/api/v1/runs/" + encodeURIComponent(id));
+        if (id !== activeRunId) return;
+        if (manifest.status !== "running") {
+          activeRunId = null;
+          qs("#stop-button").disabled = true;
+          const message = manifest.status === "completed" ? "单次实验已完成" :
+            manifest.status === "interrupted" ? "实验已停止" : "实验失败 · " + (manifest.error || "请查看运行记录");
+          qs("#status-line").replaceChildren(message + " · ",
+            el("a", { href: "/report?run_id=" + encodeURIComponent(id), text: "查看实验报告" }));
+          return;
+        }
+        const done = manifest.recorded_requests || 0;
+        const progress = manifest.phase === "measuring" ? done + "/" + manifest.config.requests : "正在准备模型和负载";
+        setText("#status-line", progress + " · " + id);
+      } catch {
+        setText("#status-line", "暂时无法获取进度，正在重试…");
+      }
+      window.setTimeout(() => trackRun(id), 2000);
+    }
+
     qs("#run-form")?.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       const activeMode = qs("#mode-switcher .seg-btn.active")?.dataset?.mode || "single";
@@ -3257,6 +3426,7 @@
         const runCfg = collectRunFormConfig();
         const run = await apiJson("/api/v1/runs", { method: "POST", body: JSON.stringify(runCfg) });
         activeRunId = run.run_id;
+        trackRun(activeRunId);
         qs("#stop-button").disabled = false;
         setText("#status-line", `正在运行 ${activeRunId}…`);
         showToast("#exp-toast", `单次实验已启动：${activeRunId}`);
@@ -3299,43 +3469,94 @@
       }
     });
 
-    qs("#evaluate-advice-btn")?.addEventListener("click", async () => {
-      const box = qs("#advice-preview");
+    const source = qs("#advice-source");
+    const duration = qs("#advice-window");
+    const budget = qs("#advice-budget");
+    const preview = qs("#advice-preview");
+    const evaluateButton = qs("#evaluate-advice-btn");
+    budget.value = qs("#batch-cpu-blocks")?.value || "72";
+    const controls = [source, duration, budget, evaluateButton];
+    controls.forEach(node => node.disabled = true);
+    try {
+      const { runs } = await apiJson("/api/v1/runs");
+      for (const run of runs) {
+        const cfg = run.config || {};
+        if (run.status !== "completed" || !run.measurement_finished_at_utc ||
+            cfg.trace_profile === "off" || cfg.backend === "llama_cpp" || isGguf(cfg.model_path)) continue;
+        source.append(el("option", { value: run.run_id, text: cacheLabel(cfg) + " · " + run.run_id }));
+      }
+      if (source.options.length > 1) source.selectedIndex = 1;
+    } catch {
+      preview.textContent = "未能获取实验列表，仍可使用实时监测。";
+    } finally {
+      controls.forEach(node => node.disabled = false);
+    }
+    for (const control of [source, duration, budget]) {
+      control.addEventListener("change", () => { preview.textContent = "参数已更新，请重新试算。"; });
+    }
+    evaluateButton.addEventListener("click", async () => {
+      if (!budget.reportValidity()) return;
+      controls.forEach(node => node.disabled = true);
+      preview.textContent = "正在分析监测窗口…";
       try {
-        const cfg = collectRunFormConfig();
-        let snapshot = null;
-        try {
-          snapshot = await apiJson("/api/v1/snapshot");
-        } catch {
-          const runsPayload = await apiJson("/api/v1/runs").catch(() => ({ runs: [] }));
-          const latestRun = (runsPayload.runs || []).find((r) => r.status === "completed") || (runsPayload.runs || [])[0];
-          if (latestRun) {
-            snapshot = await apiJson(`/api/v1/runs/${encodeURIComponent(latestRun.run_id)}/snapshot`).catch(() => null);
-          }
+        const body = { window_seconds: Number(duration.value), candidate_cpu_kv_blocks: Number(budget.value) };
+        if (source.value) {
+          body.run_id = source.value;
+        } else {
+          const { model_path, policy, gpu_policy, gpu_kv_blocks, cpu_kv_blocks } = collectRunFormConfig();
+          if (isGguf(model_path)) throw new Error("实时试算仅支持 vLLM 缓存策略。");
+          body.current_config = { policy, gpu_policy, gpu_kv_blocks, cpu_kv_blocks };
         }
-        if (!snapshot) {
-          if (box) box.textContent = "暂无实时采样或历史快照可用于策略试算；请先运行一次实验或开启实时采样。";
-          return;
-        }
-        const evalRes = await apiJson("/api/v1/strategies/evaluate", {
-          method: "POST",
-          body: JSON.stringify({
-            snapshot,
-            current_config: {
-              policy: cfg.policy,
-              gpu_policy: cfg.gpu_policy,
-              gpu_kv_blocks: cfg.gpu_kv_blocks,
-              cpu_kv_blocks: cfg.cpu_kv_blocks,
-            },
-            candidate_cpu_kv_blocks: Number(qs("#batch-cpu-blocks")?.value || 72),
-          }),
+        const advice = await apiJson("/api/v1/strategies/evaluate-window", {
+          method: "POST", body: JSON.stringify(body),
         });
-        const rec = evalRes.decision_record || evalRes;
-        renderDecisionCard(box, rec);
+        renderWindowAdvice(preview, advice);
       } catch (err) {
-        if (box) box.textContent = `策略评估失败：${err.message}`;
+        preview.textContent = "策略评估失败：" + err.message;
+      } finally {
+        controls.forEach(node => node.disabled = false);
       }
     });
+  }
+
+  function renderWindowAdvice(box, advice) {
+    const e = advice.evidence;
+    const base = e.current_config;
+    const next = advice.config_patch;
+    const metric = key => e.metrics[key].value;
+    const pct = n => n == null ? "—" : (100 * n).toFixed(1) + "%";
+    const seconds = (Date.parse(e.end) - Date.parse(e.start)) / 1000;
+    const changed = next.policy !== base.policy || next.gpu_policy !== base.gpu_policy;
+    const label = advice.reason_codes.includes("INSUFFICIENT_DATA") ? "证据不足，保留" : changed ? "建议对照" : "建议保留";
+    const blocks = e.block_reuse;
+    const facts = [
+      ["本地前缀命中率", pct(metric("prefix_hit_ratio"))],
+      ["连续高占用", fmtNum(metric("kv_high_usage_streak"), 0, "次")],
+      ["最低可用内存", fmtNum(metric("host_available_mb_min"), 0, "MB")],
+      ["KV 占用峰值", pct(metric("kv_usage_peak"))],
+      ["总前缀命中率", pct(metric("total_hit_ratio"))],
+      ["回载 P95", fmtNum(metric("reload_ms_p95"), 1, "ms")],
+    ];
+    if (e.case_reuse.requests) facts.push(["重复用例请求", e.case_reuse.repeats + " / " + e.case_reuse.requests]);
+    if (blocks.loads != null) facts.push(["块加载次数", blocks.loads], ["淘汰前未加载", pct(blocks.unused_eviction_fraction)],
+      ["稳定热点加载占比", pct(blocks.stable_hot_load_fraction)], ["短间隔复用占比", pct(blocks.recent_repeat_fraction)]);
+    const matches = e.candidates.filter(c => c.reason && !c.selected);
+    box.replaceChildren(
+      el("strong", { text: label + " " + cacheLabel(next) }),
+      el("div", { class: "mt-2", text: advice.reason }),
+      el("div", { class: "section-sub mt-2", text: "基线 " + cacheLabel(base) + " · GPU " + next.gpu_kv_blocks +
+        " 块 · CPU " + base.cpu_kv_blocks + " → " + next.cpu_kv_blocks + " 块" }),
+      el("div", { class: "section-sub", text: (e.source === "live" ? "实时监测" : e.run_id) +
+        " · 实际覆盖 " + seconds.toFixed(1) + " 秒 · " + e.samples + " 次采样" }),
+      el("div", { class: "decision-meta mt-3" }, facts.map(([name, value]) =>
+        el("div", { class: "decision-meta-item" }, [
+          el("span", { class: "decision-meta-label", text: name }),
+          el("span", { class: "decision-meta-val", text: value }),
+        ]))),
+      ...matches.map(c => el("div", { class: "section-sub mt-2", text: "其他对照 · " + c.id + "　" + c.reason })),
+      el("div", { class: "field-help mt-2", text: (blocks.loads == null ? "无 CPU 块事件，无法判断具体的块淘汰规律。" : "") +
+        " 用例重复不等同于块命中。请在相同负载下重复对照，核实首字延迟与吞吐量。" })
+    );
   }
 
   // ---------- Bootstrap ----------

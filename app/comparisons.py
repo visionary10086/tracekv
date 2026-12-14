@@ -25,6 +25,8 @@ def validate_request(data):
     if task is not None and (not isinstance(task, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", task)):
         raise ValueError("Invalid optimization_id")
     base = validate_config(data.get("base_config",{}))
+    if base["backend"] == "llama_cpp":
+        raise ValueError("GGUF supports single experiments only")
     policies = data.get("policies",["gpu_only","cpu_lru"])
     traces = data.get("trace_profiles",["off","sampling"])
     for values, valid, name in ((policies,{"gpu_only", *CPU_POLICIES},"policies"),(traces,{"off","sampling","ebpf"},"trace_profiles")):

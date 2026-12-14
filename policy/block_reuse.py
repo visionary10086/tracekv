@@ -4,7 +4,7 @@ import json
 from statistics import median
 
 
-def summarize(path, start, end, capacity):
+def summarize(path, start, end, capacity, *, run_id=None):
     result = {"status": "insufficient_data", "preferred": {}, "source": path.name}
     if not start or not end or end <= start or not capacity or not path.is_file():
         return result
@@ -15,6 +15,8 @@ def summarize(path, start, end, capacity):
     with path.open(encoding="utf-8") as stream:
         for line in stream:
             row = json.loads(line)
+            if row.get("synthetic") or (run_id and row.get("run_id") != run_id):
+                continue
             t = row["monotonic_ns"]
             if not start <= t < end:
                 continue

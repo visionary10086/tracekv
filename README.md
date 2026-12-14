@@ -11,6 +11,27 @@
 - 并发 1、2、4 各三轮，每轮 30 次正式请求，共 270/270 成功。原始结果见 `results/20261101-wsl-02/`，解释和限制见 [阶段测试报告](docs/队长阶段测试报告_2026-11-01.md)。
 - 这些是短提示小模型基线，缓存状态未重置；没有验证 eBPF 开销、真实 KV 迁移或长上下文性能。
 
+## 在工作台切换本地模型
+
+打开 [实验工作台](http://127.0.0.1:8010/experiments)，在「推理模型」选择 Qwen 或 Gemma 4 E4B。工作台会扫描模型根目录（默认 `/opt/tracekv/models`，可设置 `TRACEKV_MODEL_ROOT`）中的 Hugging Face 模型目录，以及根目录和一级子目录中的 GGUF 文件。切换模型不会覆盖主页预设，点击「保存为主页启动预设」才会保存。
+
+Gemma 4 E4B GGUF 使用本地 llama.cpp b12359。若安装位置不同，将 `TRACEKV_LLAMA_SERVER` 指向可执行的 `llama-server`。选择 GGUF 后默认使用短负载和普通采样。每个并发槽的上下文长度决定缓存预算，仅支持单次实验。vLLM 专用的淘汰策略、CPU 卸载、块预算和多轮优化仍需选择目录模型。未采集到的 KV 占用率和前缀命中率保留为空。
+
+### Qwen3-8B-AWQ 在 8 GB 显卡上的自动对照
+
+把 [Qwen3-8B-AWQ](https://huggingface.co/Qwen/Qwen3-8B-AWQ/tree/4da05a8edb55c6046cce958586c33b61da07bb79) 的完整目录放在 `/opt/tracekv/models/Qwen3-8B-AWQ`。工作台选择该模型，点击「加载 Qwen3 8GB 自动优化预设」，再启动对照。预设使用单并发、512 上下文、每次 100 个正式请求、每个请求最多 4 个生成 token，适合检查缓存行为和首 token 延迟。它不衡量长回答质量。原有主页预设需主动保存才会更改。
+
+默认从 GPU-LRU 开始，第一轮比较 GPU-LFU，第二轮由优化器根据监测结果选择 CPU 候选。每轮做三组配对，最多启动 13 次模型。通过 CLI 复现实验可使用
+
+```bash
+/opt/tracekv/venv/bin/python -m tools.optimize --config configs/qwen3-8b-awq.json \
+  --strategy adaptive_multi --gpu-policies gpu_lru gpu_lfu \
+  --policies cpu_lru cpu_fifo cpu_lfu cpu_clock cpu_sieve cpu_random cpu_lru2 \
+  --cpu-budgets 72 --max-rounds 2 --repetitions 3 --max-seconds 2400
+```
+
+单 GPU 下，这个模型的 FP16 KV 每块占 2.25 MiB，33 块包含一个保留块，可容纳 512 个 token。启动器显式设置 KV 字节数，另需为权重和运行时留出显存。其他模型沿用原启动参数。工作区有未提交改动、同一请求的输出不一致或样本不够时，优化器不会采纳候选。只想验证 CPU 热切换时可用 `configs/qwen3-8b-awq-live.json` 配合 `--strategy adaptive_multi --live`。如果监测要求切换到纯 GPU，热切换模式会提前结束。
+
 ## Linux 可视化监测平台
 
 首次演示、采集验收、策略对照和后续开发任务见 [TraceKV 后续任务与 Web 验收流程](docs/tracekv-web-validation.md)。

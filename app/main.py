@@ -16,7 +16,7 @@ from tools.run_experiment import validate_config
 from app.comparisons import Comparisons
 from app.provenance import DecisionInput, TraceProfile
 from app import integrations
-from contracts.platform import EbpfBatch, CacheBatch, StrategyRequest, StrategyAdvice
+from contracts.platform import EbpfBatch, CacheBatch, StrategyRequest, StrategyAdvice, WindowStrategyRequest
 from contracts.monitoring import MonitoringProfile
 from policy.interface import GPU_STRATEGIES, STRATEGIES, evaluate
 from app.monitor import Monitor
@@ -162,6 +162,17 @@ def strategy_recommendation(request: StrategyRequest):
         raise HTTPException(422, str(exc)) from exc
 
 
+@app.post("/api/v1/strategies/evaluate-window", tags=["Cache strategy"], response_model=StrategyAdvice)
+def window_recommendation(request: WindowStrategyRequest):
+    from app.window_advice import recommend
+    try:
+        return recommend(jobs, monitor, request)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "未找到实验或测量记录。") from exc
+    except (ValueError, KeyError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 @app.get("/api/v1/recommendations/{recommendation_id}", tags=["Cache strategy"])
 def recommendation_detail(recommendation_id: str):
     from app.recommendations import get
@@ -249,7 +260,7 @@ def environment():
         "models": models,
         "model_root": primary_root,
         "model_roots": [str(r) for r in model_roots],
-        "model_root_hint": None if models else f"未在 {primary_root} 检测到包含 config.json 的模型目录；可设置 TRACEKV_MODEL_ROOT 或放入本地 models/ 目录。",
+        "model_root_hint": None if models else f"未在 {primary_root} 检测到包含 config.json 的模型目录或 GGUF 文件；可设置 TRACEKV_MODEL_ROOT 或放入本地 models/ 目录。",
         "workloads": [str(p.relative_to(root)) for p in sorted((root / "workloads").glob("*.jsonl"))],
         "metrics_url": os.environ.get("TRACEKV_VLLM_METRICS_URL", "http://127.0.0.1:8000/metrics"),
         "limitations": ["eBPF 自动采集取决于本机 bpftrace 与权限；能力检查不代表探针已挂载", "整卡 GPU / 整机内存指标", "单进程单实验运行"],

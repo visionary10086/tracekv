@@ -60,7 +60,7 @@ class Monitor:
             "system": {key: value for key, value in system.items() if key not in ("run_id", "timestamp", "source")},
             "gpu": gpu, "kv": kv,
             "sources": {"system": system["source"], "gpu": gpu["source"],
-                        "kv": "vllm" if statuses["kv"]["status"] == "ok" else "unavailable"},
+                        "kv": getattr(self.adapter, "name", "vllm") if statuses["kv"]["status"] == "ok" else "unavailable"},
             "source_status": statuses,
             "scope": {"gpu": "device_index_0", "system": "whole_host"},
         }

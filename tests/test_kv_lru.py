@@ -15,6 +15,21 @@ import run_kv_lru
 
 
 class CacheExperimentTests(unittest.TestCase):
+    def test_qwen3_awq_fixed_pages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = {"model_type": "qwen3", "num_hidden_layers": 36, "hidden_size": 4096,
+                   "num_key_value_heads": 8, "head_dim": 128, "torch_dtype": "float16",
+                   "quantization_config": {"quant_method": "awq", "bits": 4}}
+            path = Path(directory) / "config.json"
+            path.write_text(json.dumps(cfg))
+            args = launch_vllm.qwen3_awq_cache_args(directory, 33, 512)
+            self.assertEqual(int(args[args.index("--kv-cache-memory-bytes") + 1]), 33 * 16 * 147456)
+            self.assertEqual(launch_vllm.qwen3_awq_cache_args(directory, None, 512), [])
+            with self.assertRaisesRegex(ValueError, "33 GPU KV blocks"):
+                launch_vllm.qwen3_awq_cache_args(directory, 32, 512)
+            path.write_text(json.dumps(dict(cfg, model_type="qwen2")))
+            self.assertEqual(launch_vllm.qwen3_awq_cache_args(directory, 33, 512), [])
+
     def test_launcher_enables_native_lru_through_pinned_spec(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "server"

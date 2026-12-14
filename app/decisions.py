@@ -79,7 +79,12 @@ def _write_json(path: Path, value: dict[str, Any]) -> None:
 
 def extract_effective_params(config: dict[str, Any] | None) -> dict[str, Any]:
     cfg = config or {}
-    return {field: cfg.get(field) for field, _ in CONFIG_FIELDS if field in cfg}
+    params = {field: cfg.get(field) for field, _ in CONFIG_FIELDS if field in cfg}
+    if cfg.get("backend") == "llama_cpp":
+        for field in ("gpu_policy", "gpu_kv_blocks", "cpu_kv_blocks", "batch_invariant"):
+            params.pop(field, None)
+        params.update(backend="llama_cpp", max_model_len=cfg.get("max_model_len"))
+    return params
 
 
 def build_config_diff(
@@ -177,8 +182,9 @@ def build_advice_decision_record(
         decision_code, label, next_action = "defer_for_cpu_contention", "先做 CPU 竞争对照，暂缓调整缓存", "compare_cpu_contention"
     elif changed:
         decision_code = "propose_candidate_policy"
-        label = f"建议下一轮试验 {strategy_display_name(strategy_id)}"
-        next_action = f"compare_{strategy_id}"
+        target = patch["gpu_policy"] if any(d["field"] == "gpu_policy" for d in changed) else strategy_id
+        label = f"建议下一轮试验 {strategy_display_name(target)}"
+        next_action = f"compare_{target}"
     else:
         decision_code, label, next_action = "keep_baseline", "保留当前策略配置", "observe"
 
@@ -187,6 +193,9 @@ def build_advice_decision_record(
     current_metrics = {
         "prefix_hit_ratio": _finite_number(snap_kv.get("prefix_hit_ratio")),
     }
+    window_metrics = advice.get("evidence", {}).get("metrics")
+    if window_metrics:
+        current_metrics = {name: metric["value"] for name, metric in window_metrics.items()}
     record = {
         "schema_version": "1.0",
         "record_kind": "advice_preview",
@@ -209,7 +218,7 @@ def build_advice_decision_record(
         },
         "config_diff": build_config_diff(current_config, merged_next),
         "next_config_diff": [],
-        "metric_changes": build_metric_changes({}, current_metrics, scope="snapshot"),
+        "metric_changes": build_metric_changes({}, current_metrics, scope="window" if window_metrics else "snapshot"),
         "final_decision": {
             "decision": decision_code,
             "label": label,
@@ -1188,6 +1197,8 @@ def build_run_report_view(
         telemetry=telemetry,
         is_running=(status == "running"),
     )
+    if cfg.get("backend") == "llama_cpp":
+        collect_channels["kv"]["label"] = "llama.cpp /metrics"
     if status == "running":
         is_measuring = phase == "measuring"
         is_stopping = phase == "stopping"
@@ -1239,9 +1250,10 @@ def build_run_report_view(
             "strategy_id": record.get("strategy_id"),
             "strategy_name": record.get("strategy_name"),
             "trace_profile": trace_profile,
-            "gpu_policy": cfg.get("gpu_policy", "gpu_lru"),
+            "backend": cfg.get("backend", "vllm"),
+            "gpu_policy": None if cfg.get("backend") == "llama_cpp" else cfg.get("gpu_policy", "gpu_lru"),
             "gpu_cache": manifest.get("gpu_cache"),
-            "gpu_kv_blocks": cfg.get("gpu_kv_blocks"),
+            "gpu_kv_blocks": None if cfg.get("backend") == "llama_cpp" else cfg.get("gpu_kv_blocks"),
             "cpu_kv_blocks": cfg.get("cpu_kv_blocks"),
             "successful_requests": summary.get("successful_requests"),
             "planned_requests": cfg.get("requests"),

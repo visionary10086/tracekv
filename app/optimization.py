@@ -135,6 +135,8 @@ class Controller:
 
     def start(self, config, options, *, background=False):
         config = validate_config(config)
+        if config["backend"] == "llama_cpp":
+            raise ValueError("GGUF does not support vLLM cache optimization")
         if options.live:
             if config["policy"] not in CPU_POLICIES or options.strategy != "adaptive_multi":
                 raise ValueError("Live optimization requires a CPU cache and adaptive_multi")

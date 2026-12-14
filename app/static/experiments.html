@@ -90,15 +90,17 @@
               <div class="form-section-title">模型与负载</div>
               <div class="grid-3-2">
                 <label class="field-group">
-                  <span class="field-label">推理模型路径 <code>model_path</code></span>
-                  <input id="model-path" class="glass-input" type="text" list="model-path-options" placeholder="未探测到本地模型，可手动输入目录或保留预设">
-                  <datalist id="model-path-options"></datalist>
+                  <span class="field-label">推理模型 <code>model_path</code></span>
+                  <select id="model-path-options" class="glass-select" aria-label="推理模型"></select>
+                  <input id="model-path" class="glass-input" type="text" aria-label="手动输入模型路径" placeholder="模型目录或 GGUF 文件路径" hidden>
+                  <span id="model-hint" class="field-help" role="status"></span>
                 </label>
                 <label class="field-group">
                   <span class="field-label">测试负载文件 <code>workload_path</code></span>
                   <select id="workload-path" class="glass-select"></select>
                 </label>
               </div>
+              <button id="qwen3-live-preset" class="btn" type="button" hidden>加载 Qwen3 8GB 自动优化预设</button>
             </div>
 
             <div class="form-section">
@@ -115,6 +117,7 @@
                 <label class="field-group">
                   <span class="field-label">GPU KV Blocks</span>
                   <input id="gpu-kv-blocks" class="glass-input num" type="number" value="64" min="1" max="100000">
+                  <span id="qwen3-block-warning" class="field-help" role="status" hidden></span>
                 </label>
                 <label class="field-group">
                   <span class="field-label">CPU KV Blocks <code>Swap 上限</code></span>
@@ -131,7 +134,7 @@
                   <span class="field-label">Trace 采集规格 <code>trace_profile</code></span>
                   <select id="trace-profile" class="glass-select">
                     <option value="off">off（关闭采样）</option>
-                    <option value="sampling" selected>sampling（GPU/主机/vLLM 采样）</option>
+                    <option value="sampling" selected>sampling（GPU/主机/推理引擎采样）</option>
                     <option value="ebpf">ebpf（内核探针 + 采样）</option>
                   </select>
                 </label>
@@ -309,14 +312,36 @@
       <details class="glass-collapse">
         <summary>
           <span>策略预评估与推荐配置试算</span>
-          <span class="pill">strategy evaluate</span>
+          <span class="pill">时间窗口分析</span>
         </summary>
         <div class="collapse-body">
-          <div class="section-head">
-            <span class="section-sub">基于当前配置或最近一次运行，在线试算推荐候选策略与原因依据</span>
+          <div class="grid-3">
+            <label class="field-group">
+              <span class="field-label">监测来源</span>
+              <select id="advice-source" class="glass-select">
+                <option value="">实时监测 · 使用表单配置</option>
+              </select>
+            </label>
+            <label class="field-group">
+              <span class="field-label">回看时长</span>
+              <select id="advice-window" class="glass-select">
+                <option value="5">最近 5 秒</option>
+                <option value="30">最近 30 秒</option>
+                <option value="60" selected>最近 1 分钟</option>
+                <option value="300">最近 5 分钟</option>
+                <option value="1800">最近 30 分钟</option>
+              </select>
+            </label>
+            <label class="field-group">
+              <span class="field-label">首次启用 CPU 卸载的块预算</span>
+              <input id="advice-budget" class="glass-input num" type="number" value="72" min="1" max="100000">
+            </label>
+          </div>
+          <div class="section-head mt-3">
+            <span class="section-sub">历史实验使用原配置，从正式测量结束时回看。至少需要 3 次连续采样。</span>
             <button id="evaluate-advice-btn" class="btn btn-sm" type="button">试算推荐策略</button>
           </div>
-          <div id="advice-preview" class="glass-inset text-sm">点击“试算推荐策略”查看结构化建议…</div>
+          <div id="advice-preview" class="glass-inset text-sm" aria-live="polite">试算只生成下一轮建议，不修改运行中的服务。</div>
         </div>
       </details>
 
@@ -332,6 +357,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=13"></script>
+  <script src="/static/app.js?v=16-window"></script>
 </body>
 </html>
