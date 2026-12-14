@@ -2952,9 +2952,11 @@
 
   function applyPresetToForm(preset) {
     if (!preset) return;
-    const mode = preset.mode || "single";
-    qsa("#mode-switcher .seg-btn").forEach((btn) => btn.classList.toggle("active", btn.dataset.mode === mode));
-    syncWorkbenchModeUi(mode);
+    if (preset.mode) {
+      const mode = preset.mode;
+      qsa("#mode-switcher .seg-btn").forEach((btn) => btn.classList.toggle("active", btn.dataset.mode === mode));
+      syncWorkbenchModeUi(mode);
+    }
 
     const rc = preset.run_config || {};
     const setVal = (sel, val) => {
@@ -3027,12 +3029,41 @@
 
   async function initExperimentsPage() {
     let activeRunId = null;
+    let ebpf = {};
+
+    const syncProbes = () => {
+      const traceSel = qs("#trace-profile");
+      const probeRow = qs("#probe-set-row");
+      const select = qs("#probe-set");
+      if (!traceSel || !probeRow || !select) return;
+      const batch = qs("#mode-switcher .seg-btn.active")?.dataset.mode === "fixed_comparison";
+      const enabled = traceSel.value === "ebpf" ||
+        (batch && collectBatchConfig().trace_profiles.includes("ebpf"));
+      probeRow.hidden = !enabled;
+      const available = ebpf.probe_sets || ["full"];
+      for (const option of select.options) option.disabled = !available.includes(option.value);
+      const missing = ebpf.missing_tracepoints?.[select.value] || [];
+      const hint = !ebpf.can_attempt ? (ebpf.message || "") : ebpf.protocol_version === 1 ?
+        "旧版服务仅支持全量采集。更新请执行 sudo sh collector/ebpf/install.sh" :
+        missing.length ? "当前内核缺少 " + missing.join("、") : "同组对照使用相同探针，预热结束后开始采集。";
+      setText("#probe-hint", hint);
+    };
+
+    // Bind mode switcher immediately before any async fetch so switching modes can never be blocked
+    qsa("#mode-switcher .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        qsa("#mode-switcher .seg-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        syncWorkbenchModeUi(btn.dataset.mode || "single");
+        syncProbes();
+      });
+    });
 
     const [env, strategies, integ, monStrat, preset] = await Promise.all([
-      apiJson("/api/v1/environment"),
-      apiJson("/api/v1/strategies"),
-      apiJson("/api/v1/integrations"),
-      apiJson("/api/v1/monitoring/strategies"),
+      apiJson("/api/v1/environment").catch(() => ({ models: [], workloads: [] })),
+      apiJson("/api/v1/strategies").catch(() => ({ strategies: [], gpu_strategies: [] })),
+      apiJson("/api/v1/integrations").catch(() => ({ ebpf: {} })),
+      apiJson("/api/v1/monitoring/strategies").catch(() => ({})),
       apiJson("/api/v1/launch-preset").catch(() => ({ mode: "single", run_config: {}, comparison_config: {} })),
     ]);
 
@@ -3084,8 +3115,11 @@
       });
     }
     fillSelect("#policy", strategies.strategies || ["baseline", "offload", "adaptive"], "id", "name");
-    fillSelect("#gpu-policy", strategies.gpu_strategies, "id", "name");
-    qs("#gpu-candidates").value = strategies.gpu_strategies.map((entry) => entry.id).join(",");
+    const gpuStrategies = strategies.gpu_strategies || [];
+    fillSelect("#gpu-policy", gpuStrategies, "id", "name");
+    if (qs("#gpu-candidates") && gpuStrategies.length) {
+      qs("#gpu-candidates").value = gpuStrategies.map((entry) => entry.id).join(",");
+    }
     qs("#policy")?.addEventListener("change", () => syncCpuBlocksState(true));
 
     if (modelInput && !(env.models || []).length && env.model_root_hint) {
@@ -3102,7 +3136,7 @@
       );
       if (env.model_root_hint) envMeta.title = env.model_root_hint;
     }
-    const ebpf = integ.ebpf || {};
+    ebpf = integ.ebpf || {};
     const ebpfBadge = qs("#ebpf-meta");
     if (ebpfBadge) {
       const ebpfText = ebpf.busy ? "eBPF 使用中" : ebpf.can_attempt ? "eBPF 入口就绪" : "eBPF 受限";
@@ -3122,31 +3156,21 @@
     }
 
     state.preset = preset;
-    applyPresetToForm(preset);
+    applyPresetToForm({ mode: "single", ...preset });
     syncCpuBlocksState(false);
-    const syncProbes = () => {
-      const batch = qs("#mode-switcher .seg-btn.active")?.dataset.mode === "fixed_comparison";
-      const enabled = qs("#trace-profile").value === "ebpf" ||
-        (batch && collectBatchConfig().trace_profiles.includes("ebpf"));
-      qs("#probe-set-row").hidden = !enabled;
-      const select = qs("#probe-set");
-      const available = ebpf.probe_sets || ["full"];
-      for (const option of select.options) option.disabled = !available.includes(option.value);
-      const missing = ebpf.missing_tracepoints?.[select.value] || [];
-      const hint = !ebpf.can_attempt ? ebpf.message : ebpf.protocol_version === 1 ?
-        "旧版服务仅支持全量采集。更新请执行 sudo sh collector/ebpf/install.sh" :
-        missing.length ? "当前内核缺少 " + missing.join("、") : "同组对照使用相同探针，预热结束后开始采集。";
-      setText("#probe-hint", hint);
-    };
     syncProbes();
-    qs("#trace-profile").addEventListener("change", syncProbes);
-    qs("#probe-set").addEventListener("change", syncProbes);
+    qs("#trace-profile")?.addEventListener("change", syncProbes);
+    qs("#probe-set")?.addEventListener("change", syncProbes);
     qs("#batch-traces")?.addEventListener("input", syncProbes);
     const syncGpuSearch = () => {
-      const mode = qs("#opt-strategy").value;
-      qs("#gpu-candidates-row").hidden = !["gpu_multi", "adaptive_multi"].includes(mode);
+      const stratEl = qs("#opt-strategy");
+      const budgetsEl = qs("#opt-budgets");
+      const gpuRow = qs("#gpu-candidates-row");
+      if (!stratEl || !budgetsEl) return;
+      const mode = stratEl.value;
+      if (gpuRow) gpuRow.hidden = !["gpu_multi", "adaptive_multi"].includes(mode);
       const disabled = ["gpu_multi", "live_multi"].includes(mode);
-      qs("#opt-budgets").disabled = disabled;
+      budgetsEl.disabled = disabled;
       const help = qs("#opt-budgets-help");
       if (help) {
         help.hidden = !disabled;
@@ -3155,28 +3179,21 @@
     };
     syncGpuSearch();
     syncBatchSummary();
-    qs("#opt-strategy").addEventListener("change", () => {
+    qs("#opt-strategy")?.addEventListener("change", () => {
       syncGpuSearch();
       const rounds = qs("#opt-max-rounds");
-      if (qs("#opt-strategy").value === "adaptive_multi" && rounds.value === "3") rounds.value = "6";
+      if (qs("#opt-strategy")?.value === "adaptive_multi" && rounds && rounds.value === "3") rounds.value = "6";
       syncBatchSummary();
     });
     for (const id of ["#opt-max-rounds", "#opt-threshold", "#batch-policies", "#batch-traces", "#batch-repetitions"]) {
       qs(id)?.addEventListener("input", () => syncBatchSummary());
     }
 
-    qsa("#mode-switcher .seg-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        qsa("#mode-switcher .seg-btn").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        syncWorkbenchModeUi(btn.dataset.mode || "single");
-        syncProbes();
-      });
-    });
-
     qs("#preset-gpu-pressure-btn")?.addEventListener("click", () => {
       const currentModel = qs("#model-path")?.value?.trim() || "";
+      const currentMode = qs("#mode-switcher .seg-btn.active")?.dataset?.mode || "single";
       applyPresetToForm({
+        mode: currentMode,
         run_config: {
           model_path: currentModel,
           workload_path: "workloads/kv-reuse-pressure.jsonl",
@@ -3204,7 +3221,9 @@
 
     qs("#preset-ebpf-smoke-btn")?.addEventListener("click", () => {
       const currentModel = qs("#model-path")?.value?.trim() || "";
+      const currentMode = qs("#mode-switcher .seg-btn.active")?.dataset?.mode || "single";
       applyPresetToForm({
+        mode: currentMode,
         run_config: {
           model_path: currentModel,
           workload_path: "workloads/smoke.jsonl",
@@ -3246,11 +3265,35 @@
       }
     });
 
+    const launchBatchOrOptimization = async () => {
+      try {
+        const base_config = collectRunFormConfig();
+        if (qs("#mode-switcher .seg-btn.active")?.dataset.mode === "long_auto_loop") {
+          const task = await apiJson("/api/v1/optimizations", {
+            method: "POST",
+            body: JSON.stringify({ config: base_config, options: collectOptimizationOptions() }),
+          });
+          setText("#batch-result", `已启动闭环任务 ${task.optimization_id}，可在实时监测主页查看或暂停。`);
+          showToast("#exp-toast", `长时间自动优化已启动：${task.optimization_id}`);
+          return;
+        }
+        const batch = collectBatchConfig();
+        const comp = await apiJson("/api/v1/comparisons", {
+          method: "POST",
+          body: JSON.stringify({ base_config, ...batch }),
+        });
+        setText("#batch-result", `已创建对照批次 ${comp.comparison_id}（状态：${comp.status || "running"}）`);
+        showToast("#exp-toast", `批次对照已启动：${comp.comparison_id}`);
+      } catch (err) {
+        showToast("#exp-toast", `启动对照失败：${err.message}`);
+      }
+    };
+
     qs("#run-form")?.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       const activeMode = qs("#mode-switcher .seg-btn.active")?.dataset?.mode || "single";
       if (activeMode !== "single") {
-        qs("#batch-launch-btn")?.click();
+        await launchBatchOrOptimization();
         return;
       }
       try {
@@ -3276,28 +3319,7 @@
       }
     });
 
-    qs("#batch-launch-btn")?.addEventListener("click", async () => {
-      try {
-        const base_config = collectRunFormConfig();
-        if (qs("#mode-switcher .seg-btn.active")?.dataset.mode === "long_auto_loop") {
-          const task = await apiJson("/api/v1/optimizations", {
-            method: "POST",
-            body: JSON.stringify({ config: base_config, options: collectOptimizationOptions() }),
-          });
-          setText("#batch-result", `已启动闭环任务 ${task.optimization_id}，可在实时监测主页查看或暂停。`);
-          return;
-        }
-        const batch = collectBatchConfig();
-        const comp = await apiJson("/api/v1/comparisons", {
-          method: "POST",
-          body: JSON.stringify({ base_config, ...batch }),
-        });
-        setText("#batch-result", `已创建对照批次 ${comp.comparison_id}（状态：${comp.status || "running"}）`);
-        showToast("#exp-toast", `批次对照已启动：${comp.comparison_id}`);
-      } catch (err) {
-        showToast("#exp-toast", `启动对照失败：${err.message}`);
-      }
-    });
+    qs("#batch-launch-btn")?.addEventListener("click", launchBatchOrOptimization);
 
     qs("#evaluate-advice-btn")?.addEventListener("click", async () => {
       const box = qs("#advice-preview");
