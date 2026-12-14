@@ -2124,9 +2124,9 @@
     );
   }
 
-  function refreshMonitorTick() {
+  function refreshMonitorTick(overview) {
     if (!state.monitorRefresh) {
-      state.monitorRefresh = runMonitorTick().finally(() => {
+      state.monitorRefresh = runMonitorTick(overview).finally(() => {
         state.monitorRefresh = null;
       });
     }
@@ -2228,17 +2228,17 @@
     }
   }
 
-  async function runMonitorTick() {
+  async function runMonitorTick(overview) {
     try {
-      const [runsPayload, compsPayload, optsPayload] = await Promise.all([
-        apiJson("/api/v1/runs"),
-        apiJson("/api/v1/comparisons"),
-        apiJson("/api/v1/optimizations").catch(() => ({ optimizations: [] })),
-      ]);
-      state.runs = runsPayload.runs || [];
-      state.comparisons = compsPayload.comparisons || [];
-      const optimizations = optsPayload.optimizations || [];
-      populateRunSelect(qs("#run-context"), state.runs, false);
+      const data = overview || await apiJson("/api/v1/monitor/overview");
+      state.runs = data.runs || [];
+      state.comparisons = data.comparisons || [];
+      const optimizations = data.optimizations || [];
+      const optionsKey = state.runs.map(r => r.run_id + "/" + r.status).join("|");
+      if (state.monitorOptionsKey !== optionsKey) {
+        populateRunSelect(qs("#run-context"), state.runs, false);
+        state.monitorOptionsKey = optionsKey;
+      }
 
       const runningOpt = optimizations.find((o) => o.status === "running");
       const resumableOpt = !runningOpt
@@ -2318,7 +2318,7 @@
 
       const ctxRunId = qs("#run-context")?.value || runningRun?.run_id || "";
       const histUrl = ctxRunId ? `/api/v1/runs/${encodeURIComponent(ctxRunId)}/history` : "/api/v1/history";
-      const hist = await apiJson(histUrl).catch(() => ({ samples: [], source_status: {} }));
+      const hist = await apiJson(histUrl + "?compact=true").catch(() => ({ samples: [], source_status: {} }));
       const samples = hist.samples || [];
 
       const liveChartsDetails = qs("#live-charts-panel");
@@ -2326,7 +2326,7 @@
         liveChartsDetails.open = true;
       }
       setText("#sample-meta-badge", isRunning ? `实时采集中 · ${samples.length} 点` : samples.length ? `已缓存 ${samples.length} 点` : "待命 · 自动展开");
-      drawCharts(samples);
+      if (liveChartsDetails?.open) drawCharts(samples);
 
       const latestSample = samples[samples.length - 1];
       const m = extractSampleMetrics(latestSample);
@@ -2395,9 +2395,13 @@
       const trendKey = state.runs.filter((run) => run.status === "completed").slice(0, 10)
         .map((run) => run.run_id).join("|");
       const needsTrend = state.monitorTrendKey !== trendKey || Date.now() - state.monitorTrendAt >= 30000;
+      const reportKey = [loopReportUrl, trackedOpt?.status, trackedOpt?.rounds, runningRun?.run_id,
+        runningRun?.phase, runningComp?.status, state.runs[0]?.status].join("|");
+      const refreshReport = !overview || state.monitorReportKey !== reportKey ||
+        Date.now() - state.monitorReportAt >= (isRunning ? 10000 : 30000);
       const [trendRes, rvRes] = await Promise.allSettled([
         needsTrend ? apiJson("/api/v1/reports/trend?limit=10") : Promise.resolve(null),
-        loopReportUrl ? apiJson(loopReportUrl) : Promise.resolve(null),
+        refreshReport && loopReportUrl ? apiJson(loopReportUrl) : Promise.resolve(null),
       ]);
 
       if (trendRes.status === "fulfilled" && trendRes.value) {
@@ -2410,6 +2414,11 @@
         renderCollapsedHistoryRows(qs("#monitor-history-rows"), qs("#home-detail-drawer"), trend.items || []);
       }
 
+      if (!refreshReport) return isRunning;
+      if (rvRes.status === "fulfilled") {
+        state.monitorReportKey = reportKey;
+        state.monitorReportAt = Date.now();
+      }
       renderTrials(qs("#home-trial"), rvRes.value, true);
       if (rvRes.status === "fulfilled" && rvRes.value) {
         const rv = rvRes.value;
@@ -2607,48 +2616,53 @@
 
     qs("#timeline-panel")?.addEventListener("toggle", refreshHomeTimeline);
 
-    async function scheduleMonitorLoop() {
-      if (document.hidden) return;
-      const isRunning = await refreshMonitorTick();
+    let stream = null, lastIdleRefresh = 0;
+    function armFallback(delay) {
       window.clearTimeout(state.monitorTimer);
-      state.monitorTimer = window.setTimeout(scheduleMonitorLoop, isRunning ? 1500 : 10000);
+      if (!document.hidden) state.monitorTimer = window.setTimeout(poll, delay);
     }
 
-    document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) {
-        window.clearTimeout(state.monitorTimer);
-        scheduleMonitorLoop();
-      } else {
-        window.clearTimeout(state.monitorTimer);
-      }
-    });
+    async function poll() {
+      if (document.hidden) return;
+      const running = await refreshMonitorTick();
+      armFallback(stream?.readyState === 1 ? 7500 : running ? 1500 : 10000);
+    }
 
-    await scheduleMonitorLoop();
+    function disconnect() {
+      window.clearTimeout(state.monitorTimer);
+      stream?.close();
+      stream = null;
+    }
 
-    if (typeof window.EventSource === "function") {
+    function connect() {
+      if (document.hidden || stream) return;
+      poll();
+      if (typeof window.EventSource !== "function") return;
       try {
-        let lastKey = "";
-        const es = new EventSource("/api/v1/events/stream?interval_ms=2500");
-        es.onmessage = (ev) => {
+        const es = new EventSource("/api/v1/events/stream?interval_ms=2500&dashboard=true");
+        stream = es;
+        es.onmessage = ev => {
+          if (stream !== es || document.hidden) return;
           try {
-            const d = JSON.parse(ev.data || "{}");
-            const key = `${d.active_run_id || ""}|${d.active_run_phase || ""}|${d.active_comparison_id || ""}|${d.active_optimization_id || ""}|${d.progress_pct ?? ""}|${d.round ?? ""}|${d.recorded_requests ?? ""}`;
-            if (!document.hidden && d.progress_pct != null) {
-              feedLoopSseHint(d);
+            const data = JSON.parse(ev.data);
+            if (!data.overview) return;
+            armFallback(7500);
+            if (data.progress_pct != null) feedLoopSseHint(data);
+            if (!data.active_run_id && !data.active_comparison_id && !data.active_optimization_id && !state.activeJob) {
+              if (Date.now() - lastIdleRefresh < 10000) return;
+              lastIdleRefresh = Date.now();
             }
-            if (lastKey && key !== lastKey && !document.hidden) {
-              refreshMonitorTick();
-            }
-            lastKey = key;
-          } catch {
-            /* ignore malformed heartbeat */
-          }
+            refreshMonitorTick(data.overview);
+          } catch { /* The watchdog polls if valid events stop. */ }
         };
-        window.addEventListener("pagehide", () => es.close());
-      } catch {
-        /* fallback polling handles updates cleanly */
-      }
+        es.onerror = () => { if (stream === es) armFallback(1500); };
+      } catch { /* Unsupported EventSource falls back to polling. */ }
     }
+
+    document.addEventListener("visibilitychange", () => document.hidden ? disconnect() : connect());
+    window.addEventListener("pagehide", disconnect);
+    window.addEventListener("pageshow", ev => { if (ev.persisted) connect(); });
+    connect();
   }
 
   // ---------- Trend & Report Page ----------
@@ -3204,6 +3218,7 @@
       sample_interval_ms: Number(qs("#sample-interval-ms")?.value || 1000),
       seed: Number(qs("#seed")?.value ?? 0),
       batch_invariant: qs("#batch-invariant")?.checked ?? false,
+      ...(!qs("#thinking-row").hidden && qs("#disable-thinking").checked ? {disable_thinking:true} : {}),
       slo_ttft_ms: optNum("#slo-ttft-ms"),
       slo_e2e_ms: optNum("#slo-e2e-ms"),
       slo_tpot_ms: optNum("#slo-tpot-ms"),
@@ -3346,6 +3361,7 @@
     return `当前 ${blocks} 块不足。上下文 ${length} 至少需要 ${required} 块（含 1 个保留块）。请调整预设，8 GB 显存可用 512 上下文、33 块。`;
   }
 
+  let capacityTimer, capacityRevision = 0;
   function syncQwen3BlockWarning() {
     const warning = qs("#qwen3-block-warning");
     if (!warning) return;
@@ -3356,6 +3372,25 @@
     warning.textContent = message;
     warning.classList.add("text-alert");
     input.setCustomValidity(message);
+    const revision = ++capacityRevision;
+    clearTimeout(capacityTimer);
+    const hint = qs("#parallel-warning");
+    hint.hidden = true;
+    if (!message && !qs("#thinking-row").hidden && Number(qs("#concurrency").value) > 1) {
+      capacityTimer = setTimeout(async () => {
+        try {
+          const config = collectRunFormConfig();
+          const result = await apiJson("/api/v1/kv-capacity", {method:"POST", body:JSON.stringify(config)});
+          if (revision !== capacityRevision) return;
+          hint.textContent = result.warning || "";
+          hint.hidden = !result.warning;
+        } catch (err) {
+          if (revision !== capacityRevision) return;
+          hint.textContent = "容量预检提示 · " + err.message;
+          hint.hidden = false;
+        }
+      }, 400);
+    }
     return message;
   }
 
@@ -3396,6 +3431,7 @@
     setVal("#sample-interval-ms", rc.sample_interval_ms);
     setVal("#seed", rc.seed);
     if (qs("#batch-invariant")) qs("#batch-invariant").checked = rc.batch_invariant === true;
+    qs("#disable-thinking").checked = rc.disable_thinking === true;
     setVal("#slo-ttft-ms", rc.slo_ttft_ms);
     setVal("#slo-e2e-ms", rc.slo_e2e_ms);
     setVal("#slo-tpot-ms", rc.slo_tpot_ms);
@@ -3633,6 +3669,7 @@
       }
       qs("#batch-config-card").hidden = gguf;
       const qwen3 = /\/qwen3-8b-awq\/?$/i.test(path);
+      qs("#thinking-row").hidden = gguf || !/qwen3(?:[-_.\/]|$)/i.test(path);
       const qwenPreset = qs("#qwen3-live-preset");
       if (qwenPreset) qwenPreset.hidden = !qwen3;
       syncQwen3BlockWarning();
@@ -3652,7 +3689,8 @@
       syncModel();
     });
     modelInput.addEventListener("input", () => syncModel());
-    for (const id of ["#max-model-len", "#gpu-kv-blocks"]) {
+    for (const id of ["#max-model-len", "#gpu-kv-blocks", "#max-tokens", "#concurrency",
+                      "#max-num-seqs", "#workload-path", "#disable-thinking", "#requests", "#warmup"]) {
       qs(id).addEventListener("input", syncQwen3BlockWarning);
     }
     qs("#trace-profile").addEventListener("change", syncProbes);
@@ -3693,9 +3731,10 @@
       applyPresetToForm({
         mode: "long_auto_loop",
         run_config: {
-          model_path: modelInput.value.trim(), workload_path: "workloads/kv-reuse-pressure.jsonl",
+          model_path: modelInput.value.trim(), workload_path: "workloads/kv-reuse-strict.jsonl",
           policy: "gpu_only", gpu_policy: "gpu_lru", gpu_kv_blocks: 33, cpu_kv_blocks: 0,
-          requests: 100, concurrency: 1, max_tokens: 4, max_model_len: 512, max_num_seqs: 1,
+          requests: 100, concurrency: 1, max_tokens: 64, max_model_len: 512, max_num_seqs: 1,
+          disable_thinking: true,
           warmup: 1, seed: 42, trace_profile: "sampling", sample_interval_ms: 250, batch_invariant: false,
         },
         optimization_options: { strategy: "adaptive_multi", repetitions: 3, gpu_policies: gpuStrategies.map(s => s.id),
@@ -3706,7 +3745,7 @@
       syncGpuSearch();
       syncBatchSummary();
       syncProbes();
-      showToast("#exp-toast", "已填入 Qwen3 参数，按监测选择算法。每次 100 请求，最多 2 轮。主页预设未修改。");
+      showToast("#exp-toast", "已填入 Qwen3 参数，关闭思考，最多生成 64 token。每次 100 请求，最多 2 轮。主页预设未修改。");
     });
 
     qs("#preset-gpu-pressure-btn")?.addEventListener("click", () => {

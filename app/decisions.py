@@ -9,6 +9,7 @@ from contracts.platform import DecisionRecord
 from contracts.cache import CPU_POLICIES
 from contracts.schema import utc_now
 from policy.interface import STRATEGIES
+from app.monitor_data import metadata
 
 STRATEGY_NAMES = {item["id"]: item["name"] for item in STRATEGIES}
 
@@ -24,6 +25,7 @@ CONFIG_FIELDS = (
     ("max_tokens", "最大生成 token"),
     ("seed", "随机种子"),
     ("batch_invariant", "确定性推理"),
+    ("disable_thinking", "关闭 Qwen3 思考"),
     ("slo_ttft_ms", "TTFT SLO (ms)"),
     ("slo_e2e_ms", "E2E SLO (ms)"),
     ("slo_tpot_ms", "TPOT 估计 SLO (ms)"),
@@ -61,11 +63,9 @@ def _finite_number(value: Any) -> float | None:
     return val
 
 
-def _read_json(path: Path) -> dict[str, Any] | None:
-    if not path.is_file():
-        return None
+def _read_json(path: Path, *, cached=False) -> dict[str, Any] | None:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = metadata(path) if cached else json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else None
     except (OSError, ValueError):
         return None
@@ -97,7 +97,7 @@ def build_config_diff(
     for field, label in CONFIG_FIELDS:
         if field not in baseline_config and field not in current_config:
             continue
-        default = "gpu_lru" if field == "gpu_policy" else None
+        default = {"gpu_policy": "gpu_lru", "disable_thinking": False}.get(field)
         before = baseline_config.get(field, default)
         after = current_config.get(field, default)
         diffs.append({
@@ -1694,6 +1694,9 @@ def _comparability_group(cfg: dict[str, Any]) -> tuple[str, str]:
     gpu_blk = cfg.get("gpu_kv_blocks")
     key = f"{model_name}|{workload_name}|req={req}|conc={conc}|tok={max_tok}|len={max_len}|gpu={gpu_blk}"
     label = f"{model_name} · {workload_name} · req={req} · conc={conc} · gpu={gpu_blk} · tok={max_tok}/len={max_len}"
+    if cfg.get("disable_thinking"):
+        key += "|thinking=off"
+        label += " · 关闭思考"
     return key, label
 
 
@@ -1715,7 +1718,7 @@ def build_recent_trend(
         for folder in sorted(root.iterdir()):
             if folder.is_symlink() or not folder.is_dir() or folder.name.startswith("."):
                 continue
-            manifest = _read_json(folder / "manifest.json")
+            manifest = _read_json(folder / "manifest.json", cached=True)
             if not manifest or "config" not in manifest:
                 continue
             st = manifest.get("status") or "unknown"
@@ -1723,7 +1726,7 @@ def build_recent_trend(
                 excluded_count += 1
                 excluded_reasons[st] = excluded_reasons.get(st, 0) + 1
                 continue
-            summary = _read_json(folder / "request_summary.json") or {}
+            summary = _read_json(folder / "request_summary.json", cached=True) or {}
             e2e = _finite_number(summary.get("client_e2e_ms_p95"))
             ttft = _finite_number(summary.get("client_ttft_ms_p95"))
             tps = _finite_number(summary.get("successful_output_tokens_per_second"))
@@ -1733,7 +1736,7 @@ def build_recent_trend(
                 continue
             cfg = manifest.get("config") or {}
             comp_key, comp_label = _comparability_group(cfg)
-            record = _read_json(folder / "decision_record.json") or {}
+            record = _read_json(folder / "decision_record.json", cached=True) or {}
             dec = record.get("final_decision") or {}
             total_rec = summary.get("requests") or 0
             succ_rec = summary.get("successful_requests") or 0

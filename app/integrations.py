@@ -1,4 +1,7 @@
 """Validated append-only batch ingestion; immutable batches make retries idempotent."""
+from bisect import bisect_left
+from functools import lru_cache
+import fcntl
 import hashlib
 import json
 import math
@@ -82,6 +85,40 @@ def _folder(run_dir, source):
     return folder
 
 
+def _interval(payload):
+    key = (payload.get("collector_id"), payload.get("scope"), tuple(payload.get("target_tids") or ()),
+           payload.get("target_comm"), payload.get("synthetic"))
+    offset = payload["clock"]["wall_ns"] - payload["clock"]["monotonic_ns"]
+    return key, (offset + payload["window_start_ns"], offset + payload["window_end_ns"])
+
+
+def _version(folder):
+    stat = folder.stat()
+    return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@lru_cache(maxsize=16)
+def _index(folder):
+    # Only immutable batch metadata is retained, never raw events.
+    return {"version": None, "windows": {}}
+
+
+def _windows(folder):
+    index = _index(folder)
+    version = _version(folder)
+    if version != index["version"]:
+        windows = {}
+        for receipt in _iter_receipts(folder):
+            payload = receipt["payload"]
+            if payload["status"] == "ok":
+                key, interval = _interval(payload)
+                windows.setdefault(key, []).append(interval)
+        for spans in windows.values():
+            spans.sort()
+        index.update(version=version, windows=windows)
+    return index
+
+
 def accept(run_dir, source, packet):
     if Path(run_dir).name != packet.run_id:
         raise ValueError("Body run_id does not match URL run_id")
@@ -89,8 +126,10 @@ def accept(run_dir, source, packet):
     serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False, allow_nan=False)
     digest = hashlib.sha256(serialized.encode()).hexdigest()
     folder = _folder(run_dir, source)
-    with _lock:
-        folder.mkdir(parents=True, exist_ok=True)
+    folder.mkdir(parents=True, exist_ok=True)
+    # The managed runner and the web uploader can be separate processes.
+    with _lock, (folder / ".ingest.lock").open("a") as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX)
         target = folder / (packet.batch_id + ".json")
         if target.exists():
             receipt = json.loads(target.read_text())
@@ -98,41 +137,49 @@ def accept(run_dir, source, packet):
                 raise FileExistsError("batch_id already exists with different content")
             return {key: receipt[key] for key in ("batch_id", "received_at_utc", "event_count")} | {"duplicate": True}
         if packet.status == "ok":
-            incoming_start = packet.clock.wall_ns + packet.window_start_ns - packet.clock.monotonic_ns
-            incoming_end = packet.clock.wall_ns + packet.window_end_ns - packet.clock.monotonic_ns
-            for existing in read_batches(run_dir, source):
-                before = existing["payload"]
-                same_stream = all(before.get(key) == payload.get(key) for key in
-                                  ("collector_id", "scope", "target_tids", "target_comm", "synthetic"))
-                if same_stream and before["status"] == "ok":
-                    anchor = before["clock"]
-                    left = anchor["wall_ns"] + before["window_start_ns"] - anchor["monotonic_ns"]
-                    right = anchor["wall_ns"] + before["window_end_ns"] - anchor["monotonic_ns"]
-                    if incoming_start < right and left < incoming_end:
-                        raise FileExistsError("Observation windows overlap for the same collector and scope")
+            index = _windows(folder)
+            key, interval = _interval(payload)
+            spans = index["windows"].setdefault(key, [])
+            pos = bisect_left(spans, interval)
+            if ((pos and spans[pos - 1][1] > interval[0]) or
+                    (pos < len(spans) and spans[pos][0] < interval[1])):
+                raise FileExistsError("Observation windows overlap for the same collector and scope")
         receipt = {"batch_id": packet.batch_id, "received_at_utc": utc_now(),
                    "event_count": len(packet.events), "sha256": digest, "payload": payload}
         temporary = target.with_suffix(".tmp")
         temporary.write_text(json.dumps(receipt, ensure_ascii=False, allow_nan=False))
         temporary.replace(target)
+        if packet.status == "ok":
+            spans.insert(pos, interval)
+            index["version"] = _version(folder)
         return {key: receipt[key] for key in ("batch_id", "received_at_utc", "event_count")} | {"duplicate": False}
+
+
+def _iter_receipts(folder):
+    for path in sorted(folder.glob("*.json")):
+        yield json.loads(path.read_text())
 
 
 def read_batches(run_dir, source):
     with _lock:
-        return [json.loads(p.read_text()) for p in sorted(_folder(run_dir, source).glob("*.json"))]
+        return list(_iter_receipts(_folder(run_dir, source)))
 
 
 def summarize(run_dir):
     result = {"interface_version": "1.0", "run_id": Path(run_dir).name, "sources": {}}
     revisions = []
     for source in MODELS:
-        receipts = read_batches(run_dir, source)
-        real = [r for r in receipts if not r["payload"]["synthetic"]]
-        revisions.extend((source, r["batch_id"], r["sha256"]) for r in real)
+        real = []
+        synthetic = event_count = 0
         groups = {}
-        for receipt in real:
+        for receipt in _iter_receipts(_folder(run_dir, source)):
             packet = receipt["payload"]
+            if packet["synthetic"]:
+                synthetic += 1
+                continue
+            revisions.append((source, receipt["batch_id"], receipt["sha256"]))
+            real.append((receipt["received_at_utc"], packet["status"], packet.get("error")))
+            event_count += len(packet["events"])
             identity = (packet["collector_id"], packet.get("scope"), tuple(sorted(packet.get("target_tids", []))), packet.get("target_comm"))
             group = groups.setdefault(identity, {"collector_id": identity[0], "scope": identity[1],
                 "target_tids": list(identity[2]), "target_comm": identity[3], "event_count": 0,
@@ -165,11 +212,10 @@ def summarize(run_dir):
                     metric["bytes"] = None
         result["sources"][source] = {
             "status": "received" if real else "unavailable", "batch_count": len(real),
-            "synthetic_batch_count": len(receipts) - len(real),
-            "event_count": sum(len(r["payload"]["events"]) for r in real),
-            "last_received_at_utc": max((r["received_at_utc"] for r in real), default=None),
-            "collector_statuses": sorted({r["payload"]["status"] for r in real}),
-            "errors": [r["payload"]["error"] for r in real if r["payload"]["error"]],
+            "synthetic_batch_count": synthetic, "event_count": event_count,
+            "last_received_at_utc": max((stamp for stamp, _, _ in real), default=None),
+            "collector_statuses": sorted({status for _, status, _ in real}),
+            "errors": [error for _, _, error in real if error],
             "groups": list(groups.values()), "live_collection_verified": False,
         }
     result["revision"] = hashlib.sha256(json.dumps(revisions, sort_keys=True).encode()).hexdigest()

@@ -20,6 +20,7 @@ from contracts.platform import EbpfBatch, CacheBatch, StrategyRequest, StrategyA
 from contracts.monitoring import MonitoringProfile
 from policy.interface import GPU_STRATEGIES, STRATEGIES, evaluate
 from app.monitor import Monitor
+from app.monitor_data import compact_samples, overview, recent_snapshots
 from policy.demo import recommend_policy
 
 STATIC = Path(__file__).parent / "static"
@@ -290,15 +291,28 @@ def reanalyze(run_id: str, profile: MonitoringProfile | None = None):
 
 @app.get("/api/v1/snapshot")
 def get_snapshot():
-    history = monitor.get_history()
-    if not history:
+    _, sample = monitor.latest()
+    if sample is None:
         raise HTTPException(503, "Waiting for the first real sample")
-    return history[-1]
+    return sample
 
 
 @app.get("/api/v1/history")
-def get_history():
-    return {"samples": monitor.get_history(), "interval_ms": int(monitor.interval * 1000)}
+def get_history(compact: bool = False):
+    samples = monitor.get_history()
+    return {"samples": compact_samples(samples) if compact else samples, "interval_ms": int(monitor.interval * 1000)}
+
+
+@app.post("/api/v1/kv-capacity")
+def kv_capacity(config: dict):
+    from tools.kv_capacity import check_capacity
+    try:
+        cfg = validate_config(config, check_paths=False)
+        cfg["workload_path"] = str((STATIC.parents[1] / cfg["workload_path"]).resolve())
+        jobs.validate_paths(cfg)
+        return check_capacity(validate_config(cfg)) or {}
+    except (ValueError, OSError) as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @app.get("/api/v1/environment")
@@ -319,14 +333,9 @@ def environment():
     }
 
 
-def _optimization_active_run(task: str) -> dict | None:
-    """Running sub-run of an optimization (only one job runs at a time; prefer explicit linkage)."""
-    try:
-        running = [r for r in jobs.list() if r.get("status") == "running"]
-    except (OSError, ValueError):
-        return None
-    return (next((r for r in running if r.get("optimization_id") == task), None)
-            or next((r for r in running if not r.get("comparison_id")), None))
+@app.get("/api/v1/monitor/overview")
+def monitor_overview():
+    return overview(jobs.list(), comparisons.list(), list_tasks(jobs.root))
 
 
 def _live_progress_fields(active_run: dict, active_comp: dict, active_opt: dict) -> dict:
@@ -345,7 +354,7 @@ def _live_progress_fields(active_run: dict, active_comp: dict, active_opt: dict)
     }
     try:
         if active_opt.get("optimization_id"):
-            state = optimization_status(history_path(jobs.root, active_opt["optimization_id"]))
+            state = optimization_status(history_path(jobs.root, active_opt["optimization_id"]), listing=True)
             sub = active_run if active_run and not active_run.get("comparison_id") else None
             prog = optimization_progress(state, sub)
             fields.update(round=prog["current_round"], max_rounds=prog["max_rounds"],
@@ -375,24 +384,28 @@ def _live_progress_fields(active_run: dict, active_comp: dict, active_opt: dict)
 @app.get("/api/v1/events/stream")
 async def stream_events(
     request: Request,
+    dashboard: bool = False,
     interval_ms: int = Query(1500, ge=300, le=10000),
     max_events: int | None = Query(None, ge=1, le=200),
 ):
     def heartbeat():
-        samples = monitor.get_history()
-        active_run = next((r for r in jobs.list() if r.get("status") == "running"), {})
-        active_comp = next((c for c in comparisons.list() if c.get("status") == "running"), {})
-        active_opt = next((o for o in list_tasks(jobs.root) if o.get("status") == "running"), {})
+        count, latest = monitor.latest()
+        runs, comps, opts = jobs.list(), comparisons.list(), list_tasks(jobs.root)
+        active_run = next((r for r in runs if r.get("status") == "running"), {})
+        active_comp = next((c for c in comps if c.get("status") == "running"), {})
+        active_opt = next((o for o in opts if o.get("status") == "running"), {})
         payload = {
             "type": "heartbeat",
-            "sample_count": len(samples),
-            "latest_sample": samples[-1] if samples else None,
+            "sample_count": count,
+            "latest_sample": latest,
             "active_run_id": active_run.get("run_id"),
             "active_run_phase": active_run.get("phase"),
             "active_comparison_id": active_comp.get("comparison_id"),
             "active_optimization_id": active_opt.get("optimization_id"),
         }
         payload.update(_live_progress_fields(active_run, active_comp, active_opt))
+        if dashboard:
+            payload["overview"] = overview(runs, comps, opts)
         return payload
 
     async def event_gen():
@@ -444,7 +457,8 @@ def _artifact_response(path: Path, filename: str, download: bool = False) -> Fil
 def optimization_report_view(task: str):
     from app.decisions import build_optimization_report_view
     try:
-        view = build_optimization_report_view(jobs.root, task, active_run=_optimization_active_run(task))
+        # The report already resolves the active member by run_id from history.
+        view = build_optimization_report_view(jobs.root, task)
         if view is None:
             raise FileNotFoundError("history.json")
         return view
@@ -713,7 +727,7 @@ def run_timeline(run_id: str, start: str | None = None, end: str | None = None,
 
 
 @app.get("/api/v1/runs/{run_id}/history")
-def run_history(run_id: str):
+def run_history(run_id: str, compact: bool = False):
     from app.timeline import records
     from collections import deque
     try:
@@ -723,7 +737,10 @@ def run_history(run_id: str):
         if (not isinstance(config, dict) or type(config.get("sample_interval_ms")) is not int
                 or config["sample_interval_ms"] <= 0 or not isinstance(manifest.get("status"), str)):
             raise ValueError("Missing or invalid manifest config, sample interval or status")
-        rows = list(deque((r for r in records(out / "snapshots.jsonl") if not r.get("_invalid_line")),maxlen=180))
+        if compact:
+            rows = compact_samples(recent_snapshots(out / "snapshots.jsonl"))
+        else:
+            rows = list(deque((r for r in records(out / "snapshots.jsonl") if not r.get("_invalid_line")),maxlen=180))
         return {"run_id":run_id,"samples":rows,"interval_ms":manifest["config"]["sample_interval_ms"],
                 "status":manifest["status"],"source_status":manifest.get("sources",{})}
     except ValueError as exc:

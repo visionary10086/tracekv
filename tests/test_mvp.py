@@ -80,7 +80,7 @@ except ImportError:
 class ApiTests(unittest.TestCase):
     def test_http_flow(self):
         client = TestClient(app)
-        with patch.object(monitor, "get_history", return_value=[SAMPLE]):
+        with patch.object(monitor, "history", [SAMPLE]):
             response = client.get("/api/v1/snapshot")
         self.assertEqual(response.status_code, 200)
         snapshot = response.json()

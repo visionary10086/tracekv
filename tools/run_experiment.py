@@ -105,10 +105,15 @@ def validate_config(config, *, check_paths=True):
         "slo_ttft_ms": None, "slo_e2e_ms": None, "slo_tpot_ms": None,
         "monitoring_profile": {},
     }
-    unknown = set(config) - set(cfg)
+    unknown = set(config) - set(cfg) - {"disable_thinking"}
     if unknown:
         raise ValueError("Unknown configuration fields: " + ", ".join(sorted(unknown)))
     cfg.update(config)
+    if type(cfg.get("disable_thinking", False)) is not bool:
+        raise ValueError("disable_thinking must be a boolean")
+    # Default mode preserves the exact config of existing optimization checkpoints.
+    if not cfg.get("disable_thinking"):
+        cfg.pop("disable_thinking", None)
     cfg["monitoring_profile"] = MonitoringProfile.model_validate(cfg["monitoring_profile"]).model_dump()
     ranges = {"requests": (1, 10000), "warmup": (0, 100), "concurrency": (1, 4),
               "max_tokens": (1, 512), "gpu_kv_blocks": (1, 100000),
@@ -150,6 +155,8 @@ def validate_config(config, *, check_paths=True):
         raise ValueError("Backend does not match model format")
     cfg["backend"] = backend
     if backend == "llama_cpp":
+        if cfg.get("disable_thinking"):
+            raise ValueError("关闭思考仅适用于 Qwen3 的 vLLM 模型。")
         if check_paths and not is_gguf(model):
             raise ValueError("Expected a local GGUF model file with a valid header")
         if cfg["policy"] != "gpu_only" or cfg["gpu_policy"] != "gpu_lru" or cfg["batch_invariant"]:
@@ -174,7 +181,7 @@ def create_run(config, result_root, origin="cli", comparison_id=None, recommenda
     """Create one validated, isolated experiment, shared by CLI and web API."""
     cfg = validate_config(config)
     from tools.kv_capacity import check_capacity
-    check_capacity(cfg)
+    capacity = check_capacity(cfg)
     root = Path(result_root).resolve()
     root.mkdir(parents=True, exist_ok=True)
     name = run_id(cfg["policy"])
@@ -190,6 +197,8 @@ def create_run(config, result_root, origin="cli", comparison_id=None, recommenda
         "sources": {"sched": {"status": "unavailable",
                               "error": "Not requested or collector not started"}},
     }
+    if capacity:
+        manifest["kv_capacity"] = capacity
     write_json(out / "manifest.json", manifest)
     return out, manifest
 
@@ -612,10 +621,14 @@ def execute(out, cfg, live=None):
                         eviction_policy=manifest["live_policy"]["algorithm"]))
         manifest["phase"] = "warmup"
         write_json(out / "manifest.json", manifest)
+        def send_request(i):
+            return request_one(base, cfg["served_name"], cases[i % len(cases)], i, cfg["max_tokens"],
+                               cfg["timeout"], seed=cfg["seed"], disable_thinking=cfg.get("disable_thinking", False))
+
         for i in range(cfg["warmup"]):
             if stop.is_set():
                 raise InterruptedError("Experiment cancelled")
-            result = request_one(base, cfg["served_name"], cases[i % len(cases)], i, cfg["max_tokens"], cfg["timeout"], seed=cfg["seed"])
+            result = send_request(i)
             append_json(out / "warmup.jsonl", dict(result, run_id=out.name))
             if not result["success"]:
                 raise RuntimeError("Warmup request failed; inspect warmup.jsonl")
@@ -678,7 +691,7 @@ def execute(out, cfg, live=None):
             sampling_thread.start()
 
         def request(i):
-            item = request_one(base, cfg["served_name"], cases[i % len(cases)], i, cfg["max_tokens"], cfg["timeout"], seed=cfg["seed"])
+            item = send_request(i)
             item.update(run_id=out.name)
             item["started_at_utc"] = item["started_at_utc"].replace("+00:00", "Z")
             return item

@@ -91,6 +91,10 @@ class Monitor:
         if self.thread:
             self.thread.join(timeout=8)
 
+    def latest(self):
+        with self.lock:
+            return len(self.history), copy.deepcopy(self.history[-1]) if self.history else None
+
     def get_history(self):
         with self.lock:
             return copy.deepcopy(list(self.history))

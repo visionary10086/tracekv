@@ -18,6 +18,7 @@ from uuid import uuid4
 from pydantic import Field, StrictInt, model_validator
 
 from app.jobs import Jobs
+from app.monitor_data import metadata
 from app.provenance import output_digest, read_json, snapshot_run
 from app.runtime import alive, identity, signal_verified
 from collector.quality import comparable
@@ -83,8 +84,8 @@ def locked(folder):
         yield
 
 
-def status(path):
-    data = read_json(path)
+def status(path, *, listing=False):
+    data = metadata(path) if listing else read_json(path)
     if (not isinstance(data, dict) or data.get("optimization_id") != path.parent.name
             or not isinstance(data.get("runs"), list) or not isinstance(data.get("rounds"), list)
             or not isinstance(data.get("status"), str)):
@@ -98,7 +99,7 @@ def list_tasks(root):
     items = []
     for path in histories(root):
         try:
-            state = status(path)
+            state = status(path, listing=True)
             items.append({"optimization_id": path.parent.name, "status": state["status"],
                           "rounds": len(state["rounds"]), "stop_reason": state.get("stop_reason")})
         except (ValueError, OSError, KeyError):

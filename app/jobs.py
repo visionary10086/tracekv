@@ -11,6 +11,7 @@ import time
 from contracts.schema import utc_now
 from engine.llamacpp import is_gguf
 from app.runtime import alive, signal_verified, port_busy
+from app.monitor_data import metadata
 from tools.run_experiment import ROOT, create_run, validate_config, write_json
 
 ARTIFACTS = {
@@ -159,7 +160,7 @@ class Jobs:
             if folder.is_symlink() or not folder.is_dir():
                 continue
             try:
-                manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+                manifest = metadata(folder / "manifest.json")
                 if "config" in manifest and "policy" in manifest["config"]:
                     owned = self.active_id == folder.name and self.process is not None and self.process.poll() is None
                     external = alive(manifest.get("runner_identity"))

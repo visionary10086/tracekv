@@ -42,7 +42,7 @@ def get_resource(url, timeout):
         return response.read()
 
 
-def request_one(base_url, model, item, index, max_tokens, timeout, seed=0):
+def request_one(base_url, model, item, index, max_tokens, timeout, seed=0, *, disable_thinking=False):
     start = time.perf_counter()
     wall_start = time.time()
     def stamp():
@@ -57,6 +57,8 @@ def request_one(base_url, model, item, index, max_tokens, timeout, seed=0):
     payload = {"model": model, "messages": item["messages"], "temperature": 0,
                "max_tokens": max_tokens, "stream": True, "seed": seed,
                "stream_options": {"include_usage": True}}
+    if disable_thinking:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
     request = urllib.request.Request(base_url + "/v1/chat/completions",
                                      data=json.dumps(payload).encode("utf-8"),
                                      headers=headers())
@@ -174,6 +176,7 @@ def main():
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--max-tokens", type=int, default=64)
+    parser.add_argument("--disable-thinking", action="store_true", help="Use the Qwen3 non-thinking chat template")
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument("--cache-state", choices=("cold", "warm", "uncontrolled"), default="uncontrolled")
     parser.add_argument("--cache-note", default="Not reset or verified by this client")
@@ -206,7 +209,7 @@ def main():
 
     capture("/v1/models", "models.json")
     warmup = [request_one(base, args.model, cases[i % len(cases)], i,
-                          args.max_tokens, args.timeout) for i in range(args.warmup)]
+                          args.max_tokens, args.timeout, disable_thinking=args.disable_thinking) for i in range(args.warmup)]
     (args.out / "warmup.json").write_text(json.dumps(warmup, ensure_ascii=False, indent=2), encoding="utf-8")
     if any(not r["success"] for r in warmup):
         print("Warmup failed; see warmup.json. No baseline was recorded.")
@@ -215,7 +218,8 @@ def main():
     started = time.perf_counter()
     with ThreadPoolExecutor(max_workers=args.concurrency) as executor:
         records = list(executor.map(lambda i: request_one(
-            base, args.model, cases[i % len(cases)], i, args.max_tokens, args.timeout), range(args.requests)))
+            base, args.model, cases[i % len(cases)], i, args.max_tokens, args.timeout,
+            disable_thinking=args.disable_thinking), range(args.requests)))
     elapsed = time.perf_counter() - started
     with (args.out / "requests.jsonl").open("w", encoding="utf-8") as handle:
         for record in records:
