@@ -556,7 +556,7 @@
     const svg = qs("#loop-flow");
     if (!svg) return;
 
-    const decisionKind = classifyDecision(opts.decisionCode);
+    const decisionKind = classifyDecision(opts.decisionCode) || classifyDecision(opts.lastRoundDecisionCode);
     const isRunning = Boolean(opts.isRunning);
     const isCompleted = Boolean(opts.isCompleted);
     const activePhase = String(opts.activePhase || "").toLowerCase();
@@ -578,7 +578,10 @@
     }
 
     if (isRunning) {
-      if (activePhase.includes("diagnos")) stageMap.diagnose = { status: "running", note: "跨层诊断中" };
+      if (activePhase.includes("stop")) {
+        stageMap.diagnose = { status: "running", note: "跨层诊断中…" };
+        stageMap.evaluate = { status: "running", note: "量化评估中…" };
+      } else if (activePhase.includes("diagnos")) stageMap.diagnose = { status: "running", note: "跨层诊断中" };
       else if (activePhase.includes("strateg") || activePhase.includes("advic")) stageMap.strategy = { status: "running", note: "策略生成中" };
       else if (activePhase.includes("eval") || activePhase.includes("analy")) stageMap.evaluate = { status: "running", note: "量化评估中" };
       else stageMap.collect = { status: "running", note: "正在采样运行" };
@@ -711,12 +714,12 @@
       "controller-scheduler": ctrlClass === "state-running" ? "active" : ctrlClass === "state-ok" ? "done" : "",
       "scheduler-vllm": collectClass === "state-running" ? "active" : collectClass === "state-ok" ? "done" : "",
       "vllm-collect": collectClass === "state-running" ? "active" : collectClass === "state-ok" ? "done" : "",
-      "compare-evalapi": evalClass === "state-running" ? "active" : evalClass === "state-ok" ? "done" : "",
-      "evalapi-evaluate": evalClass === "state-running" ? "active" : evalClass === "state-ok" ? "done" : "",
-      "evaluate-accept": decisionKind === "accept" ? "done" : "",
+      "compare-evalapi": evalClass === "state-running" ? "active" : (evalClass === "state-ok" || evalClass === "state-alert" || evalClass === "state-warn") ? "done" : "",
+      "evalapi-evaluate": evalClass === "state-running" ? "active" : (evalClass === "state-ok" || evalClass === "state-alert" || evalClass === "state-warn") ? "done" : "",
+      "evaluate-accept": decisionKind === "accept" ? (isRunning ? "active" : "done") : "",
       "evaluate-regression": decisionKind === "regression" ? "alert" : "",
       "evaluate-insufficient": decisionKind === "insufficient" ? "active" : "",
-      "accept-continue": decisionKind === "accept" ? "done" : "",
+      "accept-continue": decisionKind === "accept" ? (isRunning ? "active" : "done") : "",
       "regression-continue": decisionKind === "regression" ? "alert" : "",
       "insufficient-report": decisionKind === "insufficient" ? "done" : "",
     };
@@ -1415,6 +1418,7 @@
         }
         renderLoopStages(rv.loop_stages || {}, {
           decisionCode: dec.decision,
+          lastRoundDecisionCode: dec.last_round_decision,
           isRunning,
           isCompleted: String(rv.basic?.status).toLowerCase() === "completed",
           activePhase: runningRun?.phase || runningComp?.phase || "",

@@ -946,10 +946,10 @@ def build_run_report_view(
                 "note": f"实时采集 ({trace_profile})" if is_measuring else f"等待测量 ({trace_profile})",
                 "channels": collect_channels,
             },
-            "diagnose": {"status": "pending", "note": "实验结束后诊断"},
+            "diagnose": {"status": "running" if is_stopping else "pending", "note": "跨层诊断中…" if is_stopping else "实验结束后诊断"},
             "strategy": {"status": "ok", "note": record.get("strategy_name")},
             "controller": {"status": "running", "note": phase_labels.get(phase, phase)},
-            "evaluate": {"status": "pending", "note": "运行中待评价"},
+            "evaluate": {"status": "running" if is_stopping else "pending", "note": "正在评价结果…" if is_stopping else "运行中待评价"},
             "report": {"status": "running" if is_stopping else "pending", "note": "收尾生成中" if is_stopping else "等待结束"},
         }
         decision = dict(decision, label=f"实验运行中 · {phase_labels.get(phase, phase)}", next_action="wait_completion")
@@ -1149,6 +1149,21 @@ def build_optimization_report_view(results_root: Path | str, task_id: str) -> di
     opt_trace_profile = (state.get("best_config") or {}).get("trace_profile", "sampling")
     opt_channels = _member_channels(runs, [opt_trace_profile], is_running)
     if is_running:
+        prev_done = next((r for r in reversed(rounds) if r.get("evaluated")), None)
+        prev_eval_stage = {"status": "pending", "note": "等待本轮成对结束"}
+        prev_dec_code = None
+        if prev_done:
+            p_out = prev_done.get("outcome")
+            p_round = prev_done.get("round")
+            if p_out == "accept":
+                prev_eval_stage = {"status": "accept", "note": f"第 {p_round} 轮已采纳"}
+                prev_dec_code = "adopt_candidate"
+            elif p_out == "rollback":
+                prev_eval_stage = {"status": "regression", "note": f"第 {p_round} 轮已回退"}
+                prev_dec_code = "reject_candidate"
+            else:
+                prev_eval_stage = {"status": "insufficient_data", "note": f"第 {p_round} 轮证据不足"}
+                prev_dec_code = "insufficient_data"
         if last_round and last_outcome == "running":
             pairs = last_round.get("pairs") or []
             candidate = last_round.get("candidate_config") or {}
@@ -1156,29 +1171,32 @@ def build_optimization_report_view(results_root: Path | str, task_id: str) -> di
                               if candidate.get("policy") else last_round.get("candidate_reason") or "自适应候选")
             completed_slots = sum(1 for p in pairs for role in p.get("order", []) if role in p)
             total_slots = sum(len(p.get("order", [])) for p in pairs)
+            if not prev_done and completed_slots > 0:
+                prev_eval_stage = {"status": "running", "note": f"成对进度 {completed_slots}/{total_slots}"}
             loop_stages = {
                 "collect": {
                     "status": "running",
                     "note": f"第 {current_round}/{max_rounds} 轮对照 ({completed_slots}/{total_slots})",
                     "channels": opt_channels,
                 },
-                "diagnose": {"status": "ok", "note": "已触发闭环推荐"},
+                "diagnose": {"status": "ok", "note": f"第 {prev_done['round']} 轮诊断完成" if prev_done else "基线诊断完成"},
                 "strategy": {"status": "ok", "note": candidate_note},
                 "controller": {"status": "running", "note": f"第 {current_round}/{max_rounds} 轮执行中"},
-                "evaluate": {"status": "pending", "note": "等待本轮成对结束"},
+                "evaluate": prev_eval_stage,
                 "report": {"status": "pending", "note": "运行中"},
             }
         else:
             loop_stages = {
                 "collect": {"status": "running", "note": "基线测量中", "channels": opt_channels},
-                "diagnose": {"status": "pending", "note": "等待基线采样"},
+                "diagnose": {"status": "ok" if prev_done else "pending", "note": f"第 {prev_done['round']} 轮诊断完成" if prev_done else "等待基线采样"},
                 "strategy": {"status": "ok", "note": (state.get("options") or {}).get("strategy") or "adaptive_lru"},
-                "controller": {"status": "running", "note": f"准备第 1/{max_rounds} 轮"},
-                "evaluate": {"status": "pending", "note": "等待对照结果"},
+                "controller": {"status": "running", "note": f"准备第 {max(1, current_round + 1)}/{max_rounds} 轮"},
+                "evaluate": prev_eval_stage if prev_done else {"status": "pending", "note": "等待对照结果"},
                 "report": {"status": "pending", "note": "运行中"},
             }
         decision = {
             "decision": "running",
+            "last_round_decision": prev_dec_code,
             "label": f"自适应闭环运行中（第 {max(1, current_round)}/{max_rounds} 轮）",
             "summary": f"已完成 {len([r for r in runs if r.get('status') == 'completed'])} 次子实验，按成对对照推进调优。",
             "next_action": "wait_completion",
