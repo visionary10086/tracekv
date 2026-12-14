@@ -645,7 +645,7 @@ def execute(out, cfg, live=None):
             try:
                 collector.stop_event.set()
                 manifest["sources"]["sched"] = collector.state()
-                write_json(out / "manifest.json", manifest)
+                write_json(out / "manifest.json", dict(manifest, status="running", phase="stopping"))
             except OSError as exc:
                 collector.error = collector.error or str(exc)
             try:

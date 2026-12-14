@@ -736,6 +736,8 @@ def _build_collect_channels(
 
     sched_raw = (srcs.get("sched") or {}).get("status")
     sched = srcs.get("sched") or {}
+    if sched.get("phase") == "stopping" and sched_raw not in ("failed", "error"):
+        sched_raw = "running"
     if sched_raw == "ok" and not sched.get("event_count"):
         sched_raw = "unavailable"
     if ebpf_enabled and ext_ebpf and sched_raw in (None, "unavailable"):

@@ -28,6 +28,8 @@
       queue: [],
       current: null,
       timer: null,
+      subLoopTimer: null,
+      subLoopIdx: 0,
       runKey: "",
       maxPct: 0,
       shownPct: 0,
@@ -705,6 +707,32 @@
     );
   }
 
+  function animateEdgeDraw(edgeEl, durationMs = 260) {
+    if (!edgeEl || prefersReducedMotion() || document.hidden || typeof edgeEl.getTotalLength !== "function") {
+      return 0;
+    }
+    try {
+      const len = edgeEl.getTotalLength();
+      if (!len || !Number.isFinite(len)) return 0;
+      const dur = Math.max(120, Number(durationMs) || 260);
+      edgeEl.classList.add("pulse");
+      edgeEl.style.strokeDasharray = `${len}`;
+      edgeEl.style.strokeDashoffset = `${len}`;
+      const anim = edgeEl.animate(
+        [{ strokeDashoffset: `${len}` }, { strokeDashoffset: "0" }],
+        { duration: dur, easing: "ease-out", fill: "forwards" }
+      );
+      anim.onfinish = () => {
+        edgeEl.style.strokeDasharray = "";
+        edgeEl.style.strokeDashoffset = "";
+        edgeEl.classList.remove("pulse");
+      };
+      return dur;
+    } catch {
+      return 0;
+    }
+  }
+
   function applyLoopSnapshot(snapshot) {
     const svg = qs("#loop-flow");
     if (!svg || !snapshot) return;
@@ -713,8 +741,10 @@
       stageMap,
       decisionKind,
       isRunning,
+      isStepping,
       activeNode,
       pulseEdge,
+      pulseDurationMs,
       visitedNodes,
       pct,
       round,
@@ -757,31 +787,81 @@
     renderLoopRoundUi(round, maxRounds, rounds);
     svg.setAttribute("data-cycles", String(Math.min(3, Math.max(0, Number(cycleCount || 0)))));
 
+    const LIVE_FOCUS_NODES = {
+      platform: new Set(["platform", "controller"]),
+      controller: new Set(["controller"]),
+      scheduler: new Set(["scheduler"]),
+      vllm_exp: new Set(["scheduler", "vllm_exp"]),
+      collect: new Set(["scheduler", "vllm_exp", "collect"]),
+      compare_exp: new Set(["controller", "compare_exp"]),
+      eval_api: new Set(["compare_exp", "eval_api"]),
+      diagnose: new Set(["diagnose"]),
+      strategy: new Set(["strategy"]),
+      evaluate: new Set(["evaluate"]),
+      accept: new Set(["accept"]),
+      regression: new Set(["regression"]),
+      insufficient: new Set(["insufficient"]),
+      continue: new Set(["continue"]),
+      report: new Set(["report"]),
+    };
+    const LIVE_FOCUS_EDGES = {
+      platform: new Set(["platform-controller"]),
+      controller: new Set(["platform-controller"]),
+      scheduler: new Set(["controller-scheduler"]),
+      vllm_exp: new Set(["controller-scheduler", "scheduler-vllm"]),
+      collect: new Set(["controller-scheduler", "scheduler-vllm", "vllm-collect"]),
+      compare_exp: new Set(["controller-compare"]),
+      eval_api: new Set(["controller-compare", "compare-evalapi"]),
+      diagnose: new Set(["collect-diagnose"]),
+      strategy: new Set(["diagnose-strategy", "strategy-controller"]),
+      evaluate: new Set(["evalapi-evaluate"]),
+      accept: new Set(["evaluate-accept"]),
+      regression: new Set(["evaluate-regression"]),
+      insufficient: new Set(["evaluate-insufficient"]),
+      continue: new Set([decisionKind === "regression" ? "regression-continue" : "accept-continue"]),
+      report: new Set([decisionKind === "insufficient" ? "insufficient-report" : "continue-report"]),
+    };
+    const steppingTail = Boolean(isStepping);
+    const hasReached = (nodeName) => !steppingTail || activeNode === nodeName || Boolean(visitedNodes && visitedNodes.has(nodeName));
+    const focusNodes = (isRunning || steppingTail) && activeNode ? (LIVE_FOCUS_NODES[activeNode] || new Set([activeNode])) : null;
+    const focusEdges = (isRunning || steppingTail) && activeNode ? (LIVE_FOCUS_EDGES[activeNode] || new Set()) : null;
+
+    const outcomeNodes = new Set(["evaluate", "accept", "regression", "insufficient", "report"]);
     qsa(".loop-node", svg).forEach((node) => {
       const name = node.getAttribute("data-node");
       const stage = node.getAttribute("data-stage");
-      node.classList.remove("state-ok", "state-warn", "state-alert", "state-running", "state-muted", "state-visited");
+      node.classList.remove("state-ok", "state-done", "state-warn", "state-alert", "state-running", "state-muted", "state-visited", "state-subactive");
 
       const st = stageMap[stage] || {};
       let cls = stageToNodeClass(st.status);
       let note = st.note || "";
 
+      if (cls === "state-ok" && !outcomeNodes.has(name)) {
+        cls = "state-done";
+      }
+
       if (name === "platform") {
-        cls = isRunning ? "state-running" : doneCount > 0 ? "state-ok" : "";
+        cls = !isRunning && doneCount > 0 ? "state-done" : "";
         note = isRunning ? "平台执行中" : "已就绪";
       } else if (name === "accept") {
-        if (decisionKind === "accept") {
+        if (!hasReached("accept")) {
+          cls = "";
+          note = "等待评价";
+        } else if (decisionKind === "accept") {
           cls = "state-ok";
           note = "已采纳更新";
         } else if (decisionKind === "keep") {
-          cls = "state-muted";
-          note = "维持基线";
+          cls = "state-ok";
+          note = "保持当前基线";
         } else if (decisionKind) {
           cls = "state-muted";
           note = "未触发";
         }
       } else if (name === "regression") {
-        if (decisionKind === "regression") {
+        if (!hasReached("regression") && !hasReached("accept")) {
+          cls = "";
+          note = "等待评价";
+        } else if (decisionKind === "regression") {
           cls = "state-alert";
           note = "已回退基线";
         } else if (decisionKind) {
@@ -789,23 +869,34 @@
           note = "未退化";
         }
       } else if (name === "insufficient") {
-        if (decisionKind === "insufficient") {
+        if (!hasReached("insufficient") && !hasReached("accept")) {
+          cls = "";
+          note = "等待评价";
+        } else if (decisionKind === "insufficient") {
           cls = "state-warn";
           note = "待补充实验";
         } else if (decisionKind) {
           cls = "state-muted";
           note = "样本充足";
         }
+      } else if (name === "evaluate" && !hasReached("evaluate")) {
+        cls = "";
+        note = "等待评价";
+      } else if (name === "report" && !hasReached("report")) {
+        cls = "";
+        note = "等待结束";
       } else if (name === "continue") {
-        cls = isRunning ? "state-running" : doneCount >= 5 ? "state-ok" : cls;
-        note = isRunning ? "继续下一轮" : doneCount >= 5 ? "本轮结束" : "条件判定";
+        cls = !isRunning && !steppingTail && doneCount >= 5 ? "state-done" : "";
+        note = isRunning || steppingTail ? "等待本轮结束" : doneCount >= 5 ? "本轮结束" : "条件判定";
       }
 
-      if (isRunning && activeNode) {
-        if (name === activeNode) {
+      if ((isRunning || steppingTail) && focusNodes) {
+        if (focusNodes.has(name)) {
           cls = "state-running";
         } else if (visitedNodes && visitedNodes.has(name) && !["state-ok", "state-warn", "state-alert"].includes(cls)) {
-          cls = "state-visited";
+          cls = "state-done";
+        } else if (cls === "state-running") {
+          cls = "state-done";
         }
       }
 
@@ -877,27 +968,34 @@
       "strategy-controller": stratClass === "state-running" ? "active" : stratClass === "state-ok" ? "done" : "",
       "platform-controller": isRunning ? "active" : ctrlClass === "state-ok" ? "done" : "",
       "continue-controller": isRunning && Number(round || 0) > 1 ? "active" : "",
-      "continue-report": !isRunning && rptClass === "state-ok" ? "done" : "",
+      "continue-report": !isRunning && hasReached("report") && rptClass === "state-ok" ? "done-accent" : "",
       "controller-compare": ctrlClass === "state-running" ? "active" : ctrlClass === "state-ok" ? "done" : "",
       "controller-scheduler": ctrlClass === "state-running" ? "active" : ctrlClass === "state-ok" ? "done" : "",
       "scheduler-vllm": collectClass === "state-running" ? "active" : collectClass === "state-ok" ? "done" : "",
       "vllm-collect": collectClass === "state-running" ? "active" : collectClass === "state-ok" ? "done" : "",
       "compare-evalapi": evalClass === "state-running" ? "active" : (evalClass === "state-ok" || evalClass === "state-alert" || evalClass === "state-warn") ? "done" : "",
-      "evalapi-evaluate": evalClass === "state-running" ? "active" : (evalClass === "state-ok" || evalClass === "state-alert" || evalClass === "state-warn") ? "done" : "",
-      "evaluate-accept": decisionKind === "accept" ? (isRunning ? "active" : "done") : "",
-      "evaluate-regression": decisionKind === "regression" ? "alert" : "",
-      "evaluate-insufficient": decisionKind === "insufficient" ? "active" : "",
-      "accept-continue": decisionKind === "accept" ? (isRunning ? "active" : "done") : "",
-      "regression-continue": decisionKind === "regression" ? "alert" : "",
-      "insufficient-report": decisionKind === "insufficient" ? "done" : "",
+      "evalapi-evaluate": evalClass === "state-running" ? "active" : hasReached("evaluate") && (evalClass === "state-ok" || evalClass === "state-alert" || evalClass === "state-warn") ? "done" : "",
+      "evaluate-accept": hasReached("accept") && (decisionKind === "accept" || decisionKind === "keep") ? (isRunning ? "active" : "done-accent") : "",
+      "evaluate-regression": hasReached("regression") && decisionKind === "regression" ? "alert" : "",
+      "evaluate-insufficient": hasReached("insufficient") && decisionKind === "insufficient" ? (isRunning ? "active" : "done-accent") : "",
+      "accept-continue": hasReached("continue") && (decisionKind === "accept" || decisionKind === "keep") ? (isRunning ? "active" : "done-accent") : "",
+      "regression-continue": hasReached("continue") && decisionKind === "regression" ? "alert" : "",
+      "insufficient-report": hasReached("report") && decisionKind === "insufficient" ? "done-accent" : "",
     };
 
     qsa(".loop-edge", svg).forEach((edge) => {
-      edge.classList.remove("active", "done", "alert", "pulse");
+      edge.classList.remove("active", "done", "done-accent", "alert", "pulse");
+      edge.style.strokeDasharray = "";
+      edge.style.strokeDashoffset = "";
       const name = edge.getAttribute("data-edge");
-      if (edgeState[name]) edge.classList.add(edgeState[name]);
+      let stCls = edgeState[name] || "";
+      if ((isRunning || steppingTail) && focusEdges) {
+        if (focusEdges.has(name)) stCls = "active";
+        else if (stCls === "active") stCls = "done";
+      }
+      if (stCls) edge.classList.add(stCls);
       if (pulseEdge && name === pulseEdge) {
-        edge.classList.add("pulse");
+        animateEdgeDraw(edge, pulseDurationMs || 240);
       }
     });
   }
@@ -916,6 +1014,60 @@
     }, 700);
   }
 
+  const COLLECT_SUBLOOP = [
+    { node: "scheduler", edge: "controller-scheduler" },
+    { node: "vllm_exp", edge: "scheduler-vllm" },
+    { node: "collect", edge: "vllm-collect" },
+  ];
+
+  function stopCollectSubLoop() {
+    const pacer = state.loopPacer;
+    if (pacer.subLoopTimer) {
+      window.clearInterval(pacer.subLoopTimer);
+      pacer.subLoopTimer = null;
+    }
+    const svg = qs("#loop-flow");
+    if (svg) {
+      qsa(".loop-node.state-subactive", svg).forEach((n) => n.classList.remove("state-subactive"));
+    }
+  }
+
+  function syncCollectSubLoop() {
+    const pacer = state.loopPacer;
+    const cur = pacer.current;
+    const shouldRun = Boolean(
+      cur &&
+      cur.isRunning &&
+      cur.activeNode === "collect" &&
+      !pacer.queue.length &&
+      !document.hidden &&
+      !prefersReducedMotion()
+    );
+    if (!shouldRun) {
+      stopCollectSubLoop();
+      return;
+    }
+    if (pacer.subLoopTimer) return;
+    const tick = () => {
+      const c = pacer.current;
+      if (!c || !c.isRunning || c.activeNode !== "collect" || pacer.queue.length || document.hidden || prefersReducedMotion()) {
+        stopCollectSubLoop();
+        return;
+      }
+      const svg = qs("#loop-flow");
+      if (!svg) return;
+      const step = COLLECT_SUBLOOP[pacer.subLoopIdx % COLLECT_SUBLOOP.length];
+      pacer.subLoopIdx = (pacer.subLoopIdx + 1) % COLLECT_SUBLOOP.length;
+      qsa(".loop-node.state-subactive", svg).forEach((n) => n.classList.remove("state-subactive"));
+      const nodeEl = qs(`.loop-node[data-node="${step.node}"]`, svg);
+      if (nodeEl) nodeEl.classList.add("state-subactive");
+      const edgeEl = qs(`.loop-edge[data-edge="${step.edge}"]`, svg);
+      if (edgeEl) animateEdgeDraw(edgeEl, 240);
+    };
+    tick();
+    pacer.subLoopTimer = window.setInterval(tick, 280);
+  }
+
   function stopLoopPacerTimer() {
     const pacer = state.loopPacer;
     if (pacer.timer) {
@@ -927,7 +1079,11 @@
   function pumpLoopPacer() {
     const pacer = state.loopPacer;
     stopLoopPacerTimer();
-    if (!pacer.queue.length) return;
+    if (!pacer.queue.length) {
+      syncCollectSubLoop();
+      return;
+    }
+    stopCollectSubLoop();
 
     const frame = pacer.queue.shift();
     if (frame.cycleAdvance) triggerCycleAdvance();
@@ -937,17 +1093,24 @@
     if (frame.node) pacer.history.push(frame.node);
     pacer.current = { ...frame.snapshot, activeNode: frame.node || frame.snapshot.activeNode, pct: shown };
 
+    const isDecisionStep = LOOP_KEY_BRANCH_NODES.has(frame.node);
+    const drawMs = isDecisionStep ? 300 : 240;
+
     applyLoopSnapshot({
       ...frame.snapshot,
+      isStepping: !frame.final && !frame.snapshot.isRunning,
       activeNode: frame.node || frame.snapshot.activeNode,
       pulseEdge: frame.edge || "",
+      pulseDurationMs: drawMs,
       visitedNodes: new Set(pacer.history),
       pct: shown,
     });
 
     if (pacer.queue.length) {
-      const dwell = Math.max(120, Math.min(420, 420 - 35 * Math.max(0, pacer.queue.length - 1)));
-      pacer.timer = window.setTimeout(pumpLoopPacer, dwell);
+      const baseDwell = isDecisionStep ? 420 : 260;
+      pacer.timer = window.setTimeout(pumpLoopPacer, baseDwell);
+    } else {
+      syncCollectSubLoop();
     }
   }
 
@@ -978,12 +1141,28 @@
 
     if (instant || !pacer.current) {
       stopLoopPacerTimer();
+      stopCollectSubLoop();
       pacer.queue = [];
       pacer.shownPct = targetPct;
       if (targetSnapshot.activeNode) pacer.history.push(targetSnapshot.activeNode);
       pacer.current = { ...targetSnapshot, pct: targetPct };
       applyLoopSnapshot({
         ...targetSnapshot,
+        pulseEdge: "",
+        visitedNodes: new Set(pacer.history),
+        pct: targetPct,
+      });
+      syncCollectSubLoop();
+      return;
+    }
+
+    // Already settled in terminal state for this run: refresh silently without re-animating final edge
+    if (!targetSnapshot.isRunning && !pacer.current.isRunning && !pacer.queue.length) {
+      pacer.shownPct = targetPct;
+      pacer.current = { ...targetSnapshot, pct: targetPct };
+      applyLoopSnapshot({
+        ...targetSnapshot,
+        pulseEdge: "",
         visitedNodes: new Set(pacer.history),
         pct: targetPct,
       });
@@ -1029,14 +1208,20 @@
     });
 
     if (!targetSnapshot.isRunning) {
-      newFrames.push({
-        node: "report",
-        edge: resolveEdgeForStep(prevNode, "report", targetSnapshot.decisionKind),
-        pct: targetPct,
-        cycleAdvance: false,
-        final: true,
-        snapshot: { ...targetSnapshot, pct: targetPct },
-      });
+      if (newFrames.length && newFrames[newFrames.length - 1].node === "report") {
+        newFrames[newFrames.length - 1].final = true;
+        newFrames[newFrames.length - 1].pct = targetPct;
+        newFrames[newFrames.length - 1].snapshot = { ...targetSnapshot, pct: targetPct };
+      } else {
+        newFrames.push({
+          node: "report",
+          edge: resolveEdgeForStep(prevNode, "report", targetSnapshot.decisionKind),
+          pct: targetPct,
+          cycleAdvance: false,
+          final: true,
+          snapshot: { ...targetSnapshot, pct: targetPct },
+        });
+      }
     } else if (!newFrames.length) {
       newFrames.push({
         node: targetSnapshot.activeNode,
@@ -1156,6 +1341,7 @@
 
     if (mode !== "live") {
       stopLoopPacerTimer();
+      stopCollectSubLoop();
       applyLoopSnapshot(snapshot);
       return;
     }

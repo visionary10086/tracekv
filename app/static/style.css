@@ -1,4 +1,4 @@
-/* TraceKV — Bright Engineering Console UI System (v=6) */
+/* TraceKV — Bright Engineering Console UI System (v=12) */
 @layer reset, tokens, base, layout, components, pages, utilities;
 
 @layer reset {
@@ -400,22 +400,23 @@
     gap: var(--s5);
   }
 
-  /* Sticky Page Header (single translucent blur) */
+  /* Sticky Page Header (floating rounded frosted card) */
   .topbar {
     position: sticky;
-    top: 0;
+    top: var(--s3);
     z-index: 20;
     display: flex;
-    align-items: flex-start;
+    align-items: center;
     justify-content: space-between;
     gap: var(--s4);
     flex-wrap: wrap;
-    padding: var(--s4) 0 var(--s3);
-    background: rgba(245, 247, 250, 0.88);
-    backdrop-filter: blur(8px);
-    border-bottom: 1px solid var(--border);
-    border-radius: var(--r-none);
-    box-shadow: none;
+    padding: var(--s4) var(--s5);
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.95) 0%, rgba(248, 250, 252, 0.90) 100%);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: 0 2px 12px rgba(15, 23, 42, 0.04), 0 1px 2px rgba(15, 23, 42, 0.03);
   }
 
   .topbar-title-group {
@@ -527,12 +528,11 @@
   }
 
   header.topbar.glass-card {
-    background: rgba(245, 247, 250, 0.88);
-    border: 0;
-    border-bottom: 1px solid var(--border);
-    border-radius: var(--r-none);
-    box-shadow: none;
-    padding: var(--s4) 0 var(--s3);
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.95) 0%, rgba(248, 250, 252, 0.90) 100%);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: 0 2px 12px rgba(15, 23, 42, 0.04), 0 1px 2px rgba(15, 23, 42, 0.03);
+    padding: var(--s4) var(--s5);
   }
 
   .glass-inset {
@@ -1196,13 +1196,19 @@
     stroke: var(--border-strong);
     stroke-width: 1.25;
     color: var(--border-strong);
-    transition: stroke var(--t-base) var(--ease);
+    transition: stroke 420ms var(--ease), stroke-width 420ms var(--ease), filter 420ms var(--ease);
   }
 
   .loop-edge.done {
+    stroke: #94A3B8;
+    color: #94A3B8;
+    stroke-width: 1.4;
+  }
+
+  .loop-edge.done-accent {
     stroke: var(--ok);
     color: var(--ok);
-    stroke-width: 1.5;
+    stroke-width: 1.75;
   }
 
   .loop-edge.alert {
@@ -1214,27 +1220,21 @@
   .loop-edge.active {
     stroke: var(--primary);
     color: var(--primary);
-    stroke-width: 1.5;
-    stroke-dasharray: 6 4;
-    animation: edgeFlow 0.9s linear infinite;
+    stroke-width: 1.6;
+    stroke-dasharray: 8 6;
+    animation: edgeFlow 1.4s linear infinite;
   }
 
   .loop-edge.pulse {
     stroke: var(--primary);
     color: var(--primary);
-    stroke-width: 2.5;
-    stroke-dasharray: 8 4;
-    animation: edgePulse 600ms var(--ease) 1;
+    stroke-width: 2.2;
+    filter: drop-shadow(0 0 5px rgba(37, 99, 235, 0.5));
   }
 
   @keyframes edgeFlow {
-    from { stroke-dashoffset: 20; }
+    from { stroke-dashoffset: 14; }
     to { stroke-dashoffset: 0; }
-  }
-
-  @keyframes edgePulse {
-    0% { stroke-width: 3; stroke-opacity: 1; stroke-dashoffset: 24; }
-    100% { stroke-width: 1.5; stroke-opacity: 0.85; stroke-dashoffset: 0; }
   }
 
   .loop-svg.loop-cycle-advance .loop-edge[data-edge="continue-controller"] {
@@ -1291,7 +1291,7 @@
     stroke-width: 1;
     rx: 8;
     ry: 8;
-    transition: fill var(--t-base) var(--ease), stroke var(--t-base) var(--ease);
+    transition: fill 450ms var(--ease), stroke 450ms var(--ease), stroke-width 450ms var(--ease), filter 500ms var(--ease);
   }
 
   .loop-node-box.dashed {
@@ -1325,6 +1325,33 @@
     fill: var(--info);
   }
 
+  .loop-node.state-orbit .loop-node-box {
+    fill: var(--primary-soft);
+    stroke: var(--primary);
+    stroke-width: 2;
+    animation: orbitGlow 1.15s ease-in-out infinite;
+  }
+
+  .loop-node.state-orbit .loop-node-title {
+    fill: var(--primary);
+  }
+
+  @keyframes orbitGlow {
+    0% { filter: drop-shadow(0 0 2px rgba(37, 99, 235, 0.22)); }
+    50% { filter: drop-shadow(0 0 11px rgba(37, 99, 235, 0.48)) drop-shadow(0 0 4px rgba(59, 130, 246, 0.35)); }
+    100% { filter: drop-shadow(0 0 2px rgba(37, 99, 235, 0.22)); }
+  }
+
+  .loop-node.state-done .loop-node-box {
+    fill: var(--surface);
+    stroke: #CBD5E1;
+    stroke-width: 1.25;
+  }
+
+  .loop-node.state-done .loop-node-title {
+    fill: var(--text-1);
+  }
+
   .loop-node.state-ok .loop-node-box {
     fill: var(--ok-soft);
     stroke: var(--ok);
@@ -1338,16 +1365,23 @@
     fill: var(--primary-soft);
     stroke: var(--primary);
     stroke-width: 1.5;
-    animation: nodePulse 2s var(--ease) infinite;
+    animation: nodePulse 2.4s ease-in-out infinite;
   }
 
   .loop-node.state-running .loop-node-title {
     fill: var(--primary);
   }
 
+  .loop-node.state-subactive .loop-node-box {
+    fill: #DBEAFE;
+    stroke: var(--primary-hover);
+    stroke-width: 2;
+    filter: drop-shadow(0 0 10px rgba(37, 99, 235, 0.42));
+  }
+
   @keyframes nodePulse {
-    0%, 100% { stroke-opacity: 1; }
-    50% { stroke-opacity: 0.45; }
+    0%, 100% { filter: drop-shadow(0 0 2px rgba(37, 99, 235, 0.22)); }
+    50% { filter: drop-shadow(0 0 10px rgba(37, 99, 235, 0.46)); }
   }
 
   .loop-node.state-warn .loop-node-box {
@@ -2165,6 +2199,7 @@
     }
 
     .loop-edge.pulse,
+    .loop-node.state-orbit .loop-node-box,
     .loop-svg.loop-cycle-advance .loop-edge[data-edge="continue-controller"],
     .loop-svg.loop-cycle-advance .loop-node[data-node="controller"] .loop-node-box {
       animation: none !important;
