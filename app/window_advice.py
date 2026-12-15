@@ -28,10 +28,17 @@ def analyze_window(jobs, monitor, request):
 
     if folder:
         manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
-        config = manifest["config"]
-        if manifest["run_id"] != run_id or manifest["status"] != "completed":
+        if not isinstance(manifest, dict):
+            raise ValueError("实验 manifest 格式异常。")
+        config = manifest.get("config")
+        if not isinstance(config, dict):
+            raise ValueError("实验配置缺失或格式异常。")
+        if manifest.get("run_id") != run_id or manifest.get("status") != "completed":
             raise ValueError("请选择已完成的实验。")
-        if config.get("backend", "vllm") != "vllm" or config.get("model_path", "").lower().endswith(".gguf"):
+        model_path = config.get("model_path") or ""
+        if not isinstance(model_path, str):
+            raise ValueError("实验模型路径格式异常。")
+        if config.get("backend", "vllm") != "vllm" or model_path.lower().endswith(".gguf"):
             raise ValueError("此试算仅支持 vLLM 缓存策略。")
         current = StrategyConfig(**{k: config[k] for k in StrategyConfig.model_fields if k in config})
         start = epoch(manifest.get("measurement_started_at_utc"))
@@ -47,7 +54,10 @@ def analyze_window(jobs, monitor, request):
         samples = monitor.get_history()
 
     start = max(start, end - request.window_seconds)
-    gap = 3 * max(.25, config.get("sample_interval_ms", 1000) / 1000)
+    raw_interval_ms = config.get("sample_interval_ms", 1000)
+    if isinstance(raw_interval_ms, bool) or not isinstance(raw_interval_ms, (int, float)) or raw_interval_ms <= 0:
+        raise ValueError("实验采样间隔无效。")
+    gap = 3 * max(.25, raw_interval_ms / 1000)
     window = []
     last = None
     for sample in samples:
@@ -72,7 +82,10 @@ def analyze_window(jobs, monitor, request):
     reuse = {"status": "insufficient_data", "preferred": {}}
     end_ns = manifest.get("measurement_end_ns")
     start_ns = manifest.get("measurement_start_ns")
-    if folder and current.cpu_kv_blocks and start_ns and end_ns:
+    if (folder and current.cpu_kv_blocks
+            and isinstance(start_ns, int) and not isinstance(start_ns, bool)
+            and isinstance(end_ns, int) and not isinstance(end_ns, bool)
+            and end_ns > start_ns):
         left = max(start_ns, end_ns - round((end - start) * 1e9))
         reuse = summarize(folder / "kv_block_events.jsonl", left, end_ns, current.cpu_kv_blocks,
                           run_id=run_id)

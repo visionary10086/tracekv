@@ -20,7 +20,7 @@ def identity(pid=None):
 
 
 def alive(expected):
-    return bool(expected and identity(expected.get("pid")) == expected)
+    return bool(isinstance(expected, dict) and expected and identity(expected.get("pid")) == expected)
 
 
 def signal_verified(expected, sig=signal.SIGTERM):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import tempfile
 from typing import Any
 
 from contracts.platform import DecisionRecord
@@ -72,9 +73,16 @@ def _read_json(path: Path, *, cached=False) -> dict[str, Any] | None:
 
 
 def _write_json(path: Path, value: dict[str, Any]) -> None:
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    temp.replace(path)
+    payload = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as handle:
+            temp = Path(handle.name)
+            handle.write(payload)
+        temp.replace(path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 def extract_effective_params(config: dict[str, Any] | None) -> dict[str, Any]:
@@ -557,18 +565,31 @@ def write_decision_record(folder: Path | str, record: dict[str, Any]) -> Path:
     return target
 
 
-def load_run_decision_record(folder: Path | str) -> dict[str, Any] | None:
+def load_run_decision_record(
+    folder: Path | str,
+    *,
+    manifest: dict[str, Any] | None = None,
+    analysis: dict[str, Any] | None = None,
+    summary: dict[str, Any] | None = None,
+    diagnosis: dict[str, Any] | None = None,
+    monitoring: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     out = Path(folder)
     saved = _read_json(out / "decision_record.json")
     if saved is not None:
         return saved
-    manifest = _read_json(out / "manifest.json")
-    if manifest is None or "config" not in manifest:
+    if manifest is None:
+        manifest = _read_json(out / "manifest.json")
+    if not isinstance(manifest, dict) or "config" not in manifest:
         return None
-    analysis = _read_json(out / "analysis.json") or {}
-    summary = _read_json(out / "request_summary.json") or analysis.get("summary")
-    diagnosis = _read_json(out / "bottleneck_diagnosis.json") or analysis.get("diagnosis")
-    monitoring = _read_json(out / "kv_monitoring.json") or analysis.get("kv_monitoring")
+    if analysis is None:
+        analysis = _read_json(out / "analysis.json") or {}
+    if summary is None:
+        summary = _read_json(out / "request_summary.json") or analysis.get("summary")
+    if diagnosis is None:
+        diagnosis = _read_json(out / "bottleneck_diagnosis.json") or analysis.get("diagnosis")
+    if monitoring is None:
+        monitoring = _read_json(out / "kv_monitoring.json") or analysis.get("kv_monitoring")
     assessment = analysis.get("recommendation_assessment")
     return build_run_decision_record(out, manifest, summary, diagnosis, monitoring, assessment)
 
@@ -741,13 +762,15 @@ def _build_collect_channels(
     profiles = [str(p).lower() for p in (trace_profiles or ["sampling"]) if p]
     any_sampling = any(p in ("sampling", "ebpf") for p in profiles)
     ebpf_enabled = "ebpf" in profiles
-    srcs = sources or {}
-    ext = (telemetry or {}).get("sources", {}).get("ebpf") or {}
+    srcs = sources if isinstance(sources, dict) else {}
+    ext_sources = (telemetry.get("sources") if isinstance(telemetry, dict) else None) or {}
+    ext = (ext_sources.get("ebpf") if isinstance(ext_sources, dict) else None) or {}
     ext_ebpf = (ext.get("status") == "received" and (ext.get("event_count") or 0) > 0
                 and ext.get("collector_statuses") == ["ok"] and not ext.get("errors"))
 
-    sched_raw = (srcs.get("sched") or {}).get("status")
-    sched = srcs.get("sched") or {}
+    raw_sched = srcs.get("sched")
+    sched = raw_sched if isinstance(raw_sched, dict) else {}
+    sched_raw = sched.get("status") if isinstance(raw_sched, dict) else (raw_sched if isinstance(raw_sched, str) else None)
     if sched.get("phase") == "stopping" and sched_raw not in ("failed", "error"):
         sched_raw = "running"
     if sched_raw == "ok" and not sched.get("event_count"):
@@ -763,9 +786,13 @@ def _build_collect_channels(
             ebpf_status = "pending"
 
     def _sampling_channel(key: str) -> str:
-        raw = (srcs.get(key) or {}).get("status")
-        if raw == "ok" and (srcs[key].get("sample_count") == 0 or srcs[key].get("failed_sample_count")):
-            raw = "warning"
+        entry = srcs.get(key)
+        if isinstance(entry, dict):
+            raw = entry.get("status")
+            if raw == "ok" and (entry.get("sample_count") == 0 or entry.get("failed_sample_count")):
+                raw = "warning"
+        else:
+            raw = entry if isinstance(entry, str) else None
         return _norm_channel_state(raw, enabled=any_sampling, is_running=is_running)
 
     return {
@@ -798,24 +825,24 @@ def find_previous_completed_run(results_root: Path | str, run_id: str) -> Path |
     root = Path(results_root)
     if not root.is_dir():
         return None
-    completed: list[tuple[str, str, Path]] = []
+    completed: list[tuple[str, str, bool, Path]] = []
     for folder in sorted(root.iterdir()):
-        if folder.is_symlink() or not folder.is_dir():
+        if folder.is_symlink() or not folder.is_dir() or folder.name.startswith("."):
             continue
-        manifest = _read_json(folder / "manifest.json")
+        manifest = _read_json(folder / "manifest.json", cached=True)
         if not manifest or "config" not in manifest:
             continue
         rid = manifest.get("run_id") or folder.name
-        if manifest.get("status") == "completed" or rid == run_id:
-            completed.append((manifest.get("created_at_utc") or "", rid, folder))
+        is_completed = manifest.get("status") == "completed"
+        if is_completed or rid == run_id:
+            completed.append((manifest.get("created_at_utc") or "", rid, is_completed, folder))
     completed.sort(key=lambda item: (item[0], item[1]))
     idx = next((i for i, item in enumerate(completed) if item[1] == run_id), None)
     if idx is None:
         return None
     for j in range(idx - 1, -1, -1):
-        cand_manifest = _read_json(completed[j][2] / "manifest.json") or {}
-        if cand_manifest.get("status") == "completed":
-            return completed[j][2]
+        if completed[j][2]:
+            return completed[j][3]
     return None
 
 
@@ -1084,7 +1111,9 @@ def build_run_report_view(
     diagnosis = _read_json(out / "bottleneck_diagnosis.json") or analysis.get("diagnosis") or {}
     monitoring = _read_json(out / "kv_monitoring.json") or analysis.get("kv_monitoring") or {}
     telemetry = _read_json(out / "telemetry_summary.json") or analysis.get("telemetry") or {}
-    record = load_run_decision_record(out)
+    record = load_run_decision_record(
+        out, manifest=manifest, analysis=analysis, summary=summary, diagnosis=diagnosis, monitoring=monitoring,
+    )
     if record is None:
         return None
 
@@ -1118,11 +1147,14 @@ def build_run_report_view(
 
     sources = manifest.get("sources") or {}
     for src_name, src_state in sources.items():
-        s_status = (src_state or {}).get("status")
-        quality = (src_state or {}).get("quality") or {}
+        if not isinstance(src_state, dict):
+            continue
+        s_status = src_state.get("status")
+        quality = src_state.get("quality") if isinstance(src_state.get("quality"), dict) else {}
         if src_name == "sched" and quality.get("status") == "degraded":
+            q_issues = quality.get("issues") if isinstance(quality.get("issues"), list) else []
             issues.append(_issue("warning", "source:sched", "eBPF 证据不足，暂停自动采纳",
-                                 "、".join(quality["issues"]), quality.get("dropped_events")))
+                                 "、".join(str(x) for x in q_issues) or "质量降级", quality.get("dropped_events")))
         if s_status == "failed":
             issues.append(_issue("warning", f"source:{src_name}", f"采集源 {src_name} 失败", src_state.get("error") or "采样过程中断。", s_status))
         elif s_status == "unavailable" and trace_profile != "off" and status != "running":
@@ -1317,7 +1349,7 @@ def build_comparison_report_view(
     if record is None:
         return None
 
-    cid = manifest["comparison_id"]
+    cid = manifest.get("comparison_id") or Path(folder).name
     cells = summary.get("cells") or {}
     decision = record.get("final_decision") or {}
     issues: list[dict[str, Any]] = []
@@ -1468,9 +1500,9 @@ def extract_diagnostic_next_action(run_dir: Path | str, analysis: dict[str, Any]
     diag = diag if isinstance(diag, dict) else {}
     cross = diag.get("cross_layer") if isinstance(diag.get("cross_layer"), dict) else {}
     findings = [f for f in (cross.get("findings") or []) if isinstance(f, dict)]
-    if any(f.get("category") in ("cpu_contention", "sync_contention", "futex_contention") for f in findings):
+    if any(f.get("category") in ("scheduling_contention", "sync_contention", "cpu_contention", "futex_contention") for f in findings):
         return {"source": "analysis.diagnosis", "decision": "defer_for_cpu_contention", "next_action": "compare_cpu_contention"}
-    if diag.get("primary_bottleneck") in ("CPU_CONTENTION", "SYNC_CONTENTION"):
+    if diag.get("primary_bottleneck") in (CPU_CONTENTION_BOTTLENECKS | {"CPU_CONTENTION", "SYNC_CONTENTION"}):
         return {"source": "analysis.diagnosis", "decision": "defer_for_cpu_contention", "next_action": "compare_cpu_contention"}
     return {"source": "none", "decision": None, "next_action": None}
 
@@ -1570,8 +1602,9 @@ def build_optimization_report_view(
             candidate = last_round.get("candidate_config") or {}
             candidate_note = (f"{candidate.get('gpu_policy', 'gpu_lru')} / {candidate['policy']}"
                               if candidate.get("policy") else last_round.get("candidate_reason") or "自适应候选")
-            if selected:
-                candidate_note = f"{selected['id']} · {selected['reason']}"
+            if isinstance(selected, dict) and selected.get("id"):
+                sel_reason = selected.get("reason")
+                candidate_note = f"{selected['id']} · {sel_reason}" if sel_reason else str(selected["id"])
             completed_slots = sum(1 for p in pairs for role in p.get("order", []) if role in p)
             total_slots = sum(len(p.get("order", [])) for p in pairs)
             if not prev_done and completed_slots > 0:
@@ -1582,7 +1615,7 @@ def build_optimization_report_view(
                     "note": f"第 {current_round}/{max_rounds} 轮对照 ({completed_slots}/{total_slots})",
                     "channels": opt_channels,
                 },
-                "diagnose": {"status": "ok", "note": f"第 {prev_done['round']} 轮诊断完成" if prev_done else "基线诊断完成"},
+                "diagnose": {"status": "ok", "note": f"第 {prev_done.get('round')} 轮诊断完成" if prev_done else "基线诊断完成"},
                 "strategy": {"status": "ok", "note": candidate_note},
                 "controller": {"status": "running", "note": f"第 {current_round}/{max_rounds} 轮执行中"},
                 "evaluate": prev_eval_stage,
@@ -1591,7 +1624,7 @@ def build_optimization_report_view(
         else:
             loop_stages = {
                 "collect": {"status": "running", "note": "基线测量中", "channels": opt_channels},
-                "diagnose": {"status": "ok" if prev_done else "pending", "note": f"第 {prev_done['round']} 轮诊断完成" if prev_done else "等待基线采样"},
+                "diagnose": {"status": "ok" if prev_done else "pending", "note": f"第 {prev_done.get('round')} 轮诊断完成" if prev_done else "等待基线采样"},
                 "strategy": {"status": "ok", "note": (state.get("options") or {}).get("strategy") or "adaptive_lru"},
                 "controller": {"status": "running", "note": f"准备第 {max(1, current_round + 1)}/{max_rounds} 轮"},
                 "evaluate": prev_eval_stage if prev_done else {"status": "pending", "note": "等待对照结果"},
@@ -1659,16 +1692,20 @@ def build_optimization_report_view(
             dec_code = "insufficient_data"
             dec_label = "统计证据不足，建议补充样本"
         else:
-            eval_st = "keep" if opt_status_str == "completed" else "warning"
-            dec_code = "keep_baseline" if opt_status_str == "completed" else "run_incomplete"
+            eval_st = "keep"
+            dec_code = "keep_baseline"
             dec_label = "保留当前基线"
 
         report_file = hist_file.parent / "report.md"
+        sel_note = None
+        if isinstance(selected, dict) and selected.get("id"):
+            sel_reason = selected.get("reason")
+            sel_note = f"{selected['id']} · {sel_reason}" if sel_reason else str(selected["id"])
         loop_stages = {
             "collect": {"status": _collection_status(opt_channels), "note": f"共 {len(runs)} 次子实验", "channels": opt_channels},
             "diagnose": {"status": "ok" if rounds else "warning", "note": f"已完成 {current_round - int(not last_round_evaluated)} 轮对照"},
             "strategy": {"status": "proposed" if rounds else "insufficient_data",
-                         "note": (f"{selected['id']} · {selected['reason']}" if selected else
+                         "note": (sel_note or
                                   last_window.get("reason") or (state.get("options") or {}).get("strategy") or "adaptive_lru")},
             "controller": {"status": opt_status_str, "note": stop_text or f"{current_round}/{max_rounds} 轮"},
             "evaluate": {"status": eval_st, "note": dec_label},
@@ -1864,12 +1901,11 @@ def build_recent_trend(
                 continue
             cfg = manifest.get("config") or {}
             comp_key, comp_label = _comparability_group(cfg)
-            record = _read_json(folder / "decision_record.json", cached=True) or {}
-            dec = record.get("final_decision") or {}
             total_rec = summary.get("requests") or 0
             succ_rec = summary.get("successful_requests") or 0
             success_rate = (succ_rec / total_rec) if total_rec > 0 else 1.0
             candidates.append({
+                "_folder": folder,
                 "run_id": manifest.get("run_id") or folder.name,
                 "created_at_utc": manifest.get("created_at_utc") or "",
                 "policy": cfg.get("policy") or "gpu_only",
@@ -1888,8 +1924,6 @@ def build_recent_trend(
                 "ttft_p95_ms": ttft,
                 "throughput_tok_s": tps,
                 "success_rate": success_rate,
-                "decision_label": dec.get("label") or "已完成",
-                "decision_code": dec.get("decision") or "keep_baseline",
             })
 
     candidates.sort(key=lambda r: (r["created_at_utc"], r["run_id"]))
@@ -1935,6 +1969,11 @@ def build_recent_trend(
     active_comp_label = group_rows[-1]["comparability_label"]
     other_groups_count = len(candidates) - len(group_rows)
     recent = group_rows[-capped:]
+    for row in recent:
+        record = _read_json(row["_folder"] / "decision_record.json", cached=True) or {}
+        dec = record.get("final_decision") or {}
+        row["decision_label"] = dec.get("label") or "已完成"
+        row["decision_code"] = dec.get("decision") or "keep_baseline"
 
     ref = recent[0]
     ref_e2e = next((r["e2e_p95_ms"] for r in recent if r["e2e_p95_ms"] not in (None, 0.0)), None)

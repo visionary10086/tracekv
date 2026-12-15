@@ -1,9 +1,12 @@
 """Traced vLLM 0.11.2 CPU caching with protected block replacement."""
 
-from copy import copy, deepcopy
+import atexit
+from contextlib import nullcontext
+from copy import copy
 import json
 import os
 import threading
+import weakref
 from functools import wraps
 from pathlib import Path
 from time import monotonic_ns, thread_time_ns
@@ -52,11 +55,18 @@ class PolicyOffloadingManager(LRUOffloadingManager):
                     occupied_blocks=len(self.blocks), pid=os.getpid())
 
     @serialized
+    def lookup(self, block_hashes):
+        return super().lookup(block_hashes)
+
+    @serialized
+    def take_events(self):
+        return super().take_events()
+
+    @serialized
     def prepare_load(self, block_hashes):
         return super().prepare_load(block_hashes)
 
     @serialized
-
     def touch(self, block_hashes):
         # The connector calls touch during both lookup and store preparation.
         # Count actual CPU loads below so store callbacks cannot inflate LFU.
@@ -73,9 +83,11 @@ class PolicyOffloadingManager(LRUOffloadingManager):
     def prepare_store(self, block_hashes):
         keys = list(dict.fromkeys(block_hashes))
         needed = max(0, sum(key not in self.blocks for key in keys) - self.backend.get_num_free_blocks())
-        eligible = {key for key, block in self.blocks.items() if block.ref_cnt == 0 and block.is_ready}
-        if needed > len(eligible):
-            return None
+        eligible = None
+        if needed:
+            eligible = {key for key, block in self.blocks.items() if block.ref_cnt == 0 and block.is_ready}
+            if needed > len(eligible):
+                return None
 
         # Stage vLLM 0.11.2 CPUBackend bookkeeping. prepare_store allocates IDs
         # but does not transfer data. Discard all staged mutations on failure.
@@ -83,20 +95,36 @@ class PolicyOffloadingManager(LRUOffloadingManager):
         staged = copy(backend)
         staged.allocated_blocks_free_list = backend.allocated_blocks_free_list.copy()
         policy = self.replacement
-        if needed and policy.algorithm in ("clock", "sieve", "random"):
-            policy = deepcopy(policy)
+        saved_rng = policy.rng.getstate() if needed and policy.algorithm == "random" else None
+        saved_hand = policy.hand if needed and policy.algorithm in ("clock", "sieve") else None
+        cleared_visited = [] if needed and policy.algorithm in ("clock", "sieve") else None
+        committed = False
         self.blocks, self.backend = blocks.copy(), staged
         self.events = [] if events is not None else None
         try:
             if needed and policy.algorithm != "lru":
-                for key in reversed(policy.victims(eligible, needed)):
+                victims = policy.victims(eligible, needed, cleared_out=cleared_visited)
+                if victims is None:
+                    return None
+                for key in reversed(victims):
                     self.blocks.move_to_end(key, last=False)
             result = super().prepare_store(keys)
             if result is None:
                 return None
             staged_blocks, staged_events = self.blocks, self.events
+            committed = True
         finally:
             self.blocks, self.backend, self.events = blocks, backend, events
+            if not committed:
+                if saved_rng is not None:
+                    policy.rng.setstate(saved_rng)
+                if saved_hand is not None:
+                    policy.hand = saved_hand
+                if cleared_visited:
+                    for key in cleared_visited:
+                        entry = policy.entries.get(key)
+                        if entry is not None:
+                            entry.visited = True
 
         backend.num_allocated_blocks = staged.num_allocated_blocks
         backend.allocated_blocks_free_list = staged.allocated_blocks_free_list
@@ -107,7 +135,6 @@ class PolicyOffloadingManager(LRUOffloadingManager):
             policy.remove(key)
         for key in result.block_hashes_to_store:
             policy.insert(key)
-        self.replacement = policy
         return result
 
     @serialized
@@ -125,11 +152,58 @@ def append_event(path, **event):
         stream.write(json.dumps(event) + "\n")
 
 
+class _LineAppender:
+    """Line-buffered append writer avoiding per-event open/close syscalls."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self._lock = threading.Lock()
+        self._stream = None
+        ref = weakref.ref(self)
+        atexit.register(self._atexit_close, ref)
+
+    @staticmethod
+    def _atexit_close(ref):
+        inst = ref()
+        if inst is not None:
+            inst.close()
+
+    def _ensure_open(self):
+        if self._stream is None or self._stream.closed:
+            self._stream = self.path.open("a", encoding="utf-8", buffering=1)
+        return self._stream
+
+    def write_event(self, event):
+        line = json.dumps(event) + "\n"
+        with self._lock:
+            self._ensure_open().write(line)
+
+    def write_events(self, events):
+        if not events:
+            return
+        chunk = "".join(json.dumps(event) + "\n" for event in events)
+        with self._lock:
+            self._ensure_open().write(chunk)
+
+    def close(self):
+        with self._lock:
+            if self._stream is not None and not self._stream.closed:
+                try:
+                    self._stream.close()
+                except OSError:
+                    pass
+                self._stream = None
+
+    def __del__(self):
+        self.close()
+
+
 class TracedTransfer(OffloadingHandler):
     def __init__(self, handler, path):
         self.handler = handler
         self.path = path
         self.pending = {}
+        self._writer = _LineAppender(path)
 
     def transfer_async(self, job_id, spec):
         source, target = spec
@@ -147,19 +221,26 @@ class TracedTransfer(OffloadingHandler):
             # Order the copy after those writes without blocking the host.
             self.handler.d2h_stream.wait_stream(torch.cuda.current_stream())
         if not self.handler.transfer_async(job_id, spec):
-            append_event(self.path, **job, status="submission_failed")
+            self._writer.write_event({**job, "status": "submission_failed"})
             return False
         self.pending[job_id] = job
         return True
 
     def get_finished(self):
         results = self.handler.get_finished()
+        if not results:
+            return results
         observed_ns = monotonic_ns()
+        batch = []
         for job_id, success in results:
             job = self.pending.pop(job_id)
-            append_event(self.path, **job, observed_ns=observed_ns,
-                         elapsed_ms=(observed_ns - job["submitted_ns"]) / 1_000_000,
-                         status="completed" if success else "failed")
+            batch.append({
+                **job,
+                "observed_ns": observed_ns,
+                "elapsed_ms": (observed_ns - job["submitted_ns"]) / 1_000_000,
+                "status": "completed" if success else "failed",
+            })
+        self._writer.write_events(batch)
         return results
 
 
@@ -170,14 +251,20 @@ class TracedLRU:
         self.path = path
         self.block_path = path.with_name("kv_block_events.jsonl")
         self.algorithm = algorithm
+        self._occ_writer = _LineAppender(self.path)
+        self._block_writer = _LineAppender(self.block_path)
         self.record("initialize")
 
     def __getattr__(self, name):
         return getattr(self.manager, name)
 
     def block_event(self, operation, keys=(), **fields):
-        append_event(self.block_path, monotonic_ns=monotonic_ns(), operation=operation,
-                     keys=[key.hex() if isinstance(key, bytes) else str(key) for key in keys], **fields)
+        self._block_writer.write_event({
+            "monotonic_ns": monotonic_ns(),
+            "operation": operation,
+            "keys": [key.hex() if isinstance(key, bytes) else str(key) for key in keys],
+            **fields,
+        })
 
     def lookup(self, block_hashes):
         # Native lookup examines a prefix and stops on its first miss.
@@ -195,10 +282,19 @@ class TracedLRU:
             self.block_event("load", keys)
 
     def record(self, operation, evicted=0, evicted_keys=()):
-        append_event(self.path, monotonic_ns=monotonic_ns(), operation=operation,
-                     capacity_blocks=self.capacity, occupied_blocks=len(self.manager.blocks),
-                     evicted_blocks=evicted, eviction_policy=self.manager.replacement.algorithm if hasattr(self.manager, "replacement") else self.algorithm,
-                     evicted_cache_keys=[key.hex() if isinstance(key, bytes) else str(key) for key in evicted_keys])
+        lock = getattr(self.manager, "lock", None)
+        with (lock if lock is not None else nullcontext()):
+            occupied = len(self.manager.blocks)
+            policy_name = self.manager.replacement.algorithm if hasattr(self.manager, "replacement") else self.algorithm
+        self._occ_writer.write_event({
+            "monotonic_ns": monotonic_ns(),
+            "operation": operation,
+            "capacity_blocks": self.capacity,
+            "occupied_blocks": occupied,
+            "evicted_blocks": evicted,
+            "eviction_policy": policy_name,
+            "evicted_cache_keys": [key.hex() if isinstance(key, bytes) else str(key) for key in evicted_keys],
+        })
 
     def prepare_store(self, block_hashes):
         start = thread_time_ns()

@@ -1,8 +1,17 @@
 """In-process extension points. Only the scheduler owns experiment execution."""
 from dataclasses import dataclass
+import math
 from typing import Callable
 
 from contracts.cache import CPU_POLICIES, GPU_POLICIES
+
+
+def _finite_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _finite_positive(value):
+    return _finite_number(value) and value > 0
 
 
 @dataclass(frozen=True)
@@ -279,13 +288,14 @@ def evaluate_pairs(pairs, threshold):
                 return "rollback", "no_gpu_eviction_observed", gains
         before, after = base["request_summary"], candidate["request_summary"]
         if candidate["config"]["policy"] in CPU_POLICIES:
-            available = candidate["host_available_mb_min"]
-            if available is None:
+            available = candidate.get("host_available_mb_min")
+            floor = candidate.get("host_memory_floor_mb")
+            if not _finite_number(available):
                 return "inconclusive", "candidate_host_memory_unobserved", gains
-            if available <= candidate["host_memory_floor_mb"]:
+            if _finite_number(floor) and available <= floor:
                 return "rollback", "candidate_host_memory_below_floor", gains
         a, b = before.get("client_ttft_ms_p95"), after.get("client_ttft_ms_p95")
-        if a is None or b is None or a <= 0:
+        if not (_finite_positive(a) and _finite_positive(b)):
             return "inconclusive", "ttft_unavailable", gains
         gains.append((a - b) / a * 100)
         if before["slo"]["configured"]:
@@ -324,7 +334,7 @@ def diagnostic_action(config, analysis, *, tried_concurrencies=None, live=False,
     has_cpu_contention = (
         dec_code == "defer_for_cpu_contention"
         or next_act == "compare_cpu_contention"
-        or any(f.get("category") in ("cpu_contention", "sync_contention", "futex_contention") for f in cross_findings)
+        or any(f.get("category") in ("scheduling_contention", "cpu_contention", "sync_contention", "futex_contention") for f in cross_findings)
     )
     if not has_cpu_contention:
         return None, None, None
@@ -353,6 +363,8 @@ def diagnostic_action(config, analysis, *, tried_concurrencies=None, live=False,
 
 
 def _balanced_pair_passes(ttft_gain_pct, throughput_gain_pct, threshold):
+    if not (_finite_number(ttft_gain_pct) and _finite_number(throughput_gain_pct) and _finite_number(threshold)):
+        return False
     eps = 1e-9
     return (
         max(ttft_gain_pct, throughput_gain_pct) >= threshold - eps
@@ -435,14 +447,14 @@ def evaluate_quick_pair(pairs, threshold=5.0):
         if candidate["config"]["policy"] in CPU_POLICIES:
             available = candidate.get("host_available_mb_min")
             floor = candidate.get("host_memory_floor_mb")
-            if available is None:
+            if not _finite_number(available):
                 return "inconclusive", "candidate_host_memory_unobserved", {
                     "ttft_p95_gain_pct": gains,
                     "throughput_gain_pct": throughput_gains,
                     "req_s_gain_pct": req_s_gains,
                     "pairs": pair_details,
                 }
-            if floor is not None and available <= floor:
+            if _finite_number(floor) and available <= floor:
                 return "rollback", "candidate_host_memory_below_floor", {
                     "ttft_p95_gain_pct": gains,
                     "throughput_gain_pct": throughput_gains,
@@ -461,8 +473,8 @@ def evaluate_quick_pair(pairs, threshold=5.0):
         ttft_a, ttft_b = before.get("client_ttft_ms_p95"), after.get("client_ttft_ms_p95")
         tok_a = before.get("successful_output_tokens_per_second")
         tok_b = after.get("successful_output_tokens_per_second")
-        if (ttft_a is None or ttft_b is None or ttft_a <= 0 or ttft_b <= 0
-                or tok_a is None or tok_b is None or tok_a <= 0 or tok_b <= 0):
+        if not (_finite_positive(ttft_a) and _finite_positive(ttft_b)
+                and _finite_positive(tok_a) and _finite_positive(tok_b)):
             return "inconclusive", "key_metrics_unavailable", {
                 "ttft_p95_gain_pct": gains,
                 "throughput_gain_pct": throughput_gains,
@@ -473,7 +485,7 @@ def evaluate_quick_pair(pairs, threshold=5.0):
         tok_gain = (tok_b - tok_a) / tok_a * 100.0
         req_a = before.get("successful_requests_per_second")
         req_b = after.get("successful_requests_per_second")
-        req_gain = ((req_b - req_a) / req_a * 100.0) if (req_a and req_b is not None and req_a > 0) else None
+        req_gain = ((req_b - req_a) / req_a * 100.0) if (_finite_positive(req_a) and _finite_number(req_b)) else None
         gains.append(ttft_gain)
         throughput_gains.append(tok_gain)
         if req_gain is not None:
@@ -501,9 +513,6 @@ def evaluate_quick_pair(pairs, threshold=5.0):
     if all(p["balanced_pass"] for p in pair_details):
         return "provisional_accept", "exploration_balanced_gain", details
     return "rollback", "exploration_gain_below_threshold", details
-
-
-evaluate_exploration_pairs = evaluate_quick_pair
 
 
 register_strategy("adaptive_lru", propose, evaluate_pairs)

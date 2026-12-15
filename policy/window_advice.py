@@ -19,8 +19,14 @@ REUSE_REASONS = {
 
 def request_reuse(records, start, end):
     """Case IDs are workload proxies, never treated as GPU block identities."""
-    cases = sorted((epoch(r["started_at_utc"]), str(r["case_id"])) for r in records
-                   if r.get("success") and r.get("case_id") is not None)
+    cases = []
+    for r in records:
+        if not isinstance(r, dict) or not r.get("success") or r.get("case_id") is None:
+            continue
+        ts = epoch(r.get("started_at_utc"))
+        if ts is not None:
+            cases.append((ts, str(r["case_id"])))
+    cases.sort()
     halves = [Counter(), Counter()]
     last = {}
     repeats = recent = 0

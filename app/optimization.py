@@ -20,7 +20,7 @@ from pydantic import Field, StrictInt, model_validator
 
 from app.jobs import Jobs
 from app.monitor_data import metadata
-from app.provenance import output_completeness, output_digest, read_json, snapshot_run
+from app.provenance import output_digest, read_json, snapshot_run
 from app.runtime import alive, identity, signal_verified
 from collector.quality import comparable
 from contracts.cache import CPU_POLICIES, GPU_POLICIES, GpuPolicy
@@ -175,7 +175,8 @@ def _terminate_run_proc(proc, out, *, timeout=45.0):
                 ready = False
                 if out is not None:
                     try:
-                        ready = bool(read_json(out / "manifest.json").get("runner_ready"))
+                        manifest_data = read_json(out / "manifest.json")
+                        ready = isinstance(manifest_data, dict) and bool(manifest_data.get("runner_ready"))
                     except (OSError, ValueError):
                         ready = False
                 else:
@@ -204,7 +205,7 @@ def _terminate_run_proc(proc, out, *, timeout=45.0):
         if out is not None:
             try:
                 manifest = read_json(out / "manifest.json")
-                server_pid = manifest.get("server_pid")
+                server_pid = manifest.get("server_pid") if isinstance(manifest, dict) else None
                 if server_pid and alive(manifest.get("server_identity")):
                     pgid = os.getpgid(server_pid)
                     if pgid != os.getpgid(0):
@@ -246,6 +247,10 @@ def _mean_metric(runs, key):
     return sum(vals) / len(vals) if vals else None
 
 
+def _finite_positive(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
+
 def _relative_delta(ref_summary, cand_runs):
     if not isinstance(ref_summary, dict) or not cand_runs:
         return None
@@ -255,16 +260,19 @@ def _relative_delta(ref_summary, cand_runs):
     cand_tok = _mean_metric(cand_runs, "successful_output_tokens_per_second")
     ref_req = ref_summary.get("successful_requests_per_second")
     cand_req = _mean_metric(cand_runs, "successful_requests_per_second")
+    ref_ttft_ok = _finite_positive(ref_ttft)
+    ref_tok_ok = _finite_positive(ref_tok)
+    ref_req_ok = _finite_positive(ref_req)
     return {
-        "ref_ttft_p95_ms": ref_ttft,
+        "ref_ttft_p95_ms": ref_ttft if ref_ttft_ok else None,
         "candidate_ttft_p95_ms": cand_ttft,
-        "ttft_p95_gain_pct": ((ref_ttft - cand_ttft) / ref_ttft * 100.0) if (ref_ttft and cand_ttft is not None and ref_ttft > 0) else None,
-        "ref_tok_s": ref_tok,
+        "ttft_p95_gain_pct": ((ref_ttft - cand_ttft) / ref_ttft * 100.0) if (ref_ttft_ok and cand_ttft is not None) else None,
+        "ref_tok_s": ref_tok if ref_tok_ok else None,
         "candidate_tok_s": cand_tok,
-        "throughput_gain_pct": ((cand_tok - ref_tok) / ref_tok * 100.0) if (ref_tok and cand_tok is not None and ref_tok > 0) else None,
-        "ref_req_s": ref_req,
+        "throughput_gain_pct": ((cand_tok - ref_tok) / ref_tok * 100.0) if (ref_tok_ok and cand_tok is not None) else None,
+        "ref_req_s": ref_req if ref_req_ok else None,
         "candidate_req_s": cand_req,
-        "req_s_gain_pct": ((cand_req - ref_req) / ref_req * 100.0) if (ref_req and cand_req is not None and ref_req > 0) else None,
+        "req_s_gain_pct": ((cand_req - ref_req) / ref_req * 100.0) if (ref_req_ok and cand_req is not None) else None,
     }
 
 
@@ -279,6 +287,7 @@ class Controller:
         self.home = self.jobs.root / ".optimizations"
         self.thread = None
         self.live = None
+        self._closing_live = None
         self.active_proc = None
         self.active_run_dir = None
         self._shutdown = threading.Event()
@@ -427,12 +436,13 @@ class Controller:
         with self._state_lock:
             proc = self.active_proc
             run_dir = self.active_run_dir
-            live = self.live
+            live = self.live or self._closing_live
             self.live = None
+            self._closing_live = None
         if proc is not None and proc.poll() is None:
             _terminate_run_proc(proc, run_dir, timeout=0.0)
         if live is not None:
-            live.close(force=True, term_timeout=min(5.0, max(1.0, float(timeout))))
+            live.close(force=True, term_timeout=min(5.0, max(0.0, float(timeout))))
         if self.thread and self.thread.is_alive():
             self.thread.join(timeout=5.0)
 
@@ -452,7 +462,14 @@ class Controller:
                 with self._state_lock:
                     if self.live is live:
                         self.live = None
-                live.close(force=True)
+                    self._closing_live = live
+                try:
+                    term_timeout = self._SHUTDOWN_WAIT_TIMEOUT if self._shutdown.is_set() else 22
+                    live.close(force=True, term_timeout=term_timeout)
+                finally:
+                    with self._state_lock:
+                        if self._closing_live is live:
+                            self._closing_live = None
                 raise
             self.state["runs"][-1]["live_policy"] = ack
             return
@@ -486,9 +503,13 @@ class Controller:
         # A worker may have finished just before the scheduler lost power.
         pending = runs[-1] if runs and all(runs[-1][k] == v for k, v in slot.items()) else None
         if pending:
-            out = self.jobs.resolve(pending["run_id"])
-            if (read_json(out / "manifest.json")["status"] != "completed"
-                    or not all((out / name).is_file() for name in ("analysis.json", "requests.jsonl", "request_summary.json"))):
+            try:
+                out = self.jobs.resolve(pending["run_id"])
+                manifest_data = read_json(out / "manifest.json")
+                if (not isinstance(manifest_data, dict) or manifest_data.get("status") != "completed"
+                        or not all((out / name).is_file() for name in ("analysis.json", "requests.jsonl", "request_summary.json"))):
+                    pending = None
+            except (OSError, ValueError, KeyError, TypeError):
                 pending = None
         if not pending:
             if len(runs) >= self.options.max_runs:
@@ -513,8 +534,8 @@ class Controller:
             raise ValueError("Recorded configuration differs from the scheduled configuration")
         digest = output_digest(out / "requests.jsonl")
         snapshot["output_digest"], snapshot["output_count"] = digest or (None, 0)
-        snapshot["output_completeness"] = output_completeness(out / "requests.jsonl")
-        analysis = read_json(out / "analysis.json")
+        analysis_bytes = (out / "analysis.json").read_bytes()
+        analysis = json.loads(analysis_bytes.decode("utf-8"))
         snapshot["gpu_cache"] = analysis.get("gpu_cache")
         monitoring = analysis["kv_monitoring"]
         snapshot["host_available_mb_min"] = monitoring["metrics"]["host_available_mb_min"]["value"]
@@ -524,7 +545,7 @@ class Controller:
                                  if name in ("manifest.json", "requests.jsonl", "request_summary.json",
                                              "sched_summary.json", "sched_events.jsonl", "snapshots.jsonl",
                                              "kv_transfers.jsonl", "kv_cpu_occupancy.jsonl", "kv_block_events.jsonl")}
-        runs[-1]["checksums"]["analysis.json"] = hashlib.sha256((out / "analysis.json").read_bytes()).hexdigest()
+        runs[-1]["checksums"]["analysis.json"] = hashlib.sha256(analysis_bytes).hexdigest()
         runs[-1]["source_status"] = analysis.get("source_status", {})
         runs[-1]["status"] = "completed"
         return snapshot
@@ -602,7 +623,8 @@ class Controller:
     def _compute_remaining_candidates(self):
         active = self._active_config()
         rounds = self.state["rounds"]
-        tried = [self.state["initial"]["config"], *(step["candidate_config"] for step in rounds)]
+        initial_cfg = (self.state.get("initial") or {}).get("config")
+        tried = ([initial_cfg] if isinstance(initial_cfg, dict) else []) + [step["candidate_config"] for step in rounds]
         remaining = []
         tested_gpu = {cfg.get("gpu_policy", "gpu_lru") for cfg in tried
                       if (cfg["policy"], cfg["cpu_kv_blocks"], cfg.get("concurrency", 1))
@@ -633,6 +655,8 @@ class Controller:
         if (_can_disable_thinking(cfg) and not cfg.get("disable_thinking")
                 and not self.options.live
                 and not any(d.get("kind") == "rebuild_baseline_disable_thinking" for d in diagnostics)):
+            new_cfg = validate_config(dict(cfg, disable_thinking=True))
+            rebuilt = self.measure(new_cfg, "initial_rebuilt", 0, 0)
             diagnostics.append({
                 "kind": "rebuild_baseline_disable_thinking",
                 "source_run_id": initial["run_id"],
@@ -643,16 +667,13 @@ class Controller:
                 "note": "Qwen3 基线输出在思考阶段全部截断，已启用关闭思考并重建有效基线；新旧思考设置不直接比较。",
             })
             state["discarded_initial"] = initial
-            new_cfg = validate_config(dict(cfg, disable_thinking=True))
             if self.options.quick_explore:
                 state["exploration_config"] = deepcopy(new_cfg)
                 state["provisional_config"] = deepcopy(new_cfg)
+                state["exploration_source_run_id"] = rebuilt["run_id"]
             else:
                 state["best_config"] = deepcopy(new_cfg)
-            rebuilt = self.measure(new_cfg, "initial_rebuilt", 0, 0)
             state["initial"] = rebuilt
-            if self.options.quick_explore:
-                state["exploration_source_run_id"] = rebuilt["run_id"]
             self.save()
             rebuilt_comp = rebuilt.get("output_completeness")
             if isinstance(rebuilt_comp, dict) and not rebuilt_comp.get("all_complete", True):
@@ -726,11 +747,14 @@ class Controller:
         self.save()
         return step
 
-    def propose(self, source, *, analysis_source=None):
+    def propose(self, source, *, analysis_source=None, preloaded_analysis=None):
         evidence_source = analysis_source or source
         ebpf_degraded = (source["config"].get("trace_profile") == "ebpf"
                          and not comparable([source.get("collector", {})]))
-        analysis = read_json(self.jobs.resolve(evidence_source["run_id"]) / "analysis.json")
+        if preloaded_analysis is not None and analysis_source is None:
+            analysis = deepcopy(preloaded_analysis)
+        else:
+            analysis = read_json(self.jobs.resolve(evidence_source["run_id"]) / "analysis.json")
         analysis["monitor_results"] = deepcopy(evidence_source.get("monitor_results", {}))
         best = self._active_config()
         rounds = self.state["rounds"]
@@ -810,6 +834,10 @@ class Controller:
             raise StopTask("completed", diag_reason)
         if diag_cand is not None:
             self._ensure_round_budget()
+            step = self._build_round_step(
+                source, active, diag_cand, diag_reason, ebpf_degraded,
+                diagnostic_trigger=diag_meta, action_kind="concurrency",
+            )
             diagnostics.append({
                 "kind": "cpu_contention_concurrency_trial",
                 "source_run_id": source["run_id"],
@@ -817,13 +845,11 @@ class Controller:
                 "action": f"concurrency {active.get('concurrency', 1)} -> {diag_cand['concurrency']}",
                 "applied": True,
             })
-            return self._build_round_step(
-                source, active, diag_cand, diag_reason, ebpf_degraded,
-                diagnostic_trigger=diag_meta, action_kind="concurrency",
-            )
+            self.save()
+            return step
         # 2. Normal cache candidate proposal, with 1-shot diagnostic supplement on missing evidence.
         try:
-            return self.propose(source)
+            return self.propose(source, preloaded_analysis=analysis)
         except StopTask as stop:
             if (self.options.live or self.options.strategy != "adaptive_multi"
                     or stop.reason not in ("insufficient_window_evidence", "no_supported_candidate")):
@@ -1011,8 +1037,16 @@ class Controller:
                 with self._state_lock:
                     live = self.live
                     self.live = None
+                    if live is not None:
+                        self._closing_live = live
                 if live is not None:
-                    live.close(force=self._shutdown.is_set())
+                    try:
+                        term_timeout = self._SHUTDOWN_WAIT_TIMEOUT if self._shutdown.is_set() else 22
+                        live.close(force=self._shutdown.is_set(), term_timeout=term_timeout)
+                    finally:
+                        with self._state_lock:
+                            if self._closing_live is live:
+                                self._closing_live = None
                 with locked(self.path.parent):
                     state = self.state
                     if (self.path.parent / "cancel.flag").exists():
@@ -1020,7 +1054,7 @@ class Controller:
                     if state["rounds"] and state["rounds"][-1]["outcome"] == "running":
                         state["rounds"][-1].update(
                             outcome="paused" if state["status"] == "paused" else "rollback",
-                            reason=state["stop_reason"],
+                            reason=state.get("stop_reason") or state.get("status"),
                             evaluated=False,
                         )
                     state["finished_at_utc"] = utc_now()

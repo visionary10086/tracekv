@@ -13,6 +13,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from uuid import uuid4
@@ -36,9 +37,17 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def write_json(path, value):
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    temp.replace(path)
+    path = Path(path)
+    payload = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as handle:
+            temp = Path(handle.name)
+            handle.write(payload)
+        temp.replace(path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 def append_json(path, value):
@@ -50,20 +59,30 @@ def load_jsonl(path, *, invalid_lines=None):
     if not path.exists():
         return []
     rows = []
-    for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError as exc:
-            if invalid_lines is not None:
-                invalid_lines.append((path.name, lineno, str(exc)))
-            continue
-        if isinstance(row, dict):
-            rows.append(row)
-        elif invalid_lines is not None:
-            invalid_lines.append((path.name, lineno, "expected JSON object"))
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        for lineno, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                if invalid_lines is not None:
+                    invalid_lines.append((path.name, lineno, str(exc)))
+                continue
+            if isinstance(row, dict):
+                rows.append(row)
+            elif invalid_lines is not None:
+                invalid_lines.append((path.name, lineno, "expected JSON object"))
     return rows
+
+
+def _safe_epoch(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError):
+        return None
 
 
 def _is_finite_number(value):
@@ -223,7 +242,10 @@ def stop_server(server):
             os.killpg(server.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-    server.wait(timeout=5)
+    try:
+        server.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def analyze(out, monitoring_profile=None, *, manifest=None):
@@ -243,7 +265,6 @@ def analyze(out, monitoring_profile=None, *, manifest=None):
     summary["slo"] = slo
     write_json(out / "request_summary.json", summary)
     aligned = out / "aligned_snapshots.jsonl"
-    aligned.write_text("", encoding="utf-8")
     limits = [
         "GPU metrics describe device index 0; system metrics describe the whole host.",
         "External eBPF/cache batches are summarized separately by collector and scope; they are not injected into sampled gauges.",
@@ -251,46 +272,99 @@ def analyze(out, monitoring_profile=None, *, manifest=None):
         "KV ratios retain actual sampling intervals; they are not averaged into fixed buckets.",
     ]
     aligned_rows = []
+    aligned_bounds = []
+    cfg = manifest.get("config") if isinstance(manifest.get("config"), dict) else {}
+    raw_interval_ms = cfg.get("sample_interval_ms")
+    interval_ms = float(raw_interval_ms) if (_is_finite_number(raw_interval_ms) and raw_interval_ms > 0) else 1000.0
+    width = max(0.1, interval_ms / 1000.0)
     if started and ended:
-        epoch = lambda value: datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-        start_s, end_s = epoch(started), epoch(ended)
-        width = manifest["config"]["sample_interval_ms"] / 1000
-        for i in range(max(1, math.ceil((end_s - start_s) / width))):
-            left, right = start_s + i * width, min(end_s, start_s + (i + 1) * width)
-            items = [s for s in samples if s.get("timestamp") and left <= epoch(s["timestamp"]) < right]
-            row = {
-                "schema_version": "0.1", "run_id": manifest["run_id"],
-                "timestamp": datetime.fromtimestamp(right, timezone.utc).isoformat().replace("+00:00", "Z"),
-                "window_start_utc": datetime.fromtimestamp(left, timezone.utc).isoformat().replace("+00:00", "Z"),
-                "window_end_utc": datetime.fromtimestamp(right, timezone.utc).isoformat().replace("+00:00", "Z"),
-                "window_ms": max(1, round((right - left) * 1000)),
-                "system": {"mem_available_mb": None, "disk_read_p95_ms": None, "disk_read_bytes_per_s": None},
-                "gpu": {"memory_used_mb": None},
-                "kv": {"usage_ratio": None, "prefix_hit_ratio": None, "running_requests": None},
-                "sources": {"system": "unavailable", "gpu": "unavailable", "kv": "unavailable"},
-                "sample_count": len(items), "aggregation": "last gauge in window; KV interval retained separately",
-                "requests_started": sum(bool(r.get("started_at_utc")) and left <= epoch(r["started_at_utc"]) < right for r in records),
-                "requests_finished": sum(bool(r.get("finished_at_utc")) and left <= epoch(r["finished_at_utc"]) < right for r in records),
-            }
-            if items:
-                last = items[-1]
-                row["system"] = dict(last["system"])
-                row["gpu"] = dict(last["gpu"])
-                row["sources"] = dict(last["sources"])
-                row["kv"] = dict(last["kv"], prefix_hit_ratio=None)
-                row["kv_interval"] = {"ended_at_utc": last["timestamp"], "window_ms": last["window_ms"],
-                                      "prefix_hit_ratio": last["kv"]["prefix_hit_ratio"]}
-            aligned_rows.append(row)
+        start_s, end_s = _safe_epoch(started), _safe_epoch(ended)
+        if start_s is not None and end_s is not None and end_s > start_s:
+            num_buckets = max(1, math.ceil((end_s - start_s) / width))
+            if num_buckets > 100_000:
+                num_buckets = 100_000
+                width = (end_s - start_s) / num_buckets
+
+            def _idx(ts):
+                i = math.floor((ts - start_s) / width)
+                if i < 0 or i >= num_buckets:
+                    return None
+                while i > 0 and ts < start_s + i * width:
+                    i -= 1
+                while i + 1 < num_buckets and ts >= min(end_s, start_s + (i + 1) * width):
+                    i += 1
+                left_i = start_s + i * width
+                right_i = min(end_s, start_s + (i + 1) * width)
+                return i if left_i <= ts < right_i else None
+
+            sample_buckets = [[] for _ in range(num_buckets)]
+            for s in samples:
+                ts = _safe_epoch(s.get("timestamp"))
+                if ts is not None and start_s <= ts < end_s:
+                    bi = _idx(ts)
+                    if bi is not None:
+                        sample_buckets[bi].append(s)
+
+            req_started_counts = [0] * num_buckets
+            req_finished_counts = [0] * num_buckets
+            for r in records:
+                ts_a = _safe_epoch(r.get("started_at_utc"))
+                if ts_a is not None and start_s <= ts_a < end_s:
+                    bi = _idx(ts_a)
+                    if bi is not None:
+                        req_started_counts[bi] += 1
+                ts_b = _safe_epoch(r.get("finished_at_utc"))
+                if ts_b is not None and start_s <= ts_b < end_s:
+                    bi = _idx(ts_b)
+                    if bi is not None:
+                        req_finished_counts[bi] += 1
+
+            for i in range(num_buckets):
+                left, right = start_s + i * width, min(end_s, start_s + (i + 1) * width)
+                items = sample_buckets[i]
+                left_utc = datetime.fromtimestamp(left, timezone.utc).isoformat().replace("+00:00", "Z")
+                right_utc = datetime.fromtimestamp(right, timezone.utc).isoformat().replace("+00:00", "Z")
+                row = {
+                    "schema_version": "0.1", "run_id": manifest["run_id"],
+                    "timestamp": right_utc,
+                    "window_start_utc": left_utc,
+                    "window_end_utc": right_utc,
+                    "window_ms": max(1, round((right - left) * 1000)),
+                    "system": {"mem_available_mb": None, "disk_read_p95_ms": None, "disk_read_bytes_per_s": None},
+                    "gpu": {"memory_used_mb": None},
+                    "kv": {"usage_ratio": None, "prefix_hit_ratio": None, "running_requests": None},
+                    "sources": {"system": "unavailable", "gpu": "unavailable", "kv": "unavailable"},
+                    "sample_count": len(items), "aggregation": "last gauge in window; KV interval retained separately",
+                    "requests_started": req_started_counts[i],
+                    "requests_finished": req_finished_counts[i],
+                }
+                if items:
+                    last = items[-1]
+                    if isinstance(last.get("system"), dict):
+                        row["system"] = dict(last["system"])
+                    if isinstance(last.get("gpu"), dict):
+                        row["gpu"] = dict(last["gpu"])
+                    if isinstance(last.get("sources"), dict):
+                        row["sources"] = dict(last["sources"])
+                    last_kv = last.get("kv") if isinstance(last.get("kv"), dict) else {}
+                    row["kv"] = dict(last_kv, prefix_hit_ratio=None)
+                    row["kv_interval"] = {
+                        "ended_at_utc": last.get("timestamp"),
+                        "window_ms": last.get("window_ms"),
+                        "prefix_hit_ratio": last_kv.get("prefix_hit_ratio"),
+                    }
+                aligned_rows.append(row)
+                aligned_bounds.append((left, right))
 
     sched_events_path = out / "sched_events.jsonl"
     sched_summary_path = out / "sched_summary.json"
     ebpf_aligned = []
-    sched = manifest.get("sources", {}).get("sched", {})
-    sched_failed = sched.get("status") == "failed" or (sched.get("quality") or {}).get("status") == "degraded"
+    sched = (manifest.get("sources") or {}).get("sched") or {}
+    sched_failed = isinstance(sched, dict) and (sched.get("status") == "failed" or (sched.get("quality") or {}).get("status") == "degraded")
     if sched_failed:
         limits.append("内核采集异常或计数不完整，已保留原始记录，本次诊断不采用这些指标。")
     if not sched_failed and sched_events_path.is_file() and sched_summary_path.is_file():
-        bucket_sec = max(0.1, manifest["config"]["sample_interval_ms"] / 1000)
+        bucket_sec = width
         ebpf_aligned = generate_aligned_snapshots(
             manifest["run_id"],
             sched_events_path=sched_events_path,
@@ -301,14 +375,24 @@ def analyze(out, monitoring_profile=None, *, manifest=None):
             bucket_sec=bucket_sec,
         )
         if aligned_rows and ebpf_aligned:
-            epoch_fn = lambda value: datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-            ebpf_windows = [
-                (epoch_fn(er["window_start_utc"]), epoch_fn(er["window_end_utc"]), er)
-                for er in ebpf_aligned if er.get("window_start_utc") and er.get("window_end_utc")
-            ]
-            for row in aligned_rows:
-                rw_start, rw_end = epoch_fn(row["window_start_utc"]), epoch_fn(row["window_end_utc"])
-                matched = [er for ew_s, ew_e, er in ebpf_windows if ew_s < rw_end and ew_e > rw_start]
+            ebpf_windows = []
+            for er in ebpf_aligned:
+                ew_s = _safe_epoch(er.get("window_start_utc"))
+                ew_e = _safe_epoch(er.get("window_end_utc"))
+                if ew_s is not None and ew_e is not None:
+                    ebpf_windows.append((ew_s, ew_e, er))
+            ebpf_windows.sort(key=lambda item: item[0])
+            ew_idx = 0
+            ew_len = len(ebpf_windows)
+            for row, (rw_start, rw_end) in zip(aligned_rows, aligned_bounds):
+                while ew_idx < ew_len and ebpf_windows[ew_idx][1] <= rw_start:
+                    ew_idx += 1
+                matched = []
+                k = ew_idx
+                while k < ew_len and ebpf_windows[k][0] < rw_end:
+                    if ebpf_windows[k][1] > rw_start:
+                        matched.append(ebpf_windows[k][2])
+                    k += 1
                 if matched:
                     last_er = matched[-1]
                     sched_merged = _merge_ebpf_section(
@@ -369,8 +453,16 @@ def analyze(out, monitoring_profile=None, *, manifest=None):
         elif not aligned_rows and ebpf_aligned:
             aligned_rows = ebpf_aligned
 
-    for row in aligned_rows:
-        append_json(aligned, row)
+    tmp_aligned = None
+    try:
+        with tempfile.NamedTemporaryFile("w", dir=aligned.parent, encoding="utf-8", delete=False) as handle:
+            tmp_aligned = Path(handle.name)
+            for row in aligned_rows:
+                handle.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+        tmp_aligned.replace(aligned)
+    finally:
+        if tmp_aligned is not None:
+            tmp_aligned.unlink(missing_ok=True)
     from engine.histograms import summarize_samples
     stage_summary = summarize_samples(samples)
     write_json(out / "stage_summary.json", stage_summary)
@@ -383,9 +475,11 @@ def analyze(out, monitoring_profile=None, *, manifest=None):
         profile = json.loads(profile_path.read_text(encoding="utf-8"))
     else:
         profile = manifest["config"].get("monitoring_profile", {})
+    transfers_path = out / "kv_transfers.jsonl"
+    transfers = load_jsonl(transfers_path, invalid_lines=corrupt_lines)
+    occupancy = load_jsonl(out / "kv_cpu_occupancy.jsonl", invalid_lines=corrupt_lines)
     monitoring = evaluate_monitoring(
-        manifest, samples, load_jsonl(out / "kv_transfers.jsonl", invalid_lines=corrupt_lines),
-        load_jsonl(out / "kv_cpu_occupancy.jsonl", invalid_lines=corrupt_lines), records, profile,
+        manifest, samples, transfers, occupancy, records, profile,
     )
     if corrupt_lines:
         by_file = {}
@@ -414,11 +508,20 @@ def analyze(out, monitoring_profile=None, *, manifest=None):
                 "kv_monitoring": monitoring}
     from app.cross_layer import correlate
     from collector.correlator import analyze_kv_pcie_transfers
-    transfers_path = out / "kv_transfers.jsonl"
-    pcie = analyze_kv_pcie_transfers(transfers_path, out / "gpu_samples.jsonl", run_id=out.name) if transfers_path.is_file() else None
+    pcie = (
+        analyze_kv_pcie_transfers(transfers_path, out / "gpu_samples.jsonl", run_id=out.name, transfers=transfers)
+        if transfers_path.is_file() else None
+    )
     diagnosis_snapshots = ebpf_aligned if ebpf_aligned else samples
     diagnosis = diagnose_system_bottlenecks(diagnosis_snapshots, kv_pcie=pcie)
-    diagnosis["cross_layer"] = correlate(out, manifest, monitoring)
+    preloaded_invalid = sum(
+        1 for fname, _, _ in corrupt_lines
+        if fname in ("requests.jsonl", "snapshots.jsonl", "kv_transfers.jsonl")
+    )
+    diagnosis["cross_layer"] = correlate(
+        out, manifest, monitoring,
+        requests=records, samples=samples, transfers=transfers, preloaded_invalid=preloaded_invalid,
+    )
     diagnosis["run_id"] = manifest["run_id"]
     analysis["diagnosis"] = diagnosis
     from app.provenance import diagnosis_record
@@ -500,6 +603,7 @@ def execute(out, cfg, live=None):
     coverage = {}
     measurement_start = None
     log = None
+    manifest_lock = threading.Lock()
     try:
         if gguf and live:
             raise ValueError("GGUF requires an isolated experiment")
@@ -671,7 +775,6 @@ def execute(out, cfg, live=None):
                 with manifest_lock:
                     manifest["sources"][source] = dict(state, **count)
 
-        manifest_lock = threading.Lock()
         if sampling_enabled:
             sample()  # counter baseline before the formal measurement
         gpu_start = None if gguf else read_counters(trace_dir)
@@ -760,94 +863,132 @@ def execute(out, cfg, live=None):
         if collector is not None and not collector.ready_event.is_set():
             collector.error = collector.error or str(exc)
     finally:
-        sampler_stop.set()
-        if sampling_thread:
-            sampling_thread.join(timeout=8)
-        if measurement_start and "measurement_finished_at_utc" not in manifest:
-            manifest["measurement_finished_at_utc"] = utc_now()
-            manifest["measurement_end_ns"] = time.monotonic_ns()
-            manifest["measurement_seconds"] = time.monotonic() - measurement_start
-        if collector is not None:
-            try:
-                collector.stop_event.set()
-                manifest["sources"]["sched"] = collector.state()
-                write_json(out / "manifest.json", dict(manifest, status="running", phase="stopping"))
-            except OSError as exc:
-                collector.error = collector.error or str(exc)
-            try:
-                manifest["sources"]["sched"] = collector.stop(cancelled=stop.is_set(),
-                    start_ns=manifest.get("measurement_start_ns"), end_ns=manifest.get("measurement_end_ns"))
-            except Exception as exc:
-                collector.error = str(exc)
-                manifest["sources"]["sched"] = collector.state()
-            if collector.error and manifest.get("status") == "completed":
-                manifest["status"] = "failed"
-                manifest["error"] = "Required collector failed: " + collector.error
-        elif manifest["sources"]["sched"].get("status") == "starting":
-            manifest["sources"]["sched"].update(status="unavailable", phase="not_started",
-                                                error=manifest.get("error") or "Measurement not started")
-        if sampling_enabled and server and server.poll() is None and measurement_start:
-            try:
-                sample()
-            except Exception as exc:
-                manifest["final_sample_error"] = str(exc)
-        # A live session keeps the server and reads only this window.
         try:
-            if not live:
-                stop_server(server)
-            elif server and manifest["status"] == "completed":
-                ack = switch(live["socket"], cfg["policy"])
-                if ack["version"] != manifest["live_policy"]["version"]:
-                    raise RuntimeError("Policy changed during measurement")
-        except Exception as exc:
-            manifest.update(status="failed",error="Server cleanup failed: "+str(exc))
-        if log:
-            log.close()
-        for filename in ("kv_transfers.jsonl", "kv_cpu_occupancy.jsonl", "kv_block_events.jsonl"):
-            source = trace_dir / filename
-            if source.exists() and (not live or filename in offsets):
+            sampler_stop.set()
+            if sampling_thread:
+                sampling_thread.join(timeout=8)
+            sampler_still_alive = bool(sampling_thread and sampling_thread.is_alive())
+            if measurement_start and "measurement_finished_at_utc" not in manifest:
+                with manifest_lock:
+                    manifest["measurement_finished_at_utc"] = utc_now()
+                    manifest["measurement_end_ns"] = time.monotonic_ns()
+                    manifest["measurement_seconds"] = time.monotonic() - measurement_start
+            if collector is not None:
                 try:
-                    with source.open("rb") as stream:
-                        stream.seek(offsets.get(filename, 0))
-                        for line in stream:
-                            if line.strip():
-                                append_json(out / filename, dict(json.loads(line), run_id=out.name))
-                except (OSError,ValueError) as exc:
-                    manifest["normalization_error"]=str(exc)
-                    manifest["status"]="failed"
-        manifest["recorded_requests"] = len(records)
-        if manifest.get("status") == "running":
-            manifest["status"] = "interrupted" if stop.is_set() else "failed"
-            manifest.setdefault("error", "Experiment interrupted" if stop.is_set() else "Experiment exited unexpectedly")
-        manifest["finished_at_utc"] = utc_now()
-        manifest["phase"] = "analyzing"
-        try:
-            # Reports need the final outcome. Publish it only after all artifacts exist.
-            write_json(out / "manifest.json", dict(manifest, status="running", phase="analyzing", finished_at_utc=None))
-            analyze(out, manifest=dict(manifest, phase="finished"))
-        except Exception as exc:
-            manifest.update(
-                status="failed",
-                phase="finished",
-                finished_at_utc=manifest.get("finished_at_utc") or utc_now(),
-                error=f"Analysis failed: {exc}",
-            )
-        except BaseException as exc:
-            manifest.update(
-                status="interrupted" if isinstance(exc, (KeyboardInterrupt, SystemExit)) or stop.is_set() else "failed",
-                phase="finished",
-                finished_at_utc=manifest.get("finished_at_utc") or utc_now(),
-                error=f"Analysis interrupted: {exc}" if str(exc) else "Analysis interrupted",
-            )
-            raise
-        finally:
-            manifest["phase"] = "finished"
-            if manifest.get("status") == "running":
-                manifest["status"] = "failed"
-                manifest.setdefault("error", "Analysis did not finish")
-            manifest["finished_at_utc"] = manifest.get("finished_at_utc") or utc_now()
+                    collector.stop_event.set()
+                    with manifest_lock:
+                        manifest["sources"]["sched"] = collector.state()
+                        write_json(out / "manifest.json", dict(manifest, status="running", phase="stopping"))
+                except OSError as exc:
+                    collector.error = collector.error or str(exc)
+                try:
+                    sched_final = collector.stop(cancelled=stop.is_set(),
+                        start_ns=manifest.get("measurement_start_ns"), end_ns=manifest.get("measurement_end_ns"))
+                    with manifest_lock:
+                        manifest["sources"]["sched"] = sched_final
+                except Exception as exc:
+                    collector.error = str(exc)
+                    with manifest_lock:
+                        manifest["sources"]["sched"] = collector.state()
+                with manifest_lock:
+                    if collector.error and manifest.get("status") == "completed":
+                        manifest["status"] = "failed"
+                        manifest["error"] = "Required collector failed: " + collector.error
+            else:
+                with manifest_lock:
+                    if manifest["sources"]["sched"].get("status") == "starting":
+                        manifest["sources"]["sched"].update(status="unavailable", phase="not_started",
+                                                            error=manifest.get("error") or "Measurement not started")
+            if sampling_enabled and not sampler_still_alive and server and server.poll() is None and measurement_start:
+                try:
+                    sample()
+                except Exception as exc:
+                    with manifest_lock:
+                        manifest["final_sample_error"] = str(exc)
+            # A live session keeps the server and reads only this window.
             try:
-                write_json(out / "manifest.json", manifest)
+                if not live:
+                    stop_server(server)
+                elif server and manifest["status"] == "completed":
+                    ack = switch(live["socket"], cfg["policy"])
+                    if ack["version"] != manifest["live_policy"]["version"]:
+                        raise RuntimeError("Policy changed during measurement")
+            except Exception as exc:
+                with manifest_lock:
+                    manifest.update(status="failed", error="Server cleanup failed: " + str(exc))
+            if log:
+                log.close()
+                log = None
+            for filename in ("kv_transfers.jsonl", "kv_cpu_occupancy.jsonl", "kv_block_events.jsonl"):
+                source = trace_dir / filename
+                if source.exists() and (not live or filename in offsets):
+                    try:
+                        with source.open("rb") as stream, (out / filename).open("a", encoding="utf-8") as dest:
+                            stream.seek(offsets.get(filename, 0))
+                            for raw_line in stream:
+                                if not raw_line.strip():
+                                    continue
+                                if not raw_line.endswith(b"\n"):
+                                    # Tolerate a truncated trailing line written as the server exited.
+                                    try:
+                                        parsed = json.loads(raw_line)
+                                    except ValueError:
+                                        continue
+                                else:
+                                    parsed = json.loads(raw_line)
+                                if not isinstance(parsed, dict):
+                                    continue
+                                parsed["run_id"] = out.name
+                                dest.write(json.dumps(parsed, ensure_ascii=False, allow_nan=False) + "\n")
+                    except (OSError, ValueError, TypeError) as exc:
+                        with manifest_lock:
+                            manifest["normalization_error"] = str(exc)
+                            manifest["status"] = "failed"
+            with manifest_lock:
+                manifest["recorded_requests"] = len(records)
+                if manifest.get("status") == "running":
+                    manifest["status"] = "interrupted" if stop.is_set() else "failed"
+                    manifest.setdefault("error", "Experiment interrupted" if stop.is_set() else "Experiment exited unexpectedly")
+                manifest["finished_at_utc"] = utc_now()
+                manifest["phase"] = "analyzing"
+                analyzing_snapshot = dict(manifest, status="running", phase="analyzing", finished_at_utc=None)
+                final_for_analyze = dict(manifest, phase="finished")
+            try:
+                # Reports need the final outcome. Publish it only after all artifacts exist.
+                write_json(out / "manifest.json", analyzing_snapshot)
+                analyze(out, manifest=final_for_analyze)
+            except Exception as exc:
+                with manifest_lock:
+                    manifest.update(
+                        status="failed",
+                        phase="finished",
+                        finished_at_utc=manifest.get("finished_at_utc") or utc_now(),
+                        error=f"Analysis failed: {exc}",
+                    )
+            except BaseException as exc:
+                with manifest_lock:
+                    manifest.update(
+                        status="interrupted" if isinstance(exc, (KeyboardInterrupt, SystemExit)) or stop.is_set() else "failed",
+                        phase="finished",
+                        finished_at_utc=manifest.get("finished_at_utc") or utc_now(),
+                        error=f"Analysis interrupted: {exc}" if str(exc) else "Analysis interrupted",
+                    )
+                raise
+        finally:
+            if log:
+                try:
+                    log.close()
+                except Exception:
+                    pass
+            try:
+                with manifest_lock:
+                    manifest["phase"] = "finished"
+                    if manifest.get("status") == "running":
+                        manifest["status"] = "failed"
+                        manifest.setdefault("error", "Analysis did not finish")
+                    manifest["finished_at_utc"] = manifest.get("finished_at_utc") or utc_now()
+                    manifest_out = dict(manifest)
+                write_json(out / "manifest.json", manifest_out)
             finally:
                 gpu_lease.release()
                 lease.release()

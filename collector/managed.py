@@ -68,7 +68,8 @@ def _stream_v2(stream, profile, progress):
                 session = info["session"]
             elif not session or info.get("session") != session or event not in ("STATS", "DONE"):
                 raise RuntimeError("Unexpected collector status or session")
-            progress.update(service=info, session_id=session, last_status_ns=time.monotonic_ns())
+            if progress is not None:
+                progress.update(service=info, session_id=session, last_status_ns=time.monotonic_ns())
             if event == "DONE":
                 if partial or info.get("exit_code") != 0:
                     raise RuntimeError("Incomplete TraceKV event stream")

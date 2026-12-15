@@ -22,7 +22,7 @@ from contracts.platform import EbpfBatch, CacheBatch, StrategyRequest, StrategyA
 from contracts.monitoring import MonitoringProfile
 from policy.interface import GPU_STRATEGIES, STRATEGIES, evaluate
 from app.monitor import Monitor
-from app.monitor_data import compact_samples, overview, recent_snapshots
+from app.monitor_data import compact_samples, metadata, overview, recent_snapshots
 from policy.demo import recommend_policy
 
 STATIC = Path(__file__).parent / "static"
@@ -705,7 +705,13 @@ def get_run(run_id: str):
         for key, filename in (("analysis", "analysis.json"), ("summary", "request_summary.json"), ("diagnosis", "bottleneck_diagnosis.json")):
             if (out / filename).is_file():
                 result[key] = json.loads((out / filename).read_text(encoding="utf-8"))
-        decision_record = load_run_decision_record(out)
+        decision_record = load_run_decision_record(
+            out,
+            manifest=manifest,
+            analysis=result.get("analysis"),
+            summary=result.get("summary"),
+            diagnosis=result.get("diagnosis"),
+        )
         if decision_record is not None:
             result["decision_record"] = decision_record
         result["telemetry"] = integrations.summarize(out)
@@ -765,19 +771,16 @@ def run_timeline(run_id: str, start: str | None = None, end: str | None = None,
 
 @app.get("/api/v1/runs/{run_id}/history")
 def run_history(run_id: str, compact: bool = False):
-    from app.timeline import records
-    from collections import deque
     try:
         out = jobs.resolve(run_id)
-        manifest = json.loads((out / "manifest.json").read_text())
+        manifest = metadata(out / "manifest.json")
         config = manifest.get("config") if isinstance(manifest, dict) else None
         if (not isinstance(config, dict) or type(config.get("sample_interval_ms")) is not int
                 or config["sample_interval_ms"] <= 0 or not isinstance(manifest.get("status"), str)):
             raise ValueError("Missing or invalid manifest config, sample interval or status")
+        rows = recent_snapshots(out / "snapshots.jsonl")
         if compact:
-            rows = compact_samples(recent_snapshots(out / "snapshots.jsonl"))
-        else:
-            rows = list(deque((r for r in records(out / "snapshots.jsonl") if not r.get("_invalid_line")),maxlen=180))
+            rows = compact_samples(rows)
         return {"run_id":run_id,"samples":rows,"interval_ms":manifest["config"]["sample_interval_ms"],
                 "status":manifest["status"],"source_status":manifest.get("sources",{})}
     except ValueError as exc:

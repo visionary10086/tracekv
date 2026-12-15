@@ -94,7 +94,7 @@ class ReplacementPolicy:
             self.hand -= 1
         self.hand = self.hand % len(self.ring) if self.ring else 0
 
-    def victims(self, eligible, count):
+    def victims(self, eligible, count, *, cleared_out=None):
         candidates = [key for key in self.entries if key in eligible]
         if count < 0:
             raise ValueError("Victim count cannot be negative")
@@ -115,6 +115,8 @@ class ReplacementPolicy:
                 continue
             if self.entries[key].visited:
                 self.entries[key].visited = False
+                if cleared_out is not None:
+                    cleared_out.append(key)
             else:
                 selected.append(key)
         return selected

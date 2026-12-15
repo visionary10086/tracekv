@@ -49,19 +49,6 @@ VALID_METRICS = frozenset({
 
 VALID_SCOPES = frozenset({"target_threads", "comm_match", "system"})
 
-ALLOWED_EVENT_FIELDS = frozenset({
-    "metric",
-    "timestamp_ns",
-    "tid",
-    "pid",
-    "comm",
-    "cpu",
-    "request_id",
-    "value",
-    "unit",
-    "ret",
-})
-
 
 def _sanitize_event(rec: dict[str, Any]) -> dict[str, Any]:
     """Return a copy of *rec* containing only contract-valid EbpfEvent fields."""
@@ -302,6 +289,32 @@ def split_into_batches(
 # HTTP client
 # ---------------------------------------------------------------------------
 
+def _post_on_conn(
+    conn: http.client.HTTPConnection,
+    batch: dict[str, Any],
+) -> dict[str, Any]:
+    run_id = batch["run_id"]
+    path = _TELEMETRY_PATH.format(run_id=run_id)
+    body = json.dumps(batch).encode("utf-8")
+    conn.request(
+        "POST", path, body=body,
+        headers={"Content-Type": "application/json", "Connection": "keep-alive"},
+    )
+    resp = conn.getresponse()
+    resp_body = resp.read().decode("utf-8")
+    if resp.status == 409:
+        raise ValueError(
+            f"Conflict (409): batch_id={batch['batch_id']!r} already exists "
+            f"with different content. Use a new batch_id. Response: {resp_body}"
+        )
+    if resp.status not in (200, 201):
+        raise ValueError(
+            f"HTTP {resp.status} from platform API at {path}. "
+            f"Response: {resp_body}"
+        )
+    return json.loads(resp_body)
+
+
 def push_batch(
     batch: dict[str, Any],
     host: str = DEFAULT_HOST,
@@ -328,33 +341,11 @@ def push_batch(
         ValueError:             On non-2xx HTTP status (error details in message).
         json.JSONDecodeError:   If the server response is not valid JSON.
     """
-    run_id = batch["run_id"]
-    path = _TELEMETRY_PATH.format(run_id=run_id)
-    body = json.dumps(batch).encode("utf-8")
-
     conn = http.client.HTTPConnection(host, port, timeout=timeout)
     try:
-        conn.request(
-            "POST", path, body=body,
-            headers={"Content-Type": "application/json"},
-        )
-        resp = conn.getresponse()
-        resp_body = resp.read().decode("utf-8")
+        return _post_on_conn(conn, batch)
     finally:
         conn.close()
-
-    if resp.status == 409:
-        raise ValueError(
-            f"Conflict (409): batch_id={batch['batch_id']!r} already exists "
-            f"with different content. Use a new batch_id. Response: {resp_body}"
-        )
-    if resp.status not in (200, 201):
-        raise ValueError(
-            f"HTTP {resp.status} from platform API at {path}. "
-            f"Response: {resp_body}"
-        )
-
-    return json.loads(resp_body)
 
 
 def push_all_batches(
@@ -365,10 +356,25 @@ def push_all_batches(
 ) -> list[dict[str, Any]]:
     """Push a list of batches sequentially and return all responses.
 
-    On error, the exception from :func:`push_batch` propagates immediately
-    (remaining batches are not sent).
+    Reuses a persistent HTTP connection across batches (reconnecting once if
+    the server closes an idle keep-alive socket). On error, the exception
+    propagates immediately (remaining batches are not sent).
     """
-    return [push_batch(b, host=host, port=port, timeout=timeout) for b in batches]
+    if not batches:
+        return []
+    results: list[dict[str, Any]] = []
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        for batch in batches:
+            try:
+                results.append(_post_on_conn(conn, batch))
+            except (http.client.HTTPException, ConnectionResetError, BrokenPipeError):
+                conn.close()
+                conn = http.client.HTTPConnection(host, port, timeout=timeout)
+                results.append(_post_on_conn(conn, batch))
+    finally:
+        conn.close()
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -406,6 +412,8 @@ def iter_jsonl_events(
             try:
                 rec = json.loads(line)
             except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict) or "metric" not in rec or "timestamp_ns" not in rec:
                 continue
             if metric_filter and rec.get("metric") != metric_filter:
                 continue
@@ -460,6 +468,7 @@ def stream_batches_from_jsonl(
     """
     batch_idx = 0
     current_chunk: list[dict[str, Any]] = []
+    chunk_max: int | None = None
     cur_start = window_start_ns
 
     for event in iter_jsonl_events(jsonl_path, metric_filter=metric_filter, target_only=target_only):
@@ -471,26 +480,44 @@ def stream_batches_from_jsonl(
         if ts < cur_start:
             continue
         if len(current_chunk) >= MAX_EVENTS_PER_BATCH:
-            chunk_max = max(ev["timestamp_ns"] for ev in current_chunk)
+            assert chunk_max is not None
             if ts > chunk_max:
                 emit_chunk = current_chunk
                 sub_end = ts
                 current_chunk = [event]
+                chunk_max = ts
                 next_start = sub_end
             else:
-                earlier = [ev for ev in current_chunk if ev["timestamp_ns"] < ts]
-                remainder = [ev for ev in current_chunk if ev["timestamp_ns"] >= ts]
+                earlier: list[dict[str, Any]] = []
+                remainder: list[dict[str, Any]] = []
+                for ev in current_chunk:
+                    if ev["timestamp_ns"] < ts:
+                        earlier.append(ev)
+                    else:
+                        remainder.append(ev)
                 if earlier:
                     emit_chunk = earlier
                     sub_end = ts
-                    current_chunk = remainder + [event]
+                    remainder.append(event)
+                    current_chunk = remainder
                     next_start = sub_end
+                elif chunk_max > ts:
+                    # Out-of-order event <= min timestamp in chunk, but chunk spans multiple timestamps.
+                    # Partition at chunk_max so emit_chunk fits in [cur_start, chunk_max) with <= MAX_EVENTS_PER_BATCH.
+                    before_max = [ev for ev in current_chunk if ev["timestamp_ns"] < chunk_max]
+                    at_max = [ev for ev in current_chunk if ev["timestamp_ns"] >= chunk_max]
+                    before_max.append(event)
+                    emit_chunk = before_max
+                    sub_end = chunk_max
+                    current_chunk = at_max
+                    next_start = chunk_max
                 else:
-                    emit_chunk = current_chunk
-                    sub_end = window_end_ns
-                    current_chunk = [event]
-                    next_start = cur_start
-            dropped = dropped_events if batch_idx == 0 else None
+                    # > MAX_EVENTS_PER_BATCH events share the exact same nanosecond timestamp.
+                    raise ValueError(
+                        f"More than {MAX_EVENTS_PER_BATCH} events share timestamp_ns={ts}; "
+                        "cannot split into non-overlapping sub-windows."
+                    )
+            dropped = dropped_events if batch_idx == 0 else (0 if dropped_events is not None else None)
             yield build_ebpf_batch(
                 run_id=run_id,
                 collector_id=collector_id,
@@ -508,10 +535,12 @@ def stream_batches_from_jsonl(
             cur_start = next_start
         else:
             current_chunk.append(event)
+            if chunk_max is None or ts > chunk_max:
+                chunk_max = ts
 
     # Yield remaining events or empty batch if no events
     if current_chunk or batch_idx == 0:
-        dropped = dropped_events if batch_idx == 0 else None
+        dropped = dropped_events if batch_idx == 0 else (0 if dropped_events is not None else None)
         yield build_ebpf_batch(
             run_id=run_id,
             collector_id=collector_id,

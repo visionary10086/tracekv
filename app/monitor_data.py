@@ -6,7 +6,7 @@ import os
 from threading import Lock
 
 
-@lru_cache(maxsize=256)
+@lru_cache(maxsize=1024)
 def _metadata(path):
     return {"lock": Lock(), "revision": None}
 
@@ -15,10 +15,11 @@ def metadata(path):
     """Read a display-only manifest or summary. Callers never mutate nested values."""
     state = _metadata(path)
     with state["lock"]:
-        s = path.stat()
-        revision = (s.st_dev, s.st_ino, s.st_mtime_ns, s.st_ctime_ns, s.st_size)
-        if state["revision"] != revision:
-            state.update(obj=json.loads(path.read_text(encoding="utf-8")), revision=revision)
+        with path.open("rb") as handle:
+            s = os.fstat(handle.fileno())
+            revision = (s.st_dev, s.st_ino, s.st_mtime_ns, s.st_ctime_ns, s.st_size)
+            if state["revision"] != revision:
+                state.update(obj=json.loads(handle.read().decode("utf-8")), revision=revision)
         obj = state["obj"]
     return obj.copy() if isinstance(obj, dict) else obj
 

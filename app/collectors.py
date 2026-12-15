@@ -278,6 +278,7 @@ class SchedulerSession:
         if any(len(rows)>2000 for rows in chunks):
             raise RuntimeError("More than 2000 events share a timestamp; raw events retained, batch publication refused")
         left = start
+        dropped_total = summary.get("dropped_events_count")
         for index, rows in enumerate(chunks):
             right = chunks[index+1][0]["timestamp_ns"] if index+1 < len(chunks) else max(end, left+1)
             packet = EbpfBatch(run_id=self.out.name, batch_id=f"managed-{index:06d}",
@@ -285,7 +286,7 @@ class SchedulerSession:
                 clock=anchor, scope="target_threads",
                 target_tids=self.tids if len(self.tids) <= 4096 else sorted({e["tid"] for e in rows}) or [self.server_pid],
                 window_start_ns=left, window_end_ns=right,
-                dropped_events=summary.get("dropped_events_count") if index == 0 else 0,
+                dropped_events=dropped_total if index == 0 else (0 if dropped_total is not None else None),
                 status="failed" if self.error else "ok", error=self.error[:2000] if self.error else None, events=rows)
             accept(self.out, "ebpf", packet)
             left = right

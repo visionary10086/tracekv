@@ -140,6 +140,8 @@ def _kill_recorded_server(out, wait_timeout=2.0):
     try:
         from app.runtime import alive
         manifest = json.loads((Path(out) / "manifest.json").read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            return False
         server_pid = manifest.get("server_pid")
         server_identity = manifest.get("server_identity")
         if not (server_pid and isinstance(server_identity, dict)
@@ -184,7 +186,6 @@ class LiveSession:
         self.path = None
         self.active_out = None
         self._outs = []
-        self._leases = []
         self._pipe_closed = False
 
     def _record_out(self, out):
@@ -210,14 +211,6 @@ class LiveSession:
         sock_path = getattr(self, "path", None)
         if sock_path:
             _cleanup_live_tmp_dir(Path(sock_path).parent)
-        leases = getattr(self, "_leases", None)
-        if leases:
-            for lease in list(leases):
-                try:
-                    lease.release()
-                except Exception:
-                    pass
-            leases.clear()
 
     def measure(self, out, check):
         self._record_out(out)
@@ -234,7 +227,8 @@ class LiveSession:
                     except OSError:
                         pass
                     try:
-                        if json.loads((Path(out) / "manifest.json").read_text(encoding="utf-8")).get("runner_ready"):
+                        manifest_data = json.loads((Path(out) / "manifest.json").read_text(encoding="utf-8"))
+                        if isinstance(manifest_data, dict) and manifest_data.get("runner_ready"):
                             self.proc.terminate()
                     except (OSError, ValueError):
                         pass

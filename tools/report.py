@@ -282,19 +282,25 @@ def render(folder, *, include_runs=False):
         if not isinstance(state, dict) or not {"optimization_id", "runs", "rounds", "best_config"} <= state.keys():
             raise ValueError(f"优化记录不完整：{folder / 'history.json'}")
         if include_runs:
+            if not isinstance(state["runs"], list):
+                raise ValueError(f"优化记录不完整：{folder / 'history.json'}")
             root = folder.resolve().parent.parent
             for run in state["runs"]:
+                if not isinstance(run, dict) or not isinstance(run.get("run_id"), str) or not run["run_id"]:
+                    continue
                 member = root / run["run_id"]
                 if member.is_symlink() or member.resolve().parent != root:
                     raise ValueError("Invalid member run path")
                 if (member / "analysis.json").is_file() and (member / "manifest.json").is_file():
                     meta = json.loads((member / "manifest.json").read_text(encoding="utf-8"))
-                    if meta.get("run_id") != member.name or meta.get("optimization_id") != state["optimization_id"]:
+                    if not isinstance(meta, dict) or meta.get("run_id") != member.name or meta.get("optimization_id") != state["optimization_id"]:
                         raise ValueError(f"实验不属于此优化任务：{member.name}")
                     render(member)
         optimization_report(folder, state)
     else:
         manifest = read("manifest.json")
+        if not isinstance(manifest, dict):
+            raise ValueError(f"实验记录格式异常：{folder / 'manifest.json'}")
         if "members" in manifest:
             comparison_report(folder, manifest, read("summary.json"))
         else:
@@ -303,13 +309,15 @@ def render(folder, *, include_runs=False):
 
 
 def save(path, content):
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as handle:
-        temp = Path(handle.name)
-        handle.write(content)
+    temp = None
     try:
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as handle:
+            temp = Path(handle.name)
+            handle.write(content)
         temp.replace(path)
     finally:
-        temp.unlink(missing_ok=True)
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 def run_report(out, manifest, analysis):
@@ -420,7 +428,7 @@ def comparison_report(folder, manifest, summary):
     lines+=["","## 评价规则与限制",""]+["- "+str(s) for s in (summary.get("limitations") or [])]
     if summary.get("decision_record"):
         lines += render_decision_markdown(summary["decision_record"])
-    publish(folder, lines, [(key, ((cell or {}).get("descriptive_statistics") or {}).get("client_e2e_ms_p95", {}).get("mean")) for key, cell in cells.items()], "各组合按轮 E2E P95 均值（ms）")
+    publish(folder, lines, [(key, (((cell or {}).get("descriptive_statistics") or {}).get("client_e2e_ms_p95") or {}).get("mean")) for key, cell in cells.items()], "各组合按轮 E2E P95 均值（ms）")
 
 
 def report_arguments(parser):

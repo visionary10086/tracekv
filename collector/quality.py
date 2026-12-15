@@ -3,6 +3,8 @@ from collector.ebpf.probe_registry import COUNTERS, PROFILES
 
 
 def reconcile(stats, profile):
+    if profile not in PROFILES:
+        raise ValueError(f"Unknown collector profile: {profile!r}")
     probes = {}
     issues = []
     total_lost = 0
@@ -65,7 +67,7 @@ def comparable(sources):
     """All members must have usable evidence from the same probe configuration."""
     profiles = set()
     for sched in sources:
-        if (sched.get("status") != "ok" or not sched.get("event_count")
+        if (not isinstance(sched, dict) or sched.get("status") != "ok" or not sched.get("event_count")
                 or (sched.get("quality") or {}).get("status") != "ok"):
             return False
         profiles.add((sched.get("probe_set"), sched.get("access_mode"),
