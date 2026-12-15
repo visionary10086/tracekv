@@ -295,6 +295,59 @@ class TestBatch4AnalysisAndReportResilience(unittest.TestCase):
             self.assertEqual(row["system"]["compaction_stall_ms"], 7.5)
             self.assertEqual(row["system"]["page_faults"], {"minor": 7, "major": 3, "user": 3, "kernel": 1})
 
+    def test_execute_analyze_exception_persists_failed_finished_manifest(self):
+        from app.runtime import port_busy
+
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            model_dir = tmp_path / "model"
+            model_dir.mkdir()
+            (model_dir / "config.json").write_text("{}", encoding="utf-8")
+            test_port = 18981
+            cfg = run_experiment.validate_config(
+                {
+                    "model_path": str(model_dir),
+                    "workload_path": str(root / "workloads/smoke.jsonl"),
+                    "policy": "gpu_only",
+                    "gpu_kv_blocks": 64,
+                    "cpu_kv_blocks": 0,
+                    "requests": 1,
+                    "port": test_port,
+                    "trace_profile": "off",
+                }
+            )
+            out, _ = run_experiment.create_run(cfg, tmp_path / "results")
+            # Trigger early exit before server launch so execute() enters finally -> analyzing.
+            (out / "cancel.flag").touch()
+
+            observed_during_analyze = {}
+
+            def exploding_analyze(run_dir, monitoring_profile=None, *, manifest=None):
+                disk = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+                observed_during_analyze["disk_status"] = disk.get("status")
+                observed_during_analyze["disk_phase"] = disk.get("phase")
+                observed_during_analyze["disk_finished_at"] = disk.get("finished_at_utc")
+                observed_during_analyze["passed_phase"] = (manifest or {}).get("phase")
+                raise RuntimeError("injected analyze crash")
+
+            with patch.object(run_experiment, "analyze", side_effect=exploding_analyze):
+                rc = run_experiment.execute(out, cfg)
+
+            self.assertEqual(rc, 2)
+            self.assertEqual(observed_during_analyze["disk_status"], "running")
+            self.assertEqual(observed_during_analyze["disk_phase"], "analyzing")
+            self.assertIsNone(observed_during_analyze["disk_finished_at"])
+            self.assertEqual(observed_during_analyze["passed_phase"], "finished")
+
+            final_manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(final_manifest["status"], "failed")
+            self.assertEqual(final_manifest["phase"], "finished")
+            self.assertTrue(final_manifest.get("finished_at_utc"))
+            self.assertIn("Analysis failed: injected analyze crash", final_manifest.get("error", ""))
+            self.assertFalse(port_busy(test_port))
+            self.assertFalse(port_busy("managed-gpu"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -810,16 +810,36 @@ def execute(out, cfg, live=None):
                     manifest["normalization_error"]=str(exc)
                     manifest["status"]="failed"
         manifest["recorded_requests"] = len(records)
+        if manifest.get("status") == "running":
+            manifest["status"] = "interrupted" if stop.is_set() else "failed"
+            manifest.setdefault("error", "Experiment interrupted" if stop.is_set() else "Experiment exited unexpectedly")
         manifest["finished_at_utc"] = utc_now()
-        manifest["phase"] = "finished"
+        manifest["phase"] = "analyzing"
         try:
             # Reports need the final outcome. Publish it only after all artifacts exist.
             write_json(out / "manifest.json", dict(manifest, status="running", phase="analyzing", finished_at_utc=None))
-            analyze(out, manifest=manifest)
+            analyze(out, manifest=dict(manifest, phase="finished"))
         except Exception as exc:
-            manifest.update(status="failed", error=f"Analysis failed: {exc}")
+            manifest.update(
+                status="failed",
+                phase="finished",
+                finished_at_utc=manifest.get("finished_at_utc") or utc_now(),
+                error=f"Analysis failed: {exc}",
+            )
+        except BaseException as exc:
+            manifest.update(
+                status="interrupted" if isinstance(exc, (KeyboardInterrupt, SystemExit)) or stop.is_set() else "failed",
+                phase="finished",
+                finished_at_utc=manifest.get("finished_at_utc") or utc_now(),
+                error=f"Analysis interrupted: {exc}" if str(exc) else "Analysis interrupted",
+            )
             raise
         finally:
+            manifest["phase"] = "finished"
+            if manifest.get("status") == "running":
+                manifest["status"] = "failed"
+                manifest.setdefault("error", "Analysis did not finish")
+            manifest["finished_at_utc"] = manifest.get("finished_at_utc") or utc_now()
             try:
                 write_json(out / "manifest.json", manifest)
             finally:

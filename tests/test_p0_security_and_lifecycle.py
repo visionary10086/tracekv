@@ -291,6 +291,111 @@ class TestP0LiveSessionSignalCleanup(unittest.TestCase):
                         except ProcessLookupError:
                             pass
 
+    def test_live_session_close_reaps_recorded_server_and_tmpdir_after_worker_sigkill(self):
+        from tools.live_cache import LiveSession
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out = tmp_path / "run-live-oom"
+            out.mkdir()
+            test_port = 18978
+            grandchild_pid_file = tmp_path / "server_child.pid"
+            server_script = (
+                "import signal, subprocess, sys, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "c = subprocess.Popen([sys.executable, '-c', "
+                "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])\n"
+                f"open({str(grandchild_pid_file)!r}, 'w').write(str(c.pid))\n"
+                "time.sleep(60)\n"
+            )
+            server_proc = subprocess.Popen([sys.executable, "-c", server_script], start_new_session=True)
+            session = LiveSession()
+            try:
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and not grandchild_pid_file.exists():
+                    time.sleep(0.02)
+                grandchild_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
+                (out / "manifest.json").write_text(
+                    json.dumps({
+                        "config": {"policy": "cpu_lru", "port": test_port, "cpu_kv_blocks": 16},
+                        "server_pid": server_proc.pid,
+                        "server_identity": identity(server_proc.pid),
+                    }),
+                    encoding="utf-8",
+                )
+                session.active_out = out
+                session._outs.append(out)
+                live_tmp = session._tmp_dir
+                self.assertTrue(live_tmp.is_dir())
+                self.assertTrue(_pid_alive(server_proc.pid))
+                self.assertTrue(_pid_alive(grandchild_pid))
+
+                # Simulate OOM / SIGKILL killing _worker before close() is called.
+                session.proc.kill()
+                session.proc.join(5)
+                self.assertFalse(session.proc.is_alive())
+
+                # close() must still kill the recorded server group, remove tmpdir, and leave leases free.
+                session.close()
+                server_proc.poll()
+                self.assertTrue(_wait_dead(server_proc.pid), f"Leaked server process {server_proc.pid}")
+                self.assertTrue(_wait_dead(grandchild_pid), f"Leaked server child {grandchild_pid}")
+                self.assertFalse(live_tmp.exists(), f"Leaked temp dir {live_tmp}")
+                self.assertFalse(port_busy(test_port), "Port lease was not released")
+                self.assertFalse(port_busy("managed-gpu"), "GPU lease was not released")
+            finally:
+                session.close(force=True)
+                if server_proc.poll() is None:
+                    try:
+                        os.killpg(server_proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    server_proc.wait(timeout=5)
+
+    def test_live_session_measure_abnormal_exit_cleans_recorded_server_and_tmpdir(self):
+        from tools.live_cache import LiveSession
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out = tmp_path / "run-live-measure-crash"
+            out.mkdir()
+            test_port = 18979
+            server_proc = subprocess.Popen(
+                [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"],
+                start_new_session=True,
+            )
+            session = LiveSession()
+            try:
+                (out / "manifest.json").write_text(
+                    json.dumps({
+                        "config": {"policy": "cpu_lru", "port": test_port, "cpu_kv_blocks": 16},
+                        "server_pid": server_proc.pid,
+                        "server_identity": identity(server_proc.pid),
+                    }),
+                    encoding="utf-8",
+                )
+                live_tmp = session._tmp_dir
+                self.assertTrue(live_tmp.is_dir())
+
+                # Kill _worker abruptly before/during measure(); measure() must clean up before raising.
+                session.proc.kill()
+                session.proc.join(5)
+                with self.assertRaises((EOFError, OSError, RuntimeError)):
+                    session.measure(out, lambda between_runs=False: None)
+                server_proc.poll()
+                self.assertTrue(_wait_dead(server_proc.pid), f"Leaked server process {server_proc.pid}")
+                self.assertFalse(live_tmp.exists(), f"Leaked temp dir {live_tmp}")
+                self.assertFalse(port_busy(test_port), "Port lease was not released")
+                self.assertFalse(port_busy("managed-gpu"), "GPU lease was not released")
+            finally:
+                session.close(force=True)
+                if server_proc.poll() is None:
+                    try:
+                        os.killpg(server_proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    server_proc.wait(timeout=5)
+
 
 class TestP0WebShutdownAndCancellation(unittest.TestCase):
     """P0-4: Jobs.close, optimization cancellation, and FastAPI lifespan must leave zero orphans."""

@@ -373,7 +373,14 @@ class Controller:
                 if self.live is None:
                     self.live = LiveSession()
                 live = self.live
-            ack = live.measure(out, self.check)
+            try:
+                ack = live.measure(out, self.check)
+            except BaseException:
+                with self._state_lock:
+                    if self.live is live:
+                        self.live = None
+                live.close(force=True)
+                raise
             self.state["runs"][-1]["live_policy"] = ack
             return
         with (out / "logs/runner.log").open("a") as log:
@@ -481,7 +488,8 @@ class Controller:
             except WindowUnavailable as exc:
                 # Older runners supply only aggregate monitoring. Native runs
                 # must never turn an invalid or stale window into a blind search.
-                if "kv_usage_peak" in analysis["kv_monitoring"]["metrics"] or best["trace_profile"] == "off":
+                metrics = (analysis.get("kv_monitoring") or {}).get("metrics") or {}
+                if "kv_usage_peak" in metrics or best["trace_profile"] == "off":
                     self.state["last_window"] = {"source_run_id": source["run_id"], "reason": str(exc)}
                     raise StopTask("completed", "insufficient_window_evidence") from exc
         candidate, reason = self.policy.propose(deepcopy(best), analysis, list(self.options.budgets))

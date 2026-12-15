@@ -576,5 +576,64 @@ chown() { return 0; }
             self.assertIn("TRACEKV_KHEADERS_SRC", res_hint.stderr)
 
 
+class TestPolicyProposeMissingKeysGuard(unittest.TestCase):
+    """propose(), _window_candidate(), and propose_multi() must degrade cleanly on missing keys."""
+
+    def test_propose_missing_next_detection_or_nested_keys_returns_reason(self):
+        from policy.optimization import _window_candidate, propose, propose_multi
+
+        cfg = {"policy": "gpu_only", "gpu_policy": "gpu_lru", "cpu_kv_blocks": 0}
+        self.assertEqual(propose(cfg, {}, [72]), (None, "missing_kv_monitoring"))
+        self.assertEqual(propose(cfg, {"kv_monitoring": {}}, [72]), (None, "missing_next_detection"))
+        self.assertEqual(
+            propose(cfg, {"kv_monitoring": {"next_detection": {}}}, [72]),
+            (None, "missing_cache_config_patch"),
+        )
+        # Missing diagnosis/thresholds/metrics must not raise KeyError
+        self.assertEqual(
+            propose(cfg, {"kv_monitoring": {"next_detection": {"cache_config_patch": {}}}}, [72]),
+            (None, "insufficient_host_memory_evidence_or_headroom"),
+        )
+        # Missing cpu_kv_blocks when patch recommends cpu_lru
+        self.assertEqual(
+            propose(
+                cfg,
+                {
+                    "kv_monitoring": {
+                        "next_detection": {"cache_config_patch": {"policy": "cpu_lru"}},
+                        "metrics": {"host_available_mb_min": {"value": 8192}},
+                        "profile": {"thresholds": {"host_available_mb_for_offload": 2048}},
+                    }
+                },
+                [72],
+            ),
+            (None, "missing_cpu_kv_blocks_recommendation"),
+        )
+        # _window_candidate missing window_advice / evidence / kv_monitoring / reason_codes
+        self.assertEqual(_window_candidate(cfg, {}, [72]), (None, "missing_window_advice"))
+        self.assertEqual(_window_candidate(cfg, {"window_advice": {}}, [72]), (None, "missing_window_evidence"))
+        self.assertEqual(
+            _window_candidate(cfg, {"window_advice": {"evidence": {}}}, [72]),
+            (None, "missing_kv_monitoring"),
+        )
+        self.assertEqual(
+            _window_candidate(
+                cfg,
+                {
+                    "search": {"live": False, "policies": ["cpu_lru"], "gpu_policies": []},
+                    "window_advice": {"evidence": {"ranked": []}},
+                    "kv_monitoring": {"metrics": {}, "profile": {"thresholds": {}}},
+                },
+                [72],
+            ),
+            (None, "no_supported_candidate"),
+        )
+        # propose_multi without next_detection
+        self.assertEqual(
+            propose_multi(cfg, {"search": {}, "kv_monitoring": {}}, [72]),
+            (None, "missing_next_detection"),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

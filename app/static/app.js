@@ -135,6 +135,23 @@
 
   const isGguf = (path) => /\.gguf$/i.test(path || "");
 
+  const RUN_PHASE_LABELS = {
+    queued: "排队中",
+    starting_server: "启动推理服务",
+    warmup: "预热模型与缓存",
+    attaching: "挂载 eBPF 探针",
+    measuring: "实测采样中",
+    stopping: "停止采集与服务",
+    analyzing: "正在分析数据并生成报告",
+    finished: "已完成",
+    running: "执行中",
+  };
+
+  function runPhaseLabel(phase, fallback = "执行中") {
+    if (!phase) return fallback;
+    return RUN_PHASE_LABELS[phase] || phase;
+  }
+
   function cacheLabel(cfg) {
     if (isGguf(cfg.model_path) || cfg.backend === "llama_cpp") return "llama.cpp 原生缓存";
     const gpu = (cfg.gpu_policy || "gpu_lru").replace("_", "-").toUpperCase();
@@ -2306,10 +2323,11 @@
       if (presetBadge) {
         presetBadge.className = `pill ${isRunning ? "pill-running" : "pill-info"}`;
       }
+      const activePhase = runningRun?.phase || runningComp?.phase || "";
       setText(
         "#home-run-phase",
         isRunning
-          ? `正在运行 ${state.activeJob.id} (${runningRun?.phase || runningComp?.phase || "执行中"})`
+          ? `正在运行 ${state.activeJob.id} (${runPhaseLabel(activePhase, "执行中")})`
           : state.runs.length
           ? `最近一次运行：${state.runs[0].run_id} (${state.runs[0].status})`
           : "系统待命中"
@@ -3839,8 +3857,10 @@
           return;
         }
         const done = manifest.recorded_requests || 0;
-        const progress = manifest.phase === "analyzing" ? "正在分析数据并生成报告" :
-          manifest.phase === "measuring" ? done + "/" + manifest.config.requests : "正在准备模型和负载";
+        const progress =
+          manifest.phase === "measuring"
+            ? `${runPhaseLabel("measuring")} ${done}/${manifest.config.requests}`
+            : runPhaseLabel(manifest.phase, "正在准备模型和负载");
         setText("#status-line", progress + " · " + id);
       } catch {
         setText("#status-line", "暂时无法获取进度，正在重试…");
