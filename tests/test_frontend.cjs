@@ -28,7 +28,7 @@ function renderers(events = []) {
   };
   const app = fs.readFileSync(path.join(__dirname, "../app/static/app.js"), "utf8");
   vm.runInNewContext(app.replace("// ---------- Bootstrap ----------",
-    "globalThis.render = { drawReportChart, renderHomeDeltaStrip, refreshHomeTimeline };"), context);
+    "globalThis.render = { drawReportChart, renderHomeDeltaStrip, refreshHomeTimeline, cacheLabel };"), context);
   return { nodes, ...context.render };
 }
 
@@ -61,4 +61,10 @@ test("timeline uses timestamp and metric", async () => {
   const cells = nodes["#timeline-rows"].children[0].children;
   assert.equal(cells[0].textContent, "12:30");
   assert.equal(cells[2].textContent, "blocked");
+});
+
+test("cacheLabel distinguishes gpu_only from CPU policies on optimization reports", () => {
+  const { cacheLabel } = renderers();
+  assert.equal(cacheLabel({ policy: "gpu_only", strategy_id: "adaptive_multi", gpu_policy: "gpu_lru" }), "GPU-LRU");
+  assert.match(cacheLabel({ policy: "cpu_lru", strategy_id: "adaptive_multi", gpu_policy: "gpu_lru" }), /GPU-LRU \+ CPU-LRU/);
 });

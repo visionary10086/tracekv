@@ -206,6 +206,9 @@ class Comparisons:
         return folder
 
     def start(self,data):
+        if isinstance(data, dict) and isinstance(data.get("base_config"), dict):
+            pre_base = validate_config(data["base_config"], check_paths=False)
+            self.jobs.validate_paths(pre_base)
         config=validate_request(data)
         if str(Path(config["base_config"]["model_path"]).resolve()) not in self.jobs.models():
             raise ValueError("Select a configured model")

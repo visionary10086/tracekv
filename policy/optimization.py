@@ -147,19 +147,33 @@ def _window_candidate(config, analysis, budgets):
         if gpu:
             candidate = dict(config, gpu_policy=name)
             tried = name in tested_gpu
-        else:
-            if not disable and not budgets:
-                skipped.append(dict(item, skip="未配置 CPU KV 预算"))
+            if tried or candidate == config:
+                skipped.append(dict(item, skip="已对照或当前配置"))
                 continue
-            desired = config_patch.get("cpu_kv_blocks") or config.get("cpu_kv_blocks") or (budgets[0] if budgets else 0)
-            blocks = 0 if disable else min(budgets, key=lambda b: (abs(b - desired), b))
+            selection.update(selected=item, reason=item.get("reason", ""))
+            return candidate, item.get("code") or "window_candidate"
+        if disable:
+            candidate = dict(config, policy=name, cpu_kv_blocks=0)
+            if (name, 0) in tested or candidate == config:
+                skipped.append(dict(item, skip="已对照或当前配置"))
+                continue
+            selection.update(selected=item, reason=item.get("reason", ""))
+            return candidate, item.get("code") or "window_candidate"
+        if not budgets:
+            skipped.append(dict(item, skip="未配置 CPU KV 预算"))
+            continue
+        desired = config_patch.get("cpu_kv_blocks") or config.get("cpu_kv_blocks") or (budgets[0] if budgets else 0)
+        chosen = None
+        for blocks in sorted(set(budgets), key=lambda b: (abs(b - desired), b)):
             candidate = dict(config, policy=name, cpu_kv_blocks=blocks)
-            tried = (name, blocks) in tested
-        if tried or candidate == config:
+            if (name, blocks) not in tested and candidate != config:
+                chosen = candidate
+                break
+        if chosen is None:
             skipped.append(dict(item, skip="已对照或当前配置"))
             continue
         selection.update(selected=item, reason=item.get("reason", ""))
-        return candidate, item.get("code") or "window_candidate"
+        return chosen, item.get("code") or "window_candidate"
     selection["reason"] = advice.get("reason", "") if not skipped else "没有可执行的窗口候选。"
     if live and any(isinstance(i, dict) and i.get("id") == "gpu_only" for i in skipped):
         return None, "gpu_only_comparison_requires_restart"
@@ -282,6 +296,214 @@ def evaluate_pairs(pairs, threshold):
     if min(gains) <= threshold:
         return "rollback", "paired_ttft_gain_below_threshold", gains
     return "accept", "paired_ttft_gain_above_threshold", gains
+
+
+def diagnostic_action(config, analysis, *, tried_concurrencies=None, live=False, run_action=None):
+    """Map structured diagnosis findings into a single-variable experiment candidate."""
+    if not isinstance(analysis, dict) or live:
+        return None, None, None
+    # Safety priority: never bypass memory reclaim or low host memory checks.
+    if _memory_reclaim(analysis):
+        return None, "reduce_cpu_kv_blocks_or_disable_offload", {"trigger": "memory_reclaim"}
+    monitoring = analysis.get("kv_monitoring") if isinstance(analysis.get("kv_monitoring"), dict) else {}
+    metrics = monitoring.get("metrics") if isinstance(monitoring.get("metrics"), dict) else {}
+    free = (metrics.get("host_available_mb_min") or {}).get("value") if isinstance(metrics.get("host_available_mb_min"), dict) else None
+    thresholds = (monitoring.get("profile") or {}).get("thresholds") if isinstance(monitoring.get("profile"), dict) else {}
+    low_floor = thresholds.get("host_available_mb_low") if isinstance(thresholds, dict) else None
+    if free is not None and low_floor is not None and free <= low_floor and config.get("policy") != "gpu_only":
+        return None, None, None
+
+    action_info = run_action if isinstance(run_action, dict) else {}
+    decision_record = analysis.get("decision_record") if isinstance(analysis.get("decision_record"), dict) else {}
+    final_decision = decision_record.get("final_decision") if isinstance(decision_record.get("final_decision"), dict) else {}
+    diagnosis = analysis.get("diagnosis") if isinstance(analysis.get("diagnosis"), dict) else {}
+    cross_layer = diagnosis.get("cross_layer") if isinstance(diagnosis.get("cross_layer"), dict) else {}
+    cross_findings = [f for f in (cross_layer.get("findings") or []) if isinstance(f, dict)]
+    dec_code = action_info.get("decision") or final_decision.get("decision")
+    next_act = action_info.get("next_action") or final_decision.get("next_action") or final_decision.get("recommended_next_action")
+    has_cpu_contention = (
+        dec_code == "defer_for_cpu_contention"
+        or next_act == "compare_cpu_contention"
+        or any(f.get("category") in ("cpu_contention", "sync_contention", "futex_contention") for f in cross_findings)
+    )
+    if not has_cpu_contention:
+        return None, None, None
+    cur = int(config.get("concurrency", 1))
+    tried = set(tried_concurrencies or ())
+    if cur <= 1:
+        return None, "concurrency_already_minimal", {
+            "trigger": "cpu_contention",
+            "source": action_info.get("source", "analysis"),
+            "from_concurrency": cur,
+            "decision": dec_code,
+            "next_action": next_act,
+        }
+    target = cur - 1 if cur <= 3 else max(1, cur // 2)
+    meta = {
+        "trigger": "cpu_contention",
+        "source": action_info.get("source", "analysis"),
+        "from_concurrency": cur,
+        "to_concurrency": target,
+        "decision": dec_code,
+        "next_action": next_act,
+    }
+    if target in tried:
+        return None, "concurrency_already_tested", meta
+    return dict(config, concurrency=target), "compare_cpu_contention_lower_concurrency", meta
+
+
+def _balanced_pair_passes(ttft_gain_pct, throughput_gain_pct, threshold):
+    eps = 1e-9
+    return (
+        max(ttft_gain_pct, throughput_gain_pct) >= threshold - eps
+        and min(ttft_gain_pct, throughput_gain_pct) >= -threshold - eps
+    )
+
+
+def evaluate_quick_pair(pairs, threshold=5.0):
+    """Balanced exploration judgment for short paired runs. Does NOT grant formal acceptance."""
+    gains = []
+    throughput_gains = []
+    req_s_gains = []
+    pair_details = []
+    if not pairs:
+        return "inconclusive", "insufficient_paired_repeats", {
+            "ttft_p95_gain_pct": gains,
+            "throughput_gain_pct": throughput_gains,
+            "req_s_gain_pct": req_s_gains,
+            "pairs": pair_details,
+        }
+    for pair in pairs:
+        base, candidate = pair["baseline"], pair["candidate"]
+        b_cfg, c_cfg = base.get("config") or {}, candidate.get("config") or {}
+        if (b_cfg.get("requests") != c_cfg.get("requests")
+                or b_cfg.get("model_path") != c_cfg.get("model_path")
+                or b_cfg.get("workload_path") != c_cfg.get("workload_path")
+                or bool(b_cfg.get("disable_thinking")) != bool(c_cfg.get("disable_thinking"))):
+            return "inconclusive", "pair_configuration_mismatch", {
+                "ttft_p95_gain_pct": gains,
+                "throughput_gain_pct": throughput_gains,
+                "req_s_gain_pct": req_s_gains,
+                "pairs": pair_details,
+            }
+        for run in (base, candidate):
+            metrics = run.get("request_summary") or {}
+            expected_n = run["config"]["requests"]
+            if (not metrics.get("successful_requests")
+                    or metrics.get("successful_requests") != expected_n
+                    or run.get("output_count") != metrics.get("successful_requests")
+                    or metrics.get("failed_requests", 0) != 0):
+                return "inconclusive", "incomplete_successful_requests", {
+                    "ttft_p95_gain_pct": gains,
+                    "throughput_gain_pct": throughput_gains,
+                    "req_s_gain_pct": req_s_gains,
+                    "pairs": pair_details,
+                }
+            comp = run.get("output_completeness")
+            if isinstance(comp, dict) and not comp.get("all_complete", True):
+                return "inconclusive", "output_incomplete_or_truncated", {
+                    "ttft_p95_gain_pct": gains,
+                    "throughput_gain_pct": throughput_gains,
+                    "req_s_gain_pct": req_s_gains,
+                    "pairs": pair_details,
+                }
+        if not base.get("output_digest") or base["output_digest"] != candidate.get("output_digest"):
+            return "inconclusive", "output_mismatch", {
+                "ttft_p95_gain_pct": gains,
+                "throughput_gain_pct": throughput_gains,
+                "req_s_gain_pct": req_s_gains,
+                "pairs": pair_details,
+            }
+        if base["config"].get("gpu_policy", "gpu_lru") != candidate["config"].get("gpu_policy", "gpu_lru"):
+            for run in (base, candidate):
+                observed = run.get("gpu_cache") or {}
+                if observed.get("gpu_policy") != run["config"].get("gpu_policy", "gpu_lru"):
+                    return "inconclusive", "gpu_policy_unverified", {
+                        "ttft_p95_gain_pct": gains,
+                        "throughput_gain_pct": throughput_gains,
+                        "req_s_gain_pct": req_s_gains,
+                        "pairs": pair_details,
+                    }
+            if not any((run.get("gpu_cache") or {}).get("evicted_blocks") for run in (base, candidate)):
+                return "rollback", "no_gpu_eviction_observed", {
+                    "ttft_p95_gain_pct": gains,
+                    "throughput_gain_pct": throughput_gains,
+                    "req_s_gain_pct": req_s_gains,
+                    "pairs": pair_details,
+                }
+        before, after = base["request_summary"], candidate["request_summary"]
+        if candidate["config"]["policy"] in CPU_POLICIES:
+            available = candidate.get("host_available_mb_min")
+            floor = candidate.get("host_memory_floor_mb")
+            if available is None:
+                return "inconclusive", "candidate_host_memory_unobserved", {
+                    "ttft_p95_gain_pct": gains,
+                    "throughput_gain_pct": throughput_gains,
+                    "req_s_gain_pct": req_s_gains,
+                    "pairs": pair_details,
+                }
+            if floor is not None and available <= floor:
+                return "rollback", "candidate_host_memory_below_floor", {
+                    "ttft_p95_gain_pct": gains,
+                    "throughput_gain_pct": throughput_gains,
+                    "req_s_gain_pct": req_s_gains,
+                    "pairs": pair_details,
+                }
+        if (before.get("slo") or {}).get("configured"):
+            after_slo = after.get("slo") or {}
+            if after_slo.get("unknown") or after_slo.get("violation") or not after_slo.get("configured"):
+                return "rollback", "candidate_failed_slo", {
+                    "ttft_p95_gain_pct": gains,
+                    "throughput_gain_pct": throughput_gains,
+                    "req_s_gain_pct": req_s_gains,
+                    "pairs": pair_details,
+                }
+        ttft_a, ttft_b = before.get("client_ttft_ms_p95"), after.get("client_ttft_ms_p95")
+        tok_a = before.get("successful_output_tokens_per_second")
+        tok_b = after.get("successful_output_tokens_per_second")
+        if (ttft_a is None or ttft_b is None or ttft_a <= 0 or ttft_b <= 0
+                or tok_a is None or tok_b is None or tok_a <= 0 or tok_b <= 0):
+            return "inconclusive", "key_metrics_unavailable", {
+                "ttft_p95_gain_pct": gains,
+                "throughput_gain_pct": throughput_gains,
+                "req_s_gain_pct": req_s_gains,
+                "pairs": pair_details,
+            }
+        ttft_gain = (ttft_a - ttft_b) / ttft_a * 100.0
+        tok_gain = (tok_b - tok_a) / tok_a * 100.0
+        req_a = before.get("successful_requests_per_second")
+        req_b = after.get("successful_requests_per_second")
+        req_gain = ((req_b - req_a) / req_a * 100.0) if (req_a and req_b is not None and req_a > 0) else None
+        gains.append(ttft_gain)
+        throughput_gains.append(tok_gain)
+        if req_gain is not None:
+            req_s_gains.append(req_gain)
+        passed = _balanced_pair_passes(ttft_gain, tok_gain, threshold)
+        pair_details.append({
+            "repeat": pair.get("repeat"),
+            "baseline_ttft_p95_ms": ttft_a,
+            "candidate_ttft_p95_ms": ttft_b,
+            "ttft_p95_gain_pct": ttft_gain,
+            "baseline_tok_s": tok_a,
+            "candidate_tok_s": tok_b,
+            "throughput_gain_pct": tok_gain,
+            "baseline_req_s": req_a,
+            "candidate_req_s": req_b,
+            "req_s_gain_pct": req_gain,
+            "balanced_pass": passed,
+        })
+    details = {
+        "ttft_p95_gain_pct": gains,
+        "throughput_gain_pct": throughput_gains,
+        "req_s_gain_pct": req_s_gains,
+        "pairs": pair_details,
+    }
+    if all(p["balanced_pass"] for p in pair_details):
+        return "provisional_accept", "exploration_balanced_gain", details
+    return "rollback", "exploration_gain_below_threshold", details
+
+
+evaluate_exploration_pairs = evaluate_quick_pair
 
 
 register_strategy("adaptive_lru", propose, evaluate_pairs)

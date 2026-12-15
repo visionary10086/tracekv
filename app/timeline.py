@@ -11,7 +11,8 @@ def records(path):
         for line in handle:
             if line.strip():
                 try:
-                    yield json.loads(line)
+                    parsed = json.loads(line)
+                    yield parsed if isinstance(parsed, dict) else {"_invalid_line": True}
                 except ValueError:
                     yield {"_invalid_line": True}
 

@@ -13,6 +13,39 @@ from contracts.schema import utc_now
 from policy.monitoring import epoch
 
 
+def output_completeness(path):
+    total = 0
+    successful = 0
+    truncated = 0
+    unclosed_think = 0
+    incomplete = 0
+    for row in records(path):
+        if not isinstance(row, dict):
+            continue
+        total += 1
+        if row.get("success") is True:
+            successful += 1
+        finish = row.get("finish_reason")
+        text = row.get("output_text") or ""
+        is_trunc = finish == "length"
+        is_unclosed = isinstance(text, str) and "<think>" in text and "</think>" not in text
+        if is_trunc:
+            truncated += 1
+        if is_unclosed:
+            unclosed_think += 1
+        if is_trunc or is_unclosed:
+            incomplete += 1
+    return {
+        "total": total,
+        "successful": successful,
+        "truncated": truncated,
+        "unclosed_think": unclosed_think,
+        "incomplete": incomplete,
+        "all_complete": total > 0 and successful == total and incomplete == 0,
+        "all_truncated": total > 0 and truncated == total,
+    }
+
+
 def output_digest(path):
     outputs = {}
     for row in records(path):
@@ -142,6 +175,7 @@ def snapshot_run(jobs, comparison_id, member, optimization_id=None):
             "identities": {key: manifest.get(key) for key in ("git_commit", "git_worktree_dirty",
                            "model_weights_digest", "config.json_sha256", "tokenizer_config.json_sha256", "workload_sha256")},
             "request_summary": read_json(folder / "request_summary.json"),
+            "output_completeness": output_completeness(folder / "requests.jsonl"),
             "missing_files": sorted(sources - artifacts.keys()), "diagnosis": diagnosis}
 
 

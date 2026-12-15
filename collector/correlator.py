@@ -234,6 +234,8 @@ def correlate_experiment_data(
     min_t = min(all_timestamps)
     max_t = max(all_timestamps)
     num_buckets = max(1, math.floor((max_t - min_t) / bucket_sec) + 1)
+    while min_t + num_buckets * bucket_sec <= max_t:
+        num_buckets += 1
     if num_buckets > 100_000:
         raise ValueError(
             f"Time span ({max_t - min_t:.1f}s) creates {num_buckets} buckets, "
@@ -243,7 +245,7 @@ def correlate_experiment_data(
     buckets: list[dict[str, Any]] = []
     for b_idx in range(num_buckets):
         b_start = min_t + b_idx * bucket_sec
-        b_end = b_start + bucket_sec
+        b_end = min_t + (b_idx + 1) * bucket_sec
 
         # Scheduler events in this bucket [b_start, b_end)
         b_sched = [lat for t, lat, _ in sched_items if b_start <= t < b_end]
@@ -353,7 +355,7 @@ def generate_aligned_snapshots(
                         val_ns = record.get("value")
                         metric = record.get("metric", "wakeup_to_run_latency")
                         is_tgt = bool(record.get("is_target", False))
-                        if "is_target" in record:
+                        if "is_target" in record and summary.get("scope") != "system":
                             has_target_events = True
                         if _finite(mono_ns) and mono_ns >= 0 and (val_ns is None or (_finite(val_ns) and val_ns >= 0)):
                             wall_ns = wall_anchor_ns + (mono_ns - mono_anchor_ns)
@@ -463,6 +465,8 @@ def generate_aligned_snapshots(
     min_t = min(all_ts)
     max_t = max(all_ts)
     num_windows = max(1, math.floor((max_t - min_t) / bucket_sec) + 1)
+    while min_t + num_windows * bucket_sec <= max_t:
+        num_windows += 1
     if num_windows > 100_000:
         raise ValueError(
             f"Time span ({max_t - min_t:.1f}s) creates {num_windows} windows, "
@@ -474,7 +478,7 @@ def generate_aligned_snapshots(
 
     for idx in range(num_windows):
         w_start = min_t + idx * bucket_sec
-        w_end = w_start + bucket_sec
+        w_end = min_t + (idx + 1) * bucket_sec
         w_start_utc = _epoch_to_iso_utc(w_start)
         w_end_utc = _epoch_to_iso_utc(w_end)
 

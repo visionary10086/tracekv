@@ -150,3 +150,62 @@ class WindowOptimizerTests(unittest.TestCase):
         search["live"] = True
         metrics["host_available_mb_min"]["value"] = 500
         self.assertEqual(decide(), (None, "gpu_only_comparison_requires_restart"))
+
+    def test_cpu_contention_runs_before_empty_window_and_carries_winner_to_next_round(self):
+        def runner(out):
+            manifest = read_json(out / "manifest.json")
+            cfg = manifest["config"]
+            manifest.update(status="completed", git_worktree_dirty=False,
+                            measurement_started_at_utc=stamp(1000), measurement_finished_at_utc=stamp(1010))
+            for key in ("git_commit", "workload_sha256", "model_weights_digest",
+                        "config.json_sha256", "tokenizer_config.json_sha256"):
+                manifest[key] = "fixture"
+            write_json(out / "manifest.json", manifest)
+            # Initial concurrency=2 has an empty/truncated cache window (only 2 samples),
+            # while concurrency=1 has a full continuous window.
+            sample_n = 2 if cfg["concurrency"] > 1 else 11
+            samples = []
+            for i in range(sample_n):
+                row = dict(run_id=out.name, timestamp=stamp(1000 + i), sources=dict(kv="vllm", system="proc"),
+                           kv=dict(usage_ratio=.92, counters=dict(prefix_cache_queries_total=i * 200,
+                                                                  prefix_cache_hits_total=i * 10)),
+                           system=dict(mem_available_mb=7000))
+                samples.append(row)
+                append_json(out / "snapshots.jsonl", row)
+            for i in range(cfg["requests"]):
+                case = "hot" if i % 5 else str(i)
+                append_json(out / "requests.jsonl", dict(run_id=out.name, request_id=i, case_id=case,
+                            started_at_utc=stamp(1000 + i / 2.0), output_text="ok", finish_reason="stop", success=True))
+            ttft = 1000.0 if cfg["concurrency"] > 1 else (750.0 if cfg["policy"] == "cpu_lru" else 850.0)
+            tok_s = 40.0 if cfg["concurrency"] > 1 else (42.0 if cfg["policy"] == "cpu_lru" else 39.0)
+            write_json(out / "request_summary.json", dict(
+                successful_requests=cfg["requests"], failed_requests=0,
+                client_ttft_ms_p95=ttft, successful_output_tokens_per_second=tok_s,
+                successful_requests_per_second=2.0, slo={"configured": False},
+            ))
+            if cfg["concurrency"] > 1:
+                write_json(out / "decision_record.json", {
+                    "final_decision": {"decision": "defer_for_cpu_contention", "next_action": "compare_cpu_contention"},
+                })
+            write_json(out / "analysis.json", dict(
+                diagnosis={}, kv_monitoring=evaluate(manifest, samples, [], [], []),
+                gpu_cache=dict(gpu_policy=cfg["gpu_policy"], evicted_blocks=8),
+            ))
+
+        base = dict(self.base, requests=10, concurrency=2, gpu_kv_blocks=60)
+        state = read_json(optimize(
+            base, self.root, runner=runner,
+            strategy="adaptive_multi", quick_explore=True, max_rounds=2, window_seconds=8,
+            gpu_policies=["gpu_lfu"], policies=["cpu_lru"], budgets=[72],
+        ))
+        self.assertEqual(len(state["rounds"]), 2)
+        r1, r2 = state["rounds"]
+        self.assertEqual(r1["action_kind"], "concurrency")
+        self.assertEqual(r1["config_diff"], {"concurrency": {"baseline": 2, "candidate": 1}})
+        self.assertEqual(r1["candidate_config"]["gpu_kv_blocks"], 60)
+        self.assertEqual(r1["outcome"], "provisional_accept")
+        self.assertEqual(r2["baseline_config"]["concurrency"], 1)
+        self.assertEqual(r2["source_run_id"], r1["pairs"][-1]["candidate"]["run_id"])
+        self.assertEqual(r2["candidate_config"]["gpu_kv_blocks"], 60)
+        self.assertEqual(state["best_config"]["concurrency"], 2)
+        self.assertEqual(state["exploration_config"]["concurrency"], 1)

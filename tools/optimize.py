@@ -27,6 +27,8 @@ def arguments(parser):
     parser.add_argument("--max-runs", type=int, default=201)
     parser.add_argument("--max-seconds", type=int)
     parser.add_argument("--live", action="store_true", help="Reuse one CPU offload server at fixed capacity")
+    parser.add_argument("--quick-explore", "--exploration", dest="quick_explore", action="store_true",
+                        help="Fast exploration mode (1 pair per round, updates exploration_config only)")
     parser.add_argument("--strategy", default="adaptive_lru")
     parser.add_argument("--policies", nargs="+", choices=list(CPU_POLICIES), help="CPU eviction candidates")
     parser.add_argument("--gpu-policies", nargs="+", choices=GPU_POLICIES, help="GPU candidates for adaptive_multi")
@@ -42,6 +44,7 @@ def command(args):
         path = optimize(read_json(args.config), root, **search,
                         repetitions=args.repetitions, budgets=args.cpu_budgets, threshold=args.min_gain_pct,
                         max_seconds=args.max_seconds, max_runs=args.max_runs, live=args.live,
+                        quick_explore=args.quick_explore,
                         strategy=args.strategy, monitors=args.monitors, window_seconds=args.window_seconds)
         result = status(path)
     elif args.resume:

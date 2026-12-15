@@ -25,7 +25,8 @@ def summarize(path, start, end, capacity, *, run_id=None):
                 t = row["monotonic_ns"]
                 op = row["operation"]
                 keys = row["keys"]
-                if isinstance(t, bool) or not isinstance(t, (int, float)) or not isinstance(keys, list):
+                if (isinstance(t, bool) or not isinstance(t, (int, float))
+                        or not isinstance(keys, list) or any(not isinstance(k, str) for k in keys)):
                     raise TypeError("Invalid block reuse event fields")
                 mgr_cpu = row.get("manager_cpu_ns", 0)
                 if isinstance(mgr_cpu, bool) or not isinstance(mgr_cpu, (int, float)):

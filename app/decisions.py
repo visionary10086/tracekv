@@ -693,14 +693,17 @@ def format_decision_text(record: dict[str, Any]) -> str:
 
 
 def _loop_eval_branch(decision_code: str) -> str:
-    if decision_code in ("adopt_candidate",):
+    if decision_code in ("adopt_candidate", "provisional_adopt"):
         return "accept"
-    if decision_code in ("keep_baseline", "keep"):
+    if decision_code in ("keep_baseline", "keep", "no_clear_gain", "baseline_only"):
         return "keep"
     if decision_code in ("reject_candidate", "output_mismatch"):
         return "regression"
-    if decision_code in ("insufficient_data", "incomparable", "requires_repeated_comparison", "defer_for_cpu_contention"):
+    if decision_code in ("insufficient_data", "incomparable", "requires_repeated_comparison",
+                         "defer_for_cpu_contention", "telemetry_degraded"):
         return "insufficient_data"
+    if decision_code in ("run_incomplete",):
+        return "warning"
     return "pending"
 
 
@@ -1284,9 +1287,9 @@ def build_run_report_view(
         "metric_changes": metrics,
         "urls": {
             "report_md": f"/api/v1/runs/{manifest['run_id']}/files/report.md",
-            "report_md_available": (folder / "report.md").is_file(),
+            "report_md_available": (out / "report.md").is_file(),
             "report_html": f"/api/v1/runs/{manifest['run_id']}/files/report.html",
-            "report_html_available": (folder / "report.html").is_file(),
+            "report_html_available": (out / "report.html").is_file(),
             "decision_json": f"/api/v1/runs/{manifest['run_id']}/decision",
         },
     }
@@ -1438,6 +1441,40 @@ def build_comparison_report_view(
     }
 
 
+def extract_diagnostic_next_action(run_dir: Path | str, analysis: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Shared structured diagnosis reader for both reports and the optimization controller.
+
+    Reads decision_record.json from the specific run directory first; when absent, derives
+    from the same run's analysis.json structured diagnosis without parsing localized prose.
+    """
+    folder = Path(run_dir)
+    dec_path = folder / "decision_record.json"
+    record = None
+    if dec_path.is_file() and not dec_path.is_symlink():
+        parsed = _read_json(dec_path)
+        if isinstance(parsed, dict):
+            record = parsed
+            source = "decision_record.json"
+    if record is None and isinstance(analysis, dict) and isinstance(analysis.get("decision_record"), dict):
+        record = analysis["decision_record"]
+        source = "analysis.decision_record"
+    if isinstance(record, dict):
+        final = record.get("final_decision") if isinstance(record.get("final_decision"), dict) else {}
+        decision = final.get("decision")
+        next_action = final.get("next_action") or final.get("recommended_next_action")
+        if decision or next_action:
+            return {"source": source, "decision": decision, "next_action": next_action}
+    diag = (analysis or {}).get("diagnosis") if isinstance(analysis, dict) else None
+    diag = diag if isinstance(diag, dict) else {}
+    cross = diag.get("cross_layer") if isinstance(diag.get("cross_layer"), dict) else {}
+    findings = [f for f in (cross.get("findings") or []) if isinstance(f, dict)]
+    if any(f.get("category") in ("cpu_contention", "sync_contention", "futex_contention") for f in findings):
+        return {"source": "analysis.diagnosis", "decision": "defer_for_cpu_contention", "next_action": "compare_cpu_contention"}
+    if diag.get("primary_bottleneck") in ("CPU_CONTENTION", "SYNC_CONTENTION"):
+        return {"source": "analysis.diagnosis", "decision": "defer_for_cpu_contention", "next_action": "compare_cpu_contention"}
+    return {"source": "none", "decision": None, "next_action": None}
+
+
 def build_optimization_report_view(
     results_root: Path | str,
     task_id: str,
@@ -1490,6 +1527,14 @@ def build_optimization_report_view(
         "candidate_host_memory_unobserved": "缺少候选主机内存记录",
         "unverified_or_changed_experiment_identity": "实验身份无法验证或实验条件发生变化",
         "gpu_policy_unverified": "无法验证 GPU 淘汰策略", "ttft_unavailable": "缺少有效的首 token 延迟",
+        "compare_cpu_contention_lower_concurrency": "诊断触发 CPU 竞争，固定其他参数仅降低并发对照",
+        "exploration_balanced_gain": "满足探索均衡条件（≥5% 改善且另一指标退化 ≤5%），带入下一轮暂优",
+        "exploration_gain_below_threshold": "未满足探索均衡条件，保留本轮基线并换候选",
+        "output_truncated_incomplete": "基线输出被截断不完整，请先调整 max_tokens 或关闭思考",
+        "output_incomplete_or_truncated": "存在被截断或未结束思考的输出，不采纳该候选",
+        "incomplete_successful_requests": "存在失败或未完成的请求，不采纳该候选",
+        "pair_configuration_mismatch": "成对实验的模型、负载、请求数或思考设置不一致，无法比较",
+        "key_metrics_unavailable": "缺少有效的 TTFT 或吞吐指标",
     }
     stop_text = reasons.get(stop, stop)
     display_rounds = [dict(r, reason_label=reasons.get(r.get("reason"), r.get("reason")),
@@ -1511,6 +1556,9 @@ def build_optimization_report_view(
             elif p_out == "accept":
                 prev_eval_stage = {"status": "accept", "note": f"第 {p_round} 轮已采纳"}
                 prev_dec_code = "adopt_candidate"
+            elif p_out == "provisional_accept":
+                prev_eval_stage = {"status": "accept", "note": f"第 {p_round} 轮探索暂优"}
+                prev_dec_code = "provisional_adopt"
             elif p_out == "rollback":
                 prev_eval_stage = {"status": "regression", "note": f"第 {p_round} 轮已回退"}
                 prev_dec_code = "reject_candidate"
@@ -1598,6 +1646,10 @@ def build_optimization_report_view(
             eval_st = "accept"
             dec_code = "adopt_candidate"
             dec_label = "已采纳更优配置并更新最佳基线"
+        elif last_outcome == "provisional_accept":
+            eval_st = "accept"
+            dec_code = "provisional_adopt"
+            dec_label = "探索暂优（待正式验证）"
         elif last_outcome == "rollback":
             eval_st = "regression"
             dec_code = "reject_candidate"
@@ -1641,7 +1693,7 @@ def build_optimization_report_view(
 
     def _mean_summary(summaries: list[dict[str, Any]]) -> dict[str, float | None]:
         out: dict[str, float | None] = {}
-        for key in ("client_ttft_ms_p95", "client_e2e_ms_p95", "successful_output_tokens_per_second"):
+        for key in ("client_ttft_ms_p95", "client_e2e_ms_p95", "successful_output_tokens_per_second", "successful_requests_per_second"):
             vals = [_finite_number(s.get(key)) for s in summaries if isinstance(s, dict)]
             vals = [v for v in vals if v is not None]
             out[key] = sum(vals) / len(vals) if vals else None
@@ -1681,7 +1733,7 @@ def build_optimization_report_view(
         if last_round.get("baseline_config") and last_round.get("candidate_config"):
             config_diff = build_config_diff(last_round.get("baseline_config"), last_round.get("candidate_config"))
 
-    if not current_metrics:
+    if not current_metrics and not baseline_metrics:
         initial_summary = (state.get("initial") or {}).get("request_summary")
         if not isinstance(initial_summary, dict):
             completed_runs = [r for r in runs if r.get("status") == "completed" and r.get("run_id")]
@@ -1692,23 +1744,35 @@ def build_optimization_report_view(
             current_metrics = _mean_summary([initial_summary])
 
     display_metrics = current_metrics or baseline_metrics or {}
+    provisional_cfg = state.get("exploration_config") or state.get("provisional_config")
+    is_exploration = bool(
+        state.get("quick_explore") or state.get("exploration")
+        or (state.get("options") or {}).get("quick_explore")
+        or (state.get("options") or {}).get("exploration")
+    )
+    shown_cfg = provisional_cfg if (is_exploration and isinstance(provisional_cfg, dict)) else best_cfg
     return {
         "kind": "optimization",
         "id": task_id,
         "progress_pct": progress["pct"],
         "progress": progress,
+        "quick_explore": is_exploration,
+        "exploration": is_exploration,
         "basic": {
             "id": task_id,
             "status": opt_status_str,
+            "policy": shown_cfg.get("policy") or "gpu_only",
             "strategy_id": (state.get("options") or {}).get("strategy") or "adaptive_lru",
-            "strategy_name": strategy_display_name(best_cfg.get("policy")),
-            "gpu_policy": best_cfg.get("gpu_policy", "gpu_lru"),
-            "trace_profile": best_cfg.get("trace_profile", "sampling"),
-            "gpu_kv_blocks": best_cfg.get("gpu_kv_blocks"),
-            "cpu_kv_blocks": best_cfg.get("cpu_kv_blocks"),
+            "strategy_name": strategy_display_name(shown_cfg.get("policy")),
+            "gpu_policy": shown_cfg.get("gpu_policy", "gpu_lru"),
+            "concurrency": shown_cfg.get("concurrency", 1),
+            "trace_profile": shown_cfg.get("trace_profile", "sampling"),
+            "gpu_kv_blocks": shown_cfg.get("gpu_kv_blocks"),
+            "cpu_kv_blocks": shown_cfg.get("cpu_kv_blocks"),
             "ttft_p95_ms": display_metrics.get("client_ttft_ms_p95"),
             "e2e_p95_ms": display_metrics.get("client_e2e_ms_p95"),
             "throughput_tok_s": display_metrics.get("successful_output_tokens_per_second"),
+            "throughput_req_s": display_metrics.get("successful_requests_per_second"),
             "final_decision": decision,
         },
         "round_progress": {
@@ -1728,8 +1792,13 @@ def build_optimization_report_view(
         },
         "loop_stages": loop_stages,
         "rounds": display_rounds,
+        "diagnostics": state.get("diagnostics") or [],
+        "unexecuted_actions": state.get("unexecuted_actions") or [],
         "last_window": last_window,
         "best_config": best_cfg,
+        "exploration_config": provisional_cfg if isinstance(provisional_cfg, dict) else None,
+        "exploration_source_run_id": state.get("exploration_source_run_id"),
+        "provisional_config": provisional_cfg if isinstance(provisional_cfg, dict) else None,
         "config_diff": config_diff,
         "metric_changes": metric_changes,
         "urls": {
@@ -1993,7 +2062,7 @@ def load_launch_preset(results_root: Path | str) -> dict[str, Any]:
             "concurrency": 1,
             "warmup": 1,
             "max_tokens": 32,
-            "gpu_kv_blocks": 64,
+            "gpu_kv_blocks": 65,
             "cpu_kv_blocks": 0,
             "trace_profile": "sampling",
             "seed": 0,

@@ -86,63 +86,70 @@ def relay(conn, target_fd, proc, session):
     limit = 1024 * 1024
     next_stats = began
     blocked_since = None
-    while pipe is not None or pending:
-        now = time.monotonic()
-        if stopping is not None and now >= stopping:
-            raise TimeoutError("STOP_TIMEOUT")
-        if stopping is None and now >= lease:
-            raise TimeoutError("HEARTBEAT_TIMEOUT")
-        if now - began >= 86400:
-            raise TimeoutError("SESSION_TIMEOUT")
-        if len(pending) >= limit:
-            blocked_since = blocked_since or now
-            if now - blocked_since > protocol.LEASE_SECONDS:
-                raise TimeoutError("CONSUMER_STALLED")
-        else:
-            blocked_since = None
-        reads = [] if stopping else [conn, target_fd]
-        if pipe is not None and len(pending) < limit:
-            reads.append(pipe)
-        readable, writable, _ = select.select(reads, [conn] if pending else [], [], 0.5)
-        if target_fd in readable:
-            raise RuntimeError("TARGET_EXITED")
-        if conn in readable:
-            chunk = conn.recv(512)
-            if not chunk:
-                raise ConnectionError("CLIENT_DISCONNECTED")
-            commands.extend(chunk)
-            while b"\n" in commands:
-                line, _, commands = commands.partition(b"\n")
-                if line == b"STOP":
-                    stopping = time.monotonic() + protocol.STOP_GRACE
-                    proc.send_signal(signal.SIGINT)
-                    break
-                if line == b"HEARTBEAT":
-                    lease = time.monotonic() + protocol.LEASE_SECONDS
-                elif line != b"STATS":
-                    raise ValueError("INVALID_CONTROL")
-                if now >= next_stats and len(pending) < limit:
-                    next_stats = now + 1
-                    pending.extend(protocol.status_frame("STATS", session=session,
-                        bytes_read=sent_bytes, peak_queue_bytes=peak_queue, elapsed_ms=int((now - began) * 1000)))
-            if len(commands) > 64:
-                raise ValueError("CONTROL_TOO_LONG")
-        if pipe in readable:
-            chunk = os.read(pipe.fileno(), protocol.MAX_FRAME)
-            if chunk:
-                sent_bytes += len(chunk)
-                pending.extend(protocol.frame(b"D", chunk))
-                peak_queue = max(peak_queue, len(pending))
+    partial_written = False
+    try:
+        while pipe is not None or pending:
+            now = time.monotonic()
+            if stopping is not None and now >= stopping:
+                raise TimeoutError("STOP_TIMEOUT")
+            if stopping is None and now >= lease:
+                raise TimeoutError("HEARTBEAT_TIMEOUT")
+            if now - began >= 86400:
+                raise TimeoutError("SESSION_TIMEOUT")
+            if len(pending) >= limit:
+                blocked_since = blocked_since or now
+                if now - blocked_since > protocol.LEASE_SECONDS:
+                    raise TimeoutError("CONSUMER_STALLED")
             else:
-                pipe = None
-                if not stopping:
-                    raise RuntimeError("TRACER_EXITED")
-        if conn in writable:
-            try:
-                written = conn.send(pending)
-                del pending[:written]
-            except BlockingIOError:
-                pass
+                blocked_since = None
+            reads = [] if stopping else [conn, target_fd]
+            if pipe is not None and len(pending) < limit:
+                reads.append(pipe)
+            readable, writable, _ = select.select(reads, [conn] if pending else [], [], 0.5)
+            if target_fd in readable:
+                raise RuntimeError("TARGET_EXITED")
+            if conn in readable:
+                chunk = conn.recv(512)
+                if not chunk:
+                    raise ConnectionError("CLIENT_DISCONNECTED")
+                commands.extend(chunk)
+                while b"\n" in commands:
+                    line, _, commands = commands.partition(b"\n")
+                    if line == b"STOP":
+                        stopping = time.monotonic() + protocol.STOP_GRACE
+                        proc.send_signal(signal.SIGINT)
+                        break
+                    if line == b"HEARTBEAT":
+                        lease = time.monotonic() + protocol.LEASE_SECONDS
+                    elif line != b"STATS":
+                        raise ValueError("INVALID_CONTROL")
+                    if now >= next_stats and len(pending) < limit:
+                        next_stats = now + 1
+                        pending.extend(protocol.status_frame("STATS", session=session,
+                            bytes_read=sent_bytes, peak_queue_bytes=peak_queue, elapsed_ms=int((now - began) * 1000)))
+                if len(commands) > 64:
+                    raise ValueError("CONTROL_TOO_LONG")
+            if pipe in readable:
+                chunk = os.read(pipe.fileno(), protocol.MAX_FRAME)
+                if chunk:
+                    sent_bytes += len(chunk)
+                    pending.extend(protocol.frame(b"D", chunk))
+                    peak_queue = max(peak_queue, len(pending))
+                else:
+                    pipe = None
+                    if not stopping:
+                        raise RuntimeError("TRACER_EXITED")
+            if conn in writable:
+                try:
+                    written = conn.send(pending)
+                    del pending[:written]
+                    partial_written = bool(pending)
+                except BlockingIOError:
+                    pass
+    except (OSError, ValueError, RuntimeError) as exc:
+        if partial_written and pending:
+            exc._unaligned_stream = True
+        raise
     proc.wait(timeout=max(0.1, stopping - time.monotonic()))
     return {"bytes_read": sent_bytes, "peak_queue_bytes": peak_queue,
             "elapsed_ms": int((time.monotonic() - began) * 1000)}
@@ -257,10 +264,15 @@ def serve(conn):
     try:
         dispatch(conn, request, peer, uid)
     except (OSError, ValueError, OverflowError, RuntimeError, subprocess.SubprocessError) as exc:
+        if getattr(exc, "_unaligned_stream", False):
+            return
         detail = " ".join(str(exc).split())[:1600]
         conn.settimeout(2)
-        conn.sendall(protocol.status_frame("ERROR", message=detail) if v2
-                     else f"TRACEKV_ERROR {detail}\n".encode())
+        try:
+            conn.sendall(protocol.status_frame("ERROR", message=detail) if v2
+                         else f"TRACEKV_ERROR {detail}\n".encode())
+        except OSError:
+            pass
 
 
 def dispatch(conn, request, peer, uid):

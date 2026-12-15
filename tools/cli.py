@@ -183,9 +183,14 @@ def _cmd_compare(args) -> int:
         if comp.thread is not None:
             comp.thread.join()
     except KeyboardInterrupt:
-        comp.stop(cid)
+        try:
+            comp.stop(cid)
+        except ValueError:
+            pass
         if comp.thread is not None:
             comp.thread.join(timeout=45)
+            if comp.thread.is_alive():
+                jobs.close(timeout=5)
     folder = comp.resolve(cid)
     record = load_comparison_decision_record(folder)
     data = comp.get(cid)

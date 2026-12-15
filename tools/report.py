@@ -109,20 +109,61 @@ def publish(folder, lines, bars, chart_title="请求延迟（ms）", links=()):
          + "\n".join(content) + "</main></html>")
 
 
+def _fmt_delta(delta, label):
+    if not isinstance(delta, dict):
+        return None
+    parts = []
+    tg = delta.get("ttft_p95_gain_pct")
+    if _is_finite_number(tg):
+        parts.append(f"TTFT P95 改善 {tg:+.2f}%")
+    th = delta.get("throughput_gain_pct")
+    if _is_finite_number(th):
+        parts.append(f"输出吞吐 {th:+.2f}%")
+    rq = delta.get("req_s_gain_pct")
+    if _is_finite_number(rq):
+        parts.append(f"请求吞吐 {rq:+.2f}%")
+    if not parts:
+        return None
+    return f"- 相对{label}：" + "，".join(parts)
+
+
 def optimization_report(folder, state):
+    folder = Path(folder).resolve()
     state = state or {}
     best = state.get("best_config") or {}
+    provisional = state.get("exploration_config") or state.get("provisional_config")
+    is_exploration = bool(
+        state.get("quick_explore") or state.get("exploration")
+        or (state.get("options") or {}).get("quick_explore")
+        or (state.get("options") or {}).get("exploration")
+    )
     lines = ["# TraceKV 自适应优化报告", "", f"- 任务 {state.get('optimization_id', '未知')}",
              f"- 状态 {state.get('status', '未知')}，停止原因 {state.get('stop_reason', '运行中')}",
-             f"- 保留配置 {best.get('gpu_policy', 'gpu_lru')} / {best.get('policy', '未知')}，GPU 块 {best.get('gpu_kv_blocks', '—')}，CPU 块 {best.get('cpu_kv_blocks', '—')}",
-             f"- 接受门槛为每组成对实验首 token P95 改善超过 {state.get('minimum_ttft_gain_pct', '—')}%。"]
+             f"- 正式保留配置 {best.get('gpu_policy', 'gpu_lru')} / {best.get('policy', '未知')}，并发 {best.get('concurrency', 1)}，GPU 块 {best.get('gpu_kv_blocks', '—')}，CPU 块 {best.get('cpu_kv_blocks', '—')}"]
+    if is_exploration:
+        p_cfg = provisional if isinstance(provisional, dict) else best
+        lines += [
+            f"- 快速探索暂优配置 {p_cfg.get('gpu_policy', 'gpu_lru')} / {p_cfg.get('policy', '未知')}，并发 {p_cfg.get('concurrency', 1)}，GPU 块 {p_cfg.get('gpu_kv_blocks', '—')}，CPU 块 {p_cfg.get('cpu_kv_blocks', '—')}（不修改正式最优配置，正式采纳需至少 3 对且每组 ≥ 100 条完整成功请求）",
+            f"- 探索均衡门槛：TTFT P95 降低 ≥ {state.get('minimum_ttft_gain_pct', 5)}% 且吞吐下降 ≤ {state.get('minimum_ttft_gain_pct', 5)}%，或吞吐提升 ≥ {state.get('minimum_ttft_gain_pct', 5)}% 且 TTFT P95 增加 ≤ {state.get('minimum_ttft_gain_pct', 5)}%（边界值计入）。",
+        ]
+    else:
+        lines.append(f"- 接受门槛为每组成对实验首 token P95 改善超过 {state.get('minimum_ttft_gain_pct', '—')}%。")
     if (state.get("options") or {}).get("live"):
         lines += ["- 热切换模式共用已预热的缓存，前一窗口可能影响下一窗口。结果仅适用于本次连续负载。"]
-    last = state.get("last_window") or {}
+    diagnostics = [d for d in (state.get("diagnostics") or []) if isinstance(d, dict)]
+    if diagnostics:
+        lines += ["", "## 诊断驱动动作", ""]
+        for d in diagnostics:
+            note = d.get("note") or d.get("action") or d.get("kind", "—")
+            src = d.get("source_run_id", "—")
+            probe = f" → 诊断运行 {d['probe_run_id']}" if d.get("probe_run_id") else ""
+            lines.append(f"- [{d.get('kind', 'diagnostic')}] 来源 {src}{probe}：{note}")
+    last = state.get("last_window") if isinstance(state.get("last_window"), dict) else {}
     if last:
-        lines.append(f"- 最后窗口 {last.get('source_run_id')} · {last.get('reason')}")
-        for item in last.get("skipped", []):
-            lines.append(f"- 未执行 {item['id']}（{item['skip']}）")
+        lines.append(f"- 最后窗口 {last.get('source_run_id')} · {last.get('reason', '')}")
+        for item in last.get("skipped") or []:
+            if isinstance(item, dict):
+                lines.append(f"- 未执行 {item.get('id', '—')}（{item.get('skip', '—')}）")
     bars = []
     for step in state.get("rounds") or []:
         if not isinstance(step, dict):
@@ -131,9 +172,12 @@ def optimization_report(folder, state):
         reason = str(step.get("candidate_reason") or "")
         has_caveat = reason.endswith(":with_diagnostic_caveat")
         base_reason = reason.removesuffix(":with_diagnostic_caveat")
-        selection = step.get("selection") or {}
-        if selection:
-            reason = selection["reason"]
+        selection = step.get("selection") if isinstance(step.get("selection"), dict) else {}
+        if selection and selection.get("reason"):
+            reason = selection.get("reason", "")
+        elif base_reason == "compare_cpu_contention_lower_concurrency":
+            trig = step.get("diagnostic_trigger") if isinstance(step.get("diagnostic_trigger"), dict) else {}
+            reason = f"诊断触发 CPU 竞争，固定其他参数仅将并发从 {trig.get('from_concurrency', '—')} 降至 {trig.get('to_concurrency', '—')}"
         elif base_reason == "compare_gpu_eviction_at_fixed_capacity":
             base_gpu = (step.get("baseline_config") or {}).get("gpu_policy", "gpu_lru")
             cand_gpu = (step.get("candidate_config") or {}).get("gpu_policy", "gpu_lru")
@@ -150,17 +194,28 @@ def optimization_report(folder, state):
             if gains else ""
         )
         lines += ["", f"## 第 {step.get('round', '—')} 轮", "", f"- 建议来源 {step.get('source_run_id', '—')}"]
+        if step.get("diagnostic_probe_run_id"):
+            lines.append(f"- 压力探测辅助选型 {step['diagnostic_probe_run_id']}（仅用于选候选，对照仍回到原负载验证）")
         if selection:
-            lines.append(f"- 回看 {selection['window_seconds']} 秒，连续采样 {selection['samples']} 次，"
-                         f"试算首选 {(selection.get('preview') or {}).get('id', '无')}，实际对照 {selection['selected']['id']}")
+            sel_id = (selection.get("selected") or {}).get("id", "—") if isinstance(selection.get("selected"), dict) else "—"
+            prev_id = (selection.get("preview") or {}).get("id", "无") if isinstance(selection.get("preview"), dict) else "无"
+            lines.append(f"- 回看 {selection.get('window_seconds', '—')} 秒，连续采样 {selection.get('samples', '—')} 次，"
+                         f"试算首选 {prev_id}，实际对照 {sel_id}")
             if selection.get("cost_warning"):
-                lines.append("- " + selection["cost_warning"])
-            for item in selection["skipped"]:
-                lines.append(f"- 跳过 {item['id']}（{item['skip']}）")
+                lines.append("- " + str(selection["cost_warning"]))
+            for item in selection.get("skipped") or []:
+                if isinstance(item, dict):
+                    lines.append(f"- 跳过 {item.get('id', '—')}（{item.get('skip', '—')}）")
         lines += [f"- 尝试原因 {reason}", "- 配置变更 " + json.dumps(step.get("config_diff", {}), ensure_ascii=False),
-                  f"- 结论 {step.get('outcome', '—')}，依据 {step.get('reason', '等待实验完成')}，遥测置信度 {tc}{gain_str}",
-                  "| 重复 | 角色 | run_id | GPU 算法 | 命中块次 | 淘汰块次 | TTFT P95 ms | 输出吞吐 token/s | 与同组基线输出一致 | SLO 达标吞吐 req/s | 可用主机内存最低 MB |",
-                  "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+                  f"- 结论 {step.get('outcome', '—')}，依据 {step.get('reason', '等待实验完成')}，遥测置信度 {tc}{gain_str}"]
+        for delta_line in (_fmt_delta(step.get("vs_baseline"), "本轮基线"), _fmt_delta(step.get("vs_initial"), "初始配置")):
+            if delta_line:
+                lines.append(delta_line)
+        if step.get("sample_limitation"):
+            lines.append(f"- 样本限制：{step['sample_limitation']}")
+        lines += [
+            "| 重复 | 角色 | run_id | 并发 | GPU 算法 | 命中块次 | 淘汰块次 | TTFT P95 ms | 输出吞吐 token/s | 请求吞吐 req/s | 与同组基线输出一致 | SLO 达标吞吐 req/s | 可用主机内存最低 MB |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
         for pair in step.get("pairs") or []:
             if not isinstance(pair, dict):
                 continue
@@ -170,6 +225,8 @@ def optimization_report(folder, state):
                 run = pair[role]
                 metrics = run.get("request_summary") or {}
                 p95 = metrics.get("client_ttft_ms_p95")
+                tok_s = metrics.get("successful_output_tokens_per_second")
+                req_s = metrics.get("successful_requests_per_second")
                 bars.append((f"轮 {step.get('round', '—')} / 重复 {pair.get('repeat', '—')} / {role}", p95))
                 goodput = (metrics.get("slo") or {}).get("goodput_requests_per_second")
                 match = "—"
@@ -178,14 +235,23 @@ def optimization_report(folder, state):
                     if base.get("output_digest") and run.get("output_digest"):
                         match = "是" if run["output_digest"] == base["output_digest"] else "否"
                 gpu = run.get("gpu_cache") or {}
+                p95_fmt = f"{p95:.2f}" if _is_finite_number(p95) else str(p95)
+                tok_fmt = f"{tok_s:.2f}" if _is_finite_number(tok_s) else str(tok_s)
+                req_fmt = f"{req_s:.2f}" if _is_finite_number(req_s) else str(req_s)
                 lines.append(f"| {pair.get('repeat', '—')} | {role} | {run.get('run_id', '—')} | "
+                             f"{(run.get('config') or {}).get('concurrency', 1)} | "
                              f"{(run.get('config') or {}).get('gpu_policy', 'gpu_lru')} | "
-                             f"{gpu.get('prefix_block_hits', '—')} | {gpu.get('evicted_blocks', '—')} | {p95} | "
-                             f"{metrics.get('successful_output_tokens_per_second')} | {match} | "
+                             f"{gpu.get('prefix_block_hits', '—')} | {gpu.get('evicted_blocks', '—')} | {p95_fmt} | "
+                             f"{tok_fmt} | {req_fmt} | {match} | "
                              f"{goodput} | {run.get('host_available_mb_min', '—')} |")
         if isinstance(step.get("applied"), dict):
             ack = step["applied"]
             lines += ["", f"- 本轮结束时使用 {ack.get('algorithm', '—')}，策略版本 {ack.get('version', '—')}，引擎 PID {ack.get('pid', '—')}。"]
+    unexecuted = [u for u in (state.get("unexecuted_actions") or []) if isinstance(u, dict)]
+    if unexecuted:
+        lines += ["", "## 预算耗尽未执行项", ""]
+        for item in unexecuted:
+            lines.append("- " + json.dumps(item, ensure_ascii=False))
     links = []
     for run in state.get("runs") or []:
         name = run.get("run_id") if isinstance(run, dict) else None

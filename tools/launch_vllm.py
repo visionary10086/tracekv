@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import signal
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -139,8 +140,15 @@ def main():
     if freeze.returncode:
         (args.out / "requirements_error.txt").write_text(freeze.stderr, encoding="utf-8")
     print(f"Starting foreground server on {host}; logs:", args.out / "server.log", flush=True)
-    with (args.out / "server.log").open("w", encoding="utf-8") as log:
-        result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, env=env)
+    # Catch SIGTERM in Python (resets to SIG_DFL in child across exec) so this wrapper
+    # stays alive while vLLM tears down in the same process group and server_identity remains valid.
+    prev_term = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, lambda _signum, _frame: None)
+    try:
+        with (args.out / "server.log").open("w", encoding="utf-8") as log:
+            result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, env=env)
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
     return result.returncode
 
 

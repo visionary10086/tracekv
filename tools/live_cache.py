@@ -78,6 +78,7 @@ def _worker(pipe, socket_dir=None):
         tmp = str(socket_dir)
         Path(tmp).mkdir(mode=0o700, parents=True, exist_ok=True)
     live = {"socket": str(Path(tmp) / "policy.sock"), "server": None}
+    pending_error = None
     try:
         while True:
             out = pipe.recv()
@@ -101,10 +102,7 @@ def _worker(pipe, socket_dir=None):
     except (EOFError, SystemExit, KeyboardInterrupt):
         return
     except Exception as exc:
-        try:
-            pipe.send((None, str(exc)))
-        except (OSError, BrokenPipeError, EOFError):
-            pass
+        pending_error = str(exc)
     finally:
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, signal.SIG_IGN)
@@ -118,6 +116,11 @@ def _worker(pipe, socket_dir=None):
                         lease.release()
                     except Exception:
                         pass
+            if pending_error is not None:
+                try:
+                    pipe.send((None, pending_error))
+                except (OSError, BrokenPipeError, EOFError):
+                    pass
             try:
                 pipe.close()
             except Exception:
@@ -261,7 +264,7 @@ class LiveSession:
                 self._cleanup_resources()
             raise
 
-    def close(self, *, force=False, timeout=25, term_timeout=10):
+    def close(self, *, force=False, timeout=25, term_timeout=22):
         lock = getattr(self, "_lock", None)
         with (lock if lock is not None else nullcontext()):
             if not getattr(self, "_pipe_closed", False):

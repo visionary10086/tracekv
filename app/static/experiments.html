@@ -120,7 +120,7 @@
                 </label>
                 <label class="field-group">
                   <span class="field-label">GPU KV Blocks</span>
-                  <input id="gpu-kv-blocks" class="glass-input num" type="number" value="64" min="1" max="100000">
+                  <input id="gpu-kv-blocks" class="glass-input num" type="number" value="65" min="1" max="100000">
                   <span id="qwen3-block-warning" class="field-help" role="status" hidden></span>
                 </label>
                 <label class="field-group">
@@ -285,9 +285,16 @@
               <input id="batch-cpu-blocks" class="glass-input num" type="number" value="72" min="1" max="100000">
             </label>
             <div id="opt-options-row" hidden>
+              <label class="field-group span-2" id="opt-quick-explore-row">
+                <span class="field-label">快速探索模式 (quick_explore)</span>
+                <span class="inline-check">
+                  <input id="opt-exploration" type="checkbox">
+                  <span>启用短实验快速探索（每轮 1 对对照，按 5% 均衡条件更新暂优配置，不改正式最优）</span>
+                </span>
+              </label>
               <label class="field-group">
                 <span class="field-label">每轮配对次数</span>
-                <input id="opt-repetitions" class="glass-input num" type="number" value="3" min="3" max="10">
+                <input id="opt-repetitions" class="glass-input num" type="number" value="3" min="1" max="10">
               </label>
               <label class="field-group">
                 <span class="field-label">闭环最大轮次 (max_rounds)</span>

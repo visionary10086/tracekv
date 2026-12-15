@@ -467,6 +467,9 @@ def stream_batches_from_jsonl(
         ts = event.get("timestamp_ns")
         if not isinstance(ts, int) or isinstance(ts, bool) or ts < window_start_ns or ts >= window_end_ns:
             continue
+        # Out-of-order multi-core event older than already-flushed sub-window: skip cleanly instead of crashing.
+        if ts < cur_start:
+            continue
         if len(current_chunk) >= MAX_EVENTS_PER_BATCH:
             chunk_max = max(ev["timestamp_ns"] for ev in current_chunk)
             if ts > chunk_max:

@@ -76,8 +76,8 @@ tracepoint:sched:sched_switch
         return;
     }
 
-    /* --- Record switch-in for target thread --- */
-    if ((TARGET_TGID == 0 && TARGET_TID == 0) || args.next_pid == TARGET_TID) {
+    /* --- Record switch-in for target thread (when filtering by TGID, track all threads and filter on switch-out) --- */
+    if (TARGET_TID == 0 || args.next_pid == TARGET_TID) {
         if (args.next_pid != 0) {
             @on_cpu_start[args.next_pid] = nsecs(monotonic);
         }

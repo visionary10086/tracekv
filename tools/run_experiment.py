@@ -3,6 +3,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from datetime import datetime, timezone
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -600,7 +601,7 @@ def execute(out, cfg, live=None):
             try:
                 get_resource(base + "/health", 1)
                 break
-            except OSError:
+            except (OSError, http.client.HTTPException):
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Inference server startup timed out")
                 stop.wait(1)
@@ -667,23 +668,27 @@ def execute(out, cfg, live=None):
                     count["last_sample_utc"] = value["timestamp"]
                 elif state["status"] == "failed":
                     count["failed_sample_count"] += 1
-                manifest["sources"][source] = dict(state, **count)
+                with manifest_lock:
+                    manifest["sources"][source] = dict(state, **count)
 
+        manifest_lock = threading.Lock()
         if sampling_enabled:
             sample()  # counter baseline before the formal measurement
         gpu_start = None if gguf else read_counters(trace_dir)
-        manifest["measurement_started_at_utc"] = utc_now()
-        measurement_start = time.monotonic()
-        manifest["measurement_start_ns"] = time.monotonic_ns()
-        manifest["phase"] = "measuring"
-        write_json(out / "manifest.json", manifest)
+        with manifest_lock:
+            manifest["measurement_started_at_utc"] = utc_now()
+            measurement_start = time.monotonic()
+            manifest["measurement_start_ns"] = time.monotonic_ns()
+            manifest["phase"] = "measuring"
+            write_json(out / "manifest.json", dict(manifest))
 
         def sampling():
             while not sampler_stop.wait(cfg["sample_interval_ms"] / 1000):
                 try:
                     sample()
                 except Exception as exc:
-                    manifest["sampling_error"] = str(exc)
+                    with manifest_lock:
+                        manifest["sampling_error"] = str(exc)
 
         if sampling_enabled:
             sample()
@@ -720,12 +725,13 @@ def execute(out, cfg, live=None):
                     record = future.result()
                     records.append(record)
                     append_json(out / "requests.jsonl", record)
-                manifest["recorded_requests"] = len(records)
-                if done or time.monotonic() >= next_progress:
-                    if collector is not None:
-                        manifest["sources"]["sched"] = collector.state()
-                    write_json(out / "manifest.json", manifest)
-                    next_progress = time.monotonic() + 1
+                with manifest_lock:
+                    manifest["recorded_requests"] = len(records)
+                    if done or time.monotonic() >= next_progress:
+                        if collector is not None:
+                            manifest["sources"]["sched"] = collector.state()
+                        write_json(out / "manifest.json", dict(manifest))
+                        next_progress = time.monotonic() + 1
         finally:
             if stop.is_set() or pending:
                 stop_server(server)

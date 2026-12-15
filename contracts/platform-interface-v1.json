@@ -1714,7 +1714,7 @@
         "repetitions": {
           "default": 3,
           "maximum": 10,
-          "minimum": 3,
+          "minimum": 1,
           "title": "Repetitions",
           "type": "integer"
         },
@@ -1794,6 +1794,18 @@
           "default": true,
           "title": "Explore Candidates",
           "type": "boolean"
+        },
+        "quick_explore": {
+          "default": false,
+          "title": "Quick Explore",
+          "type": "boolean"
+        },
+        "window_seconds": {
+          "default": 60,
+          "maximum": 3600,
+          "minimum": 1,
+          "title": "Window Seconds",
+          "type": "integer"
         }
       },
       "title": "Options",

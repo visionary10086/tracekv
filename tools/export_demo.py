@@ -17,16 +17,20 @@ def read(folder, name):
 def member(folder):
     manifest = read(folder, "manifest.json")
     cfg = manifest["config"]
-    digest, count = output_digest(folder / "requests.jsonl")
+    digest_info = output_digest(folder / "requests.jsonl")
+    if digest_info is None:
+        raise ValueError(f"缺少有效请求输出摘要 {folder.name}")
+    digest, count = digest_info
     keys = ("git_commit", "git_worktree_dirty", "model_weights_digest", "config.json_sha256",
             "tokenizer_config.json_sha256", "workload_sha256")
     metrics = read(folder, "analysis.json")["kv_monitoring"]["metrics"]
+    expected_cpu = {"cpu_lru": 72, "gpu_only": 0}.get(cfg.get("policy"))
     if (manifest["status"] != "completed" or manifest["run_id"] != folder.name
             or Path(cfg["model_path"]).name != "Qwen3-8B-AWQ"
             or Path(cfg["workload_path"]).name != "kv-reuse-pressure.jsonl"
             or (cfg["requests"], cfg["max_tokens"], cfg["concurrency"], cfg["gpu_kv_blocks"],
                 cfg["max_model_len"], cfg["gpu_policy"]) != (100, 4, 1, 33, 512, "gpu_lru")
-            or cfg["cpu_kv_blocks"] != {"cpu_lru": 72, "gpu_only": 0}[cfg["policy"]]):
+            or expected_cpu is None or cfg["cpu_kv_blocks"] != expected_cpu):
         raise ValueError(f"实验条件不匹配 {folder.name}")
     return dict(run_id=folder.name, identities={k: manifest[k] for k in keys}, config=cfg,
                 request_summary=read(folder, "request_summary.json"), output_digest=digest,

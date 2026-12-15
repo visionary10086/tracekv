@@ -3,6 +3,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -100,7 +101,7 @@ def request_one(base_url, model, item, index, max_tokens, timeout, seed=0, *, di
             result["success"] = True
     except urllib.error.HTTPError as exc:
         result["error"] = f"HTTP {exc.code} {exc.reason}"
-    except (OSError, ValueError, urllib.error.URLError) as exc:
+    except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException) as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"
     result["e2e_ms"] = (time.perf_counter() - start) * 1000
     result["finished_at_utc"] = stamp()

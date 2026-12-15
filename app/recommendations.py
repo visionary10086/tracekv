@@ -71,7 +71,12 @@ def assess(out,manifest,summary):
         baseline=json.loads((source/"request_summary.json").read_text())
         keys=("model_path","workload_path","requests","warmup","concurrency","max_tokens","seed","gpu_kv_blocks","trace_profile","slo_ttft_ms","slo_e2e_ms","slo_tpot_ms")
         same=all(manifest["config"].get(k)==old_manifest["config"].get(k) for k in keys)
-        same &= manifest["config"].get("gpu_policy", "gpu_lru") == old_manifest["config"].get("gpu_policy", "gpu_lru")
+        patch = (record.get("advice") or {}).get("config_patch") or {}
+        expected_gpu_policy = patch.get("gpu_policy", old_manifest["config"].get("gpu_policy", "gpu_lru"))
+        same &= manifest["config"].get("gpu_policy", "gpu_lru") == expected_gpu_policy
+        if "gpu_policy" in patch and "policy" not in patch:
+            same &= manifest["config"].get("policy") == old_manifest["config"].get("policy")
+            same &= manifest["config"].get("cpu_kv_blocks") == old_manifest["config"].get("cpu_kv_blocks")
         identity_keys=("model_weights_digest","workload_sha256","config.json_sha256","tokenizer_config.json_sha256","git_commit")
         result["identity_checks"]={k:bool(manifest.get(k)) and manifest.get(k)==old_manifest.get(k) for k in identity_keys}
         if manifest["config"].get("trace_profile") == "ebpf":

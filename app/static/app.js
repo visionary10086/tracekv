@@ -2005,13 +2005,13 @@
       const y = clientY - rect.top;
       let bestIdx = -1;
       let bestDist = Infinity;
-      state.trendPoints.forEach((p) => {
+      state.trendPoints.forEach((p, arrIdx) => {
         const dx = Math.abs(p.x - x);
         const dy = Math.abs(p.y - y) * 0.35;
         const d = dx + dy;
         if (dx <= 52 && d < bestDist) {
           bestDist = d;
-          bestIdx = p.idx;
+          bestIdx = arrIdx;
         }
       });
       return { bestIdx, rect };
@@ -2055,7 +2055,7 @@
       if (!target) return;
       state.trendSelectedRunId = target.item.run_id;
       drawTrendChart(state.trendData);
-      const prevRunId = target.idx > 0 ? state.trendPoints[target.idx - 1].item.run_id : "";
+      const prevRunId = bestIdx > 0 ? state.trendPoints[bestIdx - 1].item.run_id : "";
       openRunDetailDrawer(qs("#trend-detail-drawer"), target.item.run_id, target.item, prevRunId);
     });
   }
@@ -2378,6 +2378,13 @@
           setKpiWithUnit("#kpi-kv", m.gpuMemPct, 1, "%");
           setText("#kpi-kv-sub", `GPU 显存使用率 · 核心 ${fmtNum(m.gpuUtilPct, 0, "%")}`);
         }
+      } else {
+        setText("#kpi-cpu", "--");
+        setText("#kpi-cpu-sub", "暂无采样数据");
+        setText("#kpi-mem", "--");
+        setText("#kpi-mem-sub", "暂无采样数据");
+        setText("#kpi-kv", "--");
+        setText("#kpi-kv-sub", "暂无 KV / 显存采样");
       }
 
       const selectedRun = state.runs.find((r) => r.run_id === ctxRunId);
@@ -2511,7 +2518,7 @@
     const req = beginAbortableRequest("timeline");
     try {
       const qsCursor = state.timelineCursor != null ? `&cursor=${encodeURIComponent(state.timelineCursor)}` : "";
-      const data = await apiJson(`/api/v1/runs/${encodeURIComponent(targetId)}/timeline?limit=60${qsCursor}`, {
+      const data = await apiJson(`/api/v1/runs/${encodeURIComponent(targetId)}/timeline?limit=30${qsCursor}`, {
         signal: req.signal,
       });
       if (req.isStale()) return;
@@ -2530,14 +2537,20 @@
           )
         );
       }
-      if (qs("#timeline-prev-btn")) {
-        qs("#timeline-prev-btn").onclick = () => {
+      const prevBtn = qs("#timeline-prev-btn");
+      if (prevBtn) {
+        prevBtn.disabled = data.previous_cursor == null;
+        prevBtn.onclick = () => {
+          if (data.previous_cursor == null) return;
           state.timelineCursor = data.previous_cursor;
           refreshHomeTimeline();
         };
       }
-      if (qs("#timeline-next-btn")) {
-        qs("#timeline-next-btn").onclick = () => {
+      const nextBtn = qs("#timeline-next-btn");
+      if (nextBtn) {
+        nextBtn.disabled = data.next_cursor == null;
+        nextBtn.onclick = () => {
+          if (data.next_cursor == null) return;
           state.timelineCursor = data.next_cursor;
           refreshHomeTimeline();
         };
@@ -2640,6 +2653,7 @@
     });
 
     qs("#run-context")?.addEventListener("change", () => {
+      state.timelineCursor = null;
       refreshMonitorTick();
       refreshHomeTimeline();
     });
@@ -2863,14 +2877,48 @@
     const diffBox = qs("#rpt-diff-box");
     if (diffBox) {
       const changed = (rv.config_diff || []).filter((d) => d.changed);
-      diffBox.replaceChildren(
-        el("div", { class: "field-label mb-2", text: "参数变更与收益摘要" }),
-        changed.length
-          ? el("div", { class: "flex-wrap gap-sm" }, changed.map((d) =>
-              el("span", { class: "pill", text: `${d.label || d.field}: ${fmtCompactVal(d.baseline)} → ${fmtCompactVal(d.current)}` })
-            ))
-          : el("span", { class: "section-sub", text: rv.kind === "optimization" ? `当前最佳配置：${cacheLabel(basic)} (GPU ${basic.gpu_kv_blocks ?? "-"} / CPU ${basic.cpu_kv_blocks ?? "-"})` : "与对照基线参数配置完全一致。" })
-      );
+      const children = [el("div", { class: "field-label mb-2", text: "参数变更与收益摘要" })];
+      if (changed.length) {
+        children.push(
+          el("div", { class: "flex-wrap gap-sm" }, changed.map((d) =>
+            el("span", { class: "pill", text: `${d.label || d.field}: ${fmtCompactVal(d.baseline)} → ${fmtCompactVal(d.current)}` })
+          ))
+        );
+      } else {
+        const cfgPrefix = rv.kind === "optimization" && rv.exploration ? "当前探索暂优配置" : "当前最佳配置";
+        children.push(
+          el("span", { class: "section-sub", text: rv.kind === "optimization" ? `${cfgPrefix}：${cacheLabel(basic)} (并发 ${basic.concurrency ?? 1} · GPU ${basic.gpu_kv_blocks ?? "-"} / CPU ${basic.cpu_kv_blocks ?? "-"})` : "与对照基线参数配置完全一致。" })
+        );
+      }
+      if (rv.kind === "optimization" && Array.isArray(rv.rounds) && rv.rounds.length) {
+        const lr = rv.rounds[rv.rounds.length - 1];
+        const deltaPills = [];
+        const fmtPct = (v) => (typeof v === "number" && Number.isFinite(v) ? `${v >= 0 ? "+" : ""}${v.toFixed(2)}%` : null);
+        if (lr.vs_baseline) {
+          const t = fmtPct(lr.vs_baseline.ttft_p95_gain_pct);
+          const th = fmtPct(lr.vs_baseline.throughput_gain_pct);
+          if (t || th) deltaPills.push(`相对本轮基线：TTFT ${t ?? "--"} · 吞吐 ${th ?? "--"}`);
+        }
+        if (lr.vs_initial) {
+          const t = fmtPct(lr.vs_initial.ttft_p95_gain_pct);
+          const th = fmtPct(lr.vs_initial.throughput_gain_pct);
+          if (t || th) deltaPills.push(`相对初始配置：TTFT ${t ?? "--"} · 吞吐 ${th ?? "--"}`);
+        }
+        if (deltaPills.length) {
+          children.push(el("div", { class: "flex-wrap gap-sm mt-2" }, deltaPills.map((txt) => el("span", { class: "pill", text: txt }))));
+        }
+        if (lr.sample_limitation) {
+          children.push(el("div", { class: "section-sub mt-2", text: lr.sample_limitation }));
+        }
+      }
+      if (rv.kind === "optimization" && Array.isArray(rv.diagnostics) && rv.diagnostics.length) {
+        children.push(
+          el("div", { class: "flex-wrap gap-sm mt-2" }, rv.diagnostics.slice(-3).map((d) =>
+            el("span", { class: "pill", text: `诊断动作：${d.note || d.action || d.kind}` })
+          ))
+        );
+      }
+      diffBox.replaceChildren(...children);
     }
 
     renderLoopStages(rv.loop_stages || {}, {
@@ -2972,6 +3020,16 @@
 
     bindLoopInteractions(() => state.selectedRunId || state.runs[0]?.run_id || "");
 
+    const safeLoadReportView = async (kind, id) => {
+      try {
+        await loadSelectedReportView(kind, id);
+      } catch (err) {
+        if (isAbortError(err)) return;
+        setText("#rpt-subtitle", `加载报告失败：${err.message || err}`);
+        setText("#rpt-markdown-body", `无法加载 ${kind} 报告 (${id})：${err.message || err}`);
+      }
+    };
+
     qsa("#report-kind-switcher .seg-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const kind = btn.dataset.reportKind || "run";
@@ -2981,14 +3039,14 @@
           if (cid) {
             compSelect.value = cid;
             state.selectedComparisonId = cid;
-            await loadSelectedReportView("comparison", cid);
+            await safeLoadReportView("comparison", cid);
           }
         } else if (kind === "optimization" && optSelect) {
           const oid = optSelect.value || state.optimizations[0]?.optimization_id || "";
           if (oid) {
             optSelect.value = oid;
             state.selectedOptimizationId = oid;
-            await loadSelectedReportView("optimization", oid);
+            await safeLoadReportView("optimization", oid);
           }
         } else if (kind === "run" && runSelect) {
           const rid = runSelect.value || state.runs[0]?.run_id || "";
@@ -2997,10 +3055,37 @@
             state.selectedRunId = rid;
             state.trendSelectedRunId = rid;
             drawTrendChart(state.trendData);
-            await loadSelectedReportView("run", rid);
+            await safeLoadReportView("run", rid);
           }
         }
       });
+    });
+
+    runSelect?.addEventListener("change", async () => {
+      if (!runSelect.value) return;
+      state.selectedRunId = runSelect.value;
+      state.trendSelectedRunId = runSelect.value;
+      drawTrendChart(state.trendData);
+      await safeLoadReportView("run", runSelect.value);
+    });
+
+    compSelect?.addEventListener("change", async () => {
+      if (!compSelect.value) return;
+      state.selectedComparisonId = compSelect.value;
+      await safeLoadReportView("comparison", compSelect.value);
+    });
+
+    optSelect?.addEventListener("change", async () => {
+      if (!optSelect.value) return;
+      state.selectedOptimizationId = optSelect.value;
+      await safeLoadReportView("optimization", optSelect.value);
+    });
+
+    qs("#trend-comparability-group")?.addEventListener("change", loadTrendSection);
+    qs("#trend-limit")?.addEventListener("change", loadTrendSection);
+    qs("#trend-group-by")?.addEventListener("change", loadTrendSection);
+    window.addEventListener("resize", () => {
+      if (state.trendData) drawTrendChart(state.trendData);
     });
 
     if (qOpt && optSelect) {
@@ -3010,12 +3095,12 @@
       }
       optSelect.value = qOpt;
       state.selectedOptimizationId = qOpt;
-      await loadSelectedReportView("optimization", qOpt);
+      await safeLoadReportView("optimization", qOpt);
     } else if (qComp && compSelect) {
       switchReportKind("comparison");
       compSelect.value = qComp;
       state.selectedComparisonId = qComp;
-      await loadSelectedReportView("comparison", qComp);
+      await safeLoadReportView("comparison", qComp);
     } else {
       switchReportKind("run");
       const initialRun = qRun || state.runs[0]?.run_id || "";
@@ -3023,38 +3108,11 @@
         runSelect.value = initialRun;
         state.selectedRunId = initialRun;
         state.trendSelectedRunId = initialRun;
-        await loadSelectedReportView("run", initialRun);
+        await safeLoadReportView("run", initialRun);
       }
     }
 
     await loadTrendSection();
-
-    runSelect?.addEventListener("change", async () => {
-      if (!runSelect.value) return;
-      state.selectedRunId = runSelect.value;
-      state.trendSelectedRunId = runSelect.value;
-      drawTrendChart(state.trendData);
-      await loadSelectedReportView("run", runSelect.value);
-    });
-
-    compSelect?.addEventListener("change", async () => {
-      if (!compSelect.value) return;
-      state.selectedComparisonId = compSelect.value;
-      await loadSelectedReportView("comparison", compSelect.value);
-    });
-
-    optSelect?.addEventListener("change", async () => {
-      if (!optSelect.value) return;
-      state.selectedOptimizationId = optSelect.value;
-      await loadSelectedReportView("optimization", optSelect.value);
-    });
-
-    qs("#trend-comparability-group")?.addEventListener("change", loadTrendSection);
-    qs("#trend-limit")?.addEventListener("change", loadTrendSection);
-    qs("#trend-group-by")?.addEventListener("change", loadTrendSection);
-    window.addEventListener("resize", () => {
-      if (state.trendData) drawTrendChart(state.trendData);
-    });
   }
 
   // ---------- Runs Archive Page ----------
@@ -3216,7 +3274,7 @@
       const btn = qs("#reanalyze-button");
       if (btn) btn.disabled = true;
       try {
-        await apiJson(`/api/v1/runs/${encodeURIComponent(state.selectedRunId)}/analyze`, { method: "POST", body: "{}" });
+        await apiJson(`/api/v1/runs/${encodeURIComponent(state.selectedRunId)}/analyze`, { method: "POST" });
         await selectRunArchive(state.selectedRunId);
       } catch (err) {
         setText("#detail-sub", `重新诊断失败：${err.message}`);
@@ -3312,12 +3370,14 @@
       .split(",")
       .map((s) => Number(s.trim()))
       .filter((n) => Number.isFinite(n) && n >= 1);
+    const quickExplore = Boolean(qs("#opt-exploration")?.checked) && mode !== "live_multi" && mode !== "adaptive_lru";
     return {
       max_rounds: Number(qs("#opt-max-rounds")?.value || 3),
-      repetitions: Number(qs("#opt-repetitions").value || 3),
+      repetitions: quickExplore ? 1 : Number(qs("#opt-repetitions").value || 3),
       budgets: budgets.length ? budgets : [72, 96],
       threshold: Number(qs("#opt-threshold")?.value ?? 5),
       live: mode === "live_multi",
+      quick_explore: quickExplore,
       strategy: mode === "adaptive_lru" ? mode : "adaptive_multi",
       ...search,
     };
@@ -3328,8 +3388,13 @@
     if (activeMode === "long_auto_loop") {
       const maxRounds = Math.max(1, Number(qs("#opt-max-rounds")?.value || 3));
       const threshold = Number(qs("#opt-threshold")?.value || 5);
-      const windowHint = qs("#opt-strategy")?.value === "adaptive_lru" ? "" : `每轮回看 ${qs("#opt-window").value} 秒，按监测结果选型。`;
-      setText("#batch-result", `${windowHint}最多 ${maxRounds} 轮，各组首 token P95 改善均超过 ${threshold}% 且通过校验才采纳。`);
+      const optStrat = qs("#opt-strategy")?.value || "adaptive_multi";
+      const quickExplore = Boolean(qs("#opt-exploration")?.checked) && optStrat !== "live_multi" && optStrat !== "adaptive_lru";
+      const windowHint = optStrat === "adaptive_lru" ? "" : `每轮回看 ${qs("#opt-window").value} 秒，按监测结果选型。`;
+      const ruleText = quickExplore
+        ? `快速探索模式：每轮 1 对、最多 ${maxRounds} 轮，按 ≥${threshold}% 均衡条件更新暂优配置，正式采纳另行验证。`
+        : `最多 ${maxRounds} 轮，各组首 token P95 改善均超过 ${threshold}% 且通过校验才采纳。`;
+      setText("#batch-result", `${windowHint}${ruleText}`);
     } else if (activeMode === "fixed_comparison") {
       const policies = (qs("#batch-policies")?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
       const traces = (qs("#batch-traces")?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -3494,7 +3559,11 @@
     if (preset.optimization_options) {
       setVal("#opt-window", opt.window_seconds ?? 60);
       setVal("#advice-window", opt.window_seconds ?? 60);
-      setVal("#opt-repetitions", opt.repetitions ?? Math.max(3, cc.repetitions ?? 3));
+      const expEl = qs("#opt-exploration");
+      const reqCount = Number(cfg.requests ?? qs("#requests")?.value ?? 100);
+      const isQuick = opt.quick_explore ?? opt.exploration ?? (reqCount < 100 && !opt.live && (opt.strategy || "adaptive_multi") === "adaptive_multi");
+      if (expEl) expEl.checked = Boolean(isQuick);
+      setVal("#opt-repetitions", isQuick ? 1 : (opt.repetitions ?? Math.max(3, cc.repetitions ?? 3)));
       qs("#cpu-candidates").value = (opt.policies || []).join(",");
     }
     if (opt.max_rounds != null) setVal("#opt-max-rounds", opt.max_rounds);
@@ -3762,7 +3831,33 @@
     };
     syncGpuSearch();
     syncBatchSummary();
+    const syncQuickExploreDefault = () => {
+      const expEl = qs("#opt-exploration");
+      const repEl = qs("#opt-repetitions");
+      const optStrat = qs("#opt-strategy")?.value || "adaptive_multi";
+      const row = qs("#opt-quick-explore-row");
+      const allowed = optStrat !== "live_multi" && optStrat !== "adaptive_lru";
+      if (row) row.hidden = !allowed;
+      if (!allowed && expEl) expEl.checked = false;
+      const reqVal = Number(qs("#requests")?.value || 0);
+      if (allowed && expEl && reqVal > 0 && reqVal < 100 && !expEl.dataset.userToggled) {
+        expEl.checked = true;
+      }
+      const exp = Boolean(expEl?.checked) && allowed;
+      if (repEl) {
+        repEl.min = exp ? "1" : "3";
+        if (exp) repEl.value = "1";
+        else if (Number(repEl.value) < 3) repEl.value = "3";
+      }
+      syncBatchSummary();
+    };
+    qs("#opt-exploration")?.addEventListener("change", (ev) => {
+      ev.currentTarget.dataset.userToggled = "1";
+      syncQuickExploreDefault();
+    });
+    qs("#requests")?.addEventListener("change", syncQuickExploreDefault);
     qs("#opt-strategy")?.addEventListener("change", () => {
+      syncQuickExploreDefault();
       syncGpuSearch();
       const rounds = qs("#opt-max-rounds");
       if (qs("#opt-strategy")?.value === "adaptive_multi" && rounds && rounds.value === "3") rounds.value = "6";
@@ -3837,7 +3932,7 @@
           gpu_policy: "gpu_lru",
           trace_profile: "ebpf",
           ebpf: { probe_set: "light" },
-          gpu_kv_blocks: 64,
+          gpu_kv_blocks: 65,
           cpu_kv_blocks: 0,
           requests: 10,
           concurrency: 1,
@@ -3871,11 +3966,21 @@
       }
     });
 
+    let trackTimer = null;
+    let trackErrors = 0;
+    window.addEventListener("pagehide", () => {
+      if (trackTimer !== null) {
+        window.clearTimeout(trackTimer);
+        trackTimer = null;
+      }
+    });
+
     async function trackRun(id) {
       if (id !== activeRunId) return;
       try {
         const { manifest } = await apiJson("/api/v1/runs/" + encodeURIComponent(id));
         if (id !== activeRunId) return;
+        trackErrors = 0;
         if (manifest.status !== "running") {
           activeRunId = null;
           qs("#stop-button").disabled = true;
@@ -3892,9 +3997,14 @@
             : runPhaseLabel(manifest.phase, "正在准备模型和负载");
         setText("#status-line", progress + " · " + id);
       } catch {
+        trackErrors += 1;
+        if (trackErrors >= 10) {
+          setText("#status-line", "多次获取进度失败，已停止自动轮询，请刷新或查看运行记录。");
+          return;
+        }
         setText("#status-line", "暂时无法获取进度，正在重试…");
       }
-      window.setTimeout(() => trackRun(id), 2000);
+      trackTimer = window.setTimeout(() => trackRun(id), 2000);
     }
 
     const launchBatchOrOptimization = async () => {

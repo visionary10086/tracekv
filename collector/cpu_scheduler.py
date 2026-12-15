@@ -1435,7 +1435,11 @@ def run_collector(
     stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
     stderr_thread.start()
 
+    done_event = threading.Event()
+
     def _send_sigint():
+        if proc.poll() is not None:
+            return
         try:
             os.killpg(proc.pid, signal.SIGINT)
         except (ProcessLookupError, PermissionError):
@@ -1446,16 +1450,25 @@ def run_collector(
     if duration_seconds is not None or stop_event is not None:
         def _stopper():
             if duration_seconds is not None and stop_event is not None:
-                stop_event.wait(timeout=duration_seconds)
+                deadline = time.monotonic() + float(duration_seconds)
+                while not done_event.is_set() and not stop_event.is_set():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    stop_event.wait(timeout=min(0.1, remaining))
             elif duration_seconds is not None:
-                time.sleep(duration_seconds)
+                done_event.wait(timeout=duration_seconds)
             elif stop_event is not None:
-                stop_event.wait()
+                while not done_event.is_set() and not stop_event.is_set():
+                    stop_event.wait(timeout=0.1)
 
+            if done_event.is_set() or proc.poll() is not None:
+                return
             _send_sigint()
 
             # Escalation safety: if process has not terminated after 10s grace, SIGKILL
-            time.sleep(10.0)
+            if done_event.wait(timeout=10.0):
+                return
             if proc.poll() is None:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -1543,6 +1556,16 @@ def run_collector(
         proc.wait(timeout=5)
         result.bpftrace_exit_code = proc.returncode
     finally:
+        done_event.set()
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
         if output_file is not None:
             output_file.close()
         if proc.stdout and not proc.stdout.closed:

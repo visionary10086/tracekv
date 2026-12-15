@@ -113,7 +113,7 @@ def choose(current, evidence, thresholds, budget):
         if not headroom:
             return result("INSUFFICIENT_DATA", "主机可用内存证据或余量不足，暂停新增对照。")
         if reuse.get("status") == "ranked":
-            for name in ("cpu_lfu", "cpu_lru2", "cpu_clock", "cpu_sieve", "cpu_fifo", "cpu_lru"):
+            for name in ("cpu_lfu", "cpu_lru2", "cpu_clock", "cpu_sieve", "cpu_fifo", "cpu_lru", "cpu_random"):
                 reason = reuse["preferred"].get(name)
                 if reason:
                     offer(name, reason, REUSE_REASONS[reason])

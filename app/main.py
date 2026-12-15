@@ -4,6 +4,8 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import threading
+import time
 
 from fastapi import FastAPI, HTTPException, Request, Query
 from fastapi.responses import HTMLResponse, FileResponse, RedirectResponse, StreamingResponse, Response
@@ -29,6 +31,8 @@ jobs = Jobs(results_root())
 comparisons = Comparisons(jobs)
 active_optimizer = None
 _analyzing = set()
+_shutting_down = threading.Event()
+SSE_MAX_DURATION_S = 60.0
 # Keep background host sampling out of every managed run, comparison, or optimization.
 from app.runtime import port_busy
 
@@ -40,7 +44,7 @@ def _monitor_should_pause():
         return True
     if active_optimizer is not None and active_optimizer.thread is not None and active_optimizer.thread.is_alive():
         return True
-    return port_busy(8000)
+    return port_busy("managed-gpu") or port_busy(8000)
 
 
 monitor.paused_when = _monitor_should_pause
@@ -48,22 +52,27 @@ monitor.paused_when = _monitor_should_pause
 
 @asynccontextmanager
 async def lifespan(app):
+    _shutting_down.clear()
     monitor.start()
     try:
         yield
     finally:
-        if active_optimizer is not None:
-            if hasattr(active_optimizer, "close"):
-                active_optimizer.close(timeout=10)
-            elif active_optimizer.thread and active_optimizer.thread.is_alive():
-                try:
-                    control(jobs.root, active_optimizer.path.parent.name, "pause")
-                except RuntimeError:
-                    pass
-                active_optimizer.thread.join(timeout=10)
-        comparisons.close()
-        jobs.close()
-        monitor.close()
+        _shutting_down.set()
+        try:
+            if active_optimizer is not None:
+                if hasattr(active_optimizer, "close"):
+                    active_optimizer.close(timeout=10)
+                elif active_optimizer.thread and active_optimizer.thread.is_alive():
+                    try:
+                        control(jobs.root, active_optimizer.path.parent.name, "pause")
+                    except RuntimeError:
+                        pass
+                    active_optimizer.thread.join(timeout=10)
+            comparisons.close()
+            jobs.close()
+            monitor.close()
+        finally:
+            _shutting_down.clear()
 
 
 app = FastAPI(title="TraceKV Linux Monitor", version="0.3", lifespan=lifespan, docs_url=None, redoc_url=None)
@@ -428,13 +437,16 @@ async def stream_events(
 
     async def event_gen():
         sent = 0
-        while True:
+        deadline = time.monotonic() + SSE_MAX_DURATION_S if max_events is None else None
+        while not (max_events is None and _shutting_down.is_set()):
             if await request.is_disconnected():
                 break
             payload = await asyncio.to_thread(heartbeat)
             yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
             sent += 1
             if max_events is not None and sent >= max_events:
+                break
+            if deadline is not None and time.monotonic() >= deadline:
                 break
             await asyncio.sleep(interval_ms / 1000.0)
 
@@ -535,7 +547,9 @@ def schedule_optimization(config, options=None, task=None):
 @app.post("/api/v1/optimizations", status_code=202)
 def start_optimization(config: dict, options: Options | None = None):
     try:
-        return schedule_optimization(validate_config(config), options or Options())
+        cfg = validate_config(config, check_paths=False)
+        jobs.validate_paths(cfg)
+        return schedule_optimization(validate_config(cfg), options or Options())
     except RuntimeError as exc:
         raise HTTPException(409, str(exc)) from exc
     except (ValueError, OSError) as exc:
@@ -682,6 +696,11 @@ def get_run(run_id: str):
     try:
         out = jobs.resolve(run_id)
         manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        if isinstance(manifest, dict) and manifest.get("status") == "running":
+            from app.runtime import alive as _alive
+            owned = jobs.active_id == out.name and jobs.process is not None and jobs.process.poll() is None
+            if not owned and not _alive(manifest.get("runner_identity")):
+                manifest["status"] = "orphaned"
         result = {"manifest": manifest, "artifacts": [name for name in sorted(ARTIFACTS) if (out / name).is_file()]}
         for key, filename in (("analysis", "analysis.json"), ("summary", "request_summary.json"), ("diagnosis", "bottleneck_diagnosis.json")):
             if (out / filename).is_file():

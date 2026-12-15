@@ -379,12 +379,16 @@ def run_mem_reclaim_collector(
         empty.error = f"mem_reclaim.bt not found at {_SCRIPT_PATH}"
         return empty
 
-    cmd = [bt]
-    if target_tgid is not None:
-        cmd.extend(["-D", f"TARGET_TGID={target_tgid}"])
-    if target_tid is not None:
-        cmd.extend(["-D", f"TARGET_TID={target_tid}"])
-    cmd.append(str(_SCRIPT_PATH))
+    if target_tgid is not None or target_tid is not None:
+        defines = []
+        if target_tgid is not None:
+            defines.append(f"#define TARGET_TGID {int(target_tgid)}")
+        if target_tid is not None:
+            defines.append(f"#define TARGET_TID {int(target_tid)}")
+        script_src = "\n".join(defines) + "\n" + _SCRIPT_PATH.read_text(encoding="utf-8")
+        cmd = [bt, "-e", script_src]
+    else:
+        cmd = [bt, str(_SCRIPT_PATH)]
 
     out_file = open(out_path, "w", encoding="utf-8") if out_path else None
     result: MemReclaimResult | None = None
@@ -447,13 +451,16 @@ def run_mem_reclaim_collector(
         result.bpftrace_exit_code = proc.returncode
 
         # Check stderr for "No probes to attach" if not already detected
-        stderr_text = "".join(stderr_lines)
+        stderr_text = "".join(stderr_lines).strip()
         if not result.unavailable and "No probes to attach" in stderr_text:
             result.unavailable = True
             result.error = (
                 "vmscan tracepoints not available in this kernel configuration. "
                 "Verify with: sudo bpftrace -l 'tracepoint:vmscan:*'"
             )
+        elif proc.returncode != 0 and not result.error:
+            result.error = (f"bpftrace exited {proc.returncode}: {stderr_text}"
+                            if stderr_text else f"bpftrace exited with code {proc.returncode}")
 
     except Exception as exc:
         if result is None:

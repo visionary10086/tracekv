@@ -70,10 +70,15 @@ class PortLease:
 
 def port_busy(port):
     lease = PortLease(port)
-    try:
-        lease.acquire("probe")
+    if not lease.path.exists():
         return False
-    except RuntimeError:
-        return True
-    finally:
-        lease.release()
+    try:
+        with lease.path.open("r") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return False

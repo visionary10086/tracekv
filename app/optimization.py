@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
 import random
 import signal
 import subprocess
@@ -19,13 +20,13 @@ from pydantic import Field, StrictInt, model_validator
 
 from app.jobs import Jobs
 from app.monitor_data import metadata
-from app.provenance import output_digest, read_json, snapshot_run
+from app.provenance import output_completeness, output_digest, read_json, snapshot_run
 from app.runtime import alive, identity, signal_verified
 from collector.quality import comparable
 from contracts.cache import CPU_POLICIES, GPU_POLICIES, GpuPolicy
 from contracts.platform import Contract, WindowStrategyRequest
 from contracts.schema import utc_now
-from policy.optimization import monitors, strategies
+from policy.optimization import diagnostic_action, evaluate_quick_pair, monitors, strategies
 from tools.report import optimization_report
 from tools.results import histories, history_path
 from tools.run_experiment import ROOT, create_run, validate_config, write_json
@@ -33,7 +34,7 @@ from tools.run_experiment import ROOT, create_run, validate_config, write_json
 
 class Options(Contract):
     max_rounds: StrictInt = Field(3, ge=1, le=10)
-    repetitions: StrictInt = Field(3, ge=3, le=10)
+    repetitions: StrictInt = Field(3, ge=1, le=10)
     max_runs: StrictInt = Field(201, ge=1, le=1000)
     max_seconds: StrictInt | None = Field(None, ge=1)
     budgets: list[StrictInt] = Field(default_factory=lambda: [72, 96], min_length=1)
@@ -44,14 +45,21 @@ class Options(Contract):
     gpu_policies: list[GpuPolicy] = Field(default_factory=list)
     monitors: list[str] = Field(default_factory=list)
     explore_candidates: bool = True
+    quick_explore: bool = False
     window_seconds: StrictInt = Field(60, ge=1, le=3600)
 
     @model_validator(mode="before")
     @classmethod
     def search_defaults(cls, data):
-        if not isinstance(data, dict) or data.get("strategy") != "adaptive_multi" or data.get("live"):
+        if not isinstance(data, dict):
             return data
         values = dict(data)
+        if "exploration" in values and "quick_explore" not in values:
+            values["quick_explore"] = bool(values.pop("exploration"))
+        if values.get("quick_explore") and "repetitions" not in values:
+            values["repetitions"] = 1
+        if values.get("strategy") != "adaptive_multi" or values.get("live"):
+            return values
         if "gpu_policies" in values:
             values.setdefault("policies", [])
         elif "policies" not in values:
@@ -62,6 +70,8 @@ class Options(Contract):
 
     @model_validator(mode="after")
     def validate_choices(self):
+        if not self.quick_explore and self.repetitions < 3:
+            raise ValueError("Formal optimization requires repetitions >= 3")
         if self.strategy not in strategies or set(self.monitors) - monitors.keys():
             raise ValueError("Unknown strategy or monitoring algorithm")
         if len(set(self.policies)) != len(self.policies) or set(self.policies) - CPU_POLICIES.keys():
@@ -210,6 +220,54 @@ def _terminate_run_proc(proc, out, *, timeout=45.0):
             pass
 
 
+def _can_disable_thinking(cfg):
+    model = Path(str(cfg.get("model_path") or ""))
+    meta = model / "config.json"
+    if not meta.is_file() or not (model / "tokenizer_config.json").is_file():
+        return False
+    try:
+        info = json.loads(meta.read_text(encoding="utf-8"))
+        if info.get("model_type") != "qwen3":
+            return False
+        from tools.kv_capacity import check_capacity
+        check_capacity(validate_config(dict(cfg, disable_thinking=True)))
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _mean_metric(runs, key):
+    vals = []
+    for run in runs:
+        summary = run.get("request_summary") if isinstance(run, dict) else None
+        val = summary.get(key) if isinstance(summary, dict) else None
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+            vals.append(float(val))
+    return sum(vals) / len(vals) if vals else None
+
+
+def _relative_delta(ref_summary, cand_runs):
+    if not isinstance(ref_summary, dict) or not cand_runs:
+        return None
+    ref_ttft = ref_summary.get("client_ttft_ms_p95")
+    cand_ttft = _mean_metric(cand_runs, "client_ttft_ms_p95")
+    ref_tok = ref_summary.get("successful_output_tokens_per_second")
+    cand_tok = _mean_metric(cand_runs, "successful_output_tokens_per_second")
+    ref_req = ref_summary.get("successful_requests_per_second")
+    cand_req = _mean_metric(cand_runs, "successful_requests_per_second")
+    return {
+        "ref_ttft_p95_ms": ref_ttft,
+        "candidate_ttft_p95_ms": cand_ttft,
+        "ttft_p95_gain_pct": ((ref_ttft - cand_ttft) / ref_ttft * 100.0) if (ref_ttft and cand_ttft is not None and ref_ttft > 0) else None,
+        "ref_tok_s": ref_tok,
+        "candidate_tok_s": cand_tok,
+        "throughput_gain_pct": ((cand_tok - ref_tok) / ref_tok * 100.0) if (ref_tok and cand_tok is not None and ref_tok > 0) else None,
+        "ref_req_s": ref_req,
+        "candidate_req_s": cand_req,
+        "req_s_gain_pct": ((cand_req - ref_req) / ref_req * 100.0) if (ref_req and cand_req is not None and ref_req > 0) else None,
+    }
+
+
 class Controller:
     _CANCEL_WAIT_TIMEOUT = 45.0
     _SHUTDOWN_WAIT_TIMEOUT = 5.0
@@ -242,9 +300,15 @@ class Controller:
         self.path = self.home / task / "history.json"
         self.state = {"schema_version": 2, "optimization_id": task, "status": "created",
                       "created_at_utc": utc_now(), "options": options.model_dump(),
-                      "best_config": config, "rounds": [], "runs": [], "elapsed_seconds": 0,
-                      "max_rounds": options.max_rounds, "repetitions": options.repetitions,
+                      "best_config": config, "quick_explore": bool(options.quick_explore),
+                      "rounds": [], "runs": [], "diagnostics": [], "unexecuted_actions": [],
+                      "elapsed_seconds": 0,
+                      "max_rounds": options.max_rounds, "repetitions": 1 if options.quick_explore else options.repetitions,
                       "cpu_budgets": options.budgets, "minimum_ttft_gain_pct": options.threshold}
+        if options.quick_explore:
+            self.state["exploration_config"] = deepcopy(config)
+            self.state["exploration_source_run_id"] = None
+            self.state["provisional_config"] = deepcopy(config)
         return self._begin(background)
 
     def resume(self, task, *, background=False):
@@ -301,7 +365,16 @@ class Controller:
         if not isinstance(state.get("options"), dict):
             raise ValueError("Missing or invalid checkpoint options")
         state["best_config"] = validate_config(state.get("best_config"))
+        if isinstance(state.get("exploration_config"), dict):
+            state["exploration_config"] = validate_config(state["exploration_config"])
+        if isinstance(state.get("provisional_config"), dict):
+            state["provisional_config"] = validate_config(state["provisional_config"])
+        state.setdefault("diagnostics", [])
+        state.setdefault("unexecuted_actions", [])
         state["options"].setdefault("gpu_policies", [])
+        if "exploration" in state["options"] and "quick_explore" not in state["options"]:
+            state["options"]["quick_explore"] = bool(state["options"].pop("exploration"))
+        state["options"].setdefault("quick_explore", False)
         for index, step in enumerate(state["rounds"], 1):
             if (not isinstance(step, dict) or step.get("round") != index
                     or not isinstance(step.get("pairs"), list) or not step["pairs"]):
@@ -440,6 +513,7 @@ class Controller:
             raise ValueError("Recorded configuration differs from the scheduled configuration")
         digest = output_digest(out / "requests.jsonl")
         snapshot["output_digest"], snapshot["output_count"] = digest or (None, 0)
+        snapshot["output_completeness"] = output_completeness(out / "requests.jsonl")
         analysis = read_json(out / "analysis.json")
         snapshot["gpu_cache"] = analysis.get("gpu_cache")
         monitoring = analysis["kv_monitoring"]
@@ -455,15 +529,214 @@ class Controller:
         runs[-1]["status"] = "completed"
         return snapshot
 
-    def propose(self, source):
+    def _effective_repetitions(self):
+        return 1 if self.options.quick_explore else self.options.repetitions
+
+    def _active_config(self):
+        if self.options.quick_explore:
+            if isinstance(self.state.get("exploration_config"), dict):
+                return self.state["exploration_config"]
+            if isinstance(self.state.get("provisional_config"), dict):
+                return self.state["provisional_config"]
+        return self.state["best_config"]
+
+    def _config_dedup_key(self, cfg):
+        return (
+            int(cfg.get("concurrency", 1)),
+            cfg.get("gpu_policy", "gpu_lru"),
+            cfg["policy"],
+            int(cfg.get("cpu_kv_blocks", 0)),
+            str(cfg.get("workload_path", "")),
+        )
+
+    def _find_snapshot_by_run_id(self, run_id):
+        if not run_id:
+            return None
+        if (self.state.get("initial") or {}).get("run_id") == run_id:
+            return self.state["initial"]
+        for step in reversed(self.state.get("rounds") or []):
+            for pair in reversed(step.get("pairs") or []):
+                for role in ("candidate", "baseline"):
+                    snap = pair.get(role)
+                    if isinstance(snap, dict) and snap.get("run_id") == run_id:
+                        return snap
+        return None
+
+    def _snapshot_is_valid(self, snap):
+        if not isinstance(snap, dict):
+            return False
+        summary = snap.get("request_summary") or {}
+        expected = (snap.get("config") or {}).get("requests")
+        if not expected or summary.get("successful_requests") != expected or summary.get("failed_requests", 0) != 0:
+            return False
+        comp = snap.get("output_completeness")
+        if isinstance(comp, dict) and not comp.get("all_complete", True):
+            return False
+        ttft = summary.get("client_ttft_ms_p95")
+        tok = summary.get("successful_output_tokens_per_second")
+        return bool(ttft and ttft > 0 and tok and tok > 0)
+
+    def _ensure_round_budget(self, extra_runs=0):
+        if not self.options.quick_explore:
+            return
+        needed = extra_runs + 2 * self._effective_repetitions()
+        remaining = self.options.max_runs - len(self.state["runs"])
+        if remaining < needed:
+            self._record_unexecuted([{
+                "kind": "round_budget_shortfall",
+                "needed_runs": needed,
+                "remaining_runs": max(0, remaining),
+                "missing_runs": needed - max(0, remaining),
+            }])
+            raise StopTask("completed", "experiment_budget_reached")
+
+    def _record_unexecuted(self, pending_items):
+        existing = self.state.setdefault("unexecuted_actions", [])
+        seen = {json.dumps(item, sort_keys=True, ensure_ascii=False) for item in existing}
+        for item in pending_items:
+            key = json.dumps(item, sort_keys=True, ensure_ascii=False)
+            if key not in seen:
+                seen.add(key)
+                existing.append(item)
+
+    def _compute_remaining_candidates(self):
+        active = self._active_config()
+        rounds = self.state["rounds"]
+        tried = [self.state["initial"]["config"], *(step["candidate_config"] for step in rounds)]
+        remaining = []
+        tested_gpu = {cfg.get("gpu_policy", "gpu_lru") for cfg in tried
+                      if (cfg["policy"], cfg["cpu_kv_blocks"], cfg.get("concurrency", 1))
+                      == (active["policy"], active["cpu_kv_blocks"], active.get("concurrency", 1))}
+        for gp in self.options.gpu_policies:
+            if gp not in tested_gpu:
+                remaining.append({"kind": "gpu_policy", "gpu_policy": gp})
+        tested_cpu = {(cfg["policy"], cfg["cpu_kv_blocks"]) for cfg in tried
+                      if (cfg.get("gpu_policy", "gpu_lru"), cfg.get("concurrency", 1))
+                      == (active.get("gpu_policy", "gpu_lru"), active.get("concurrency", 1))}
+        for pol in self.options.policies:
+            for b in self.options.budgets:
+                if (pol, b) not in tested_cpu:
+                    remaining.append({"kind": "cpu_policy", "policy": pol, "cpu_kv_blocks": b})
+                    break
+        return remaining
+
+    def _check_baseline_output(self):
+        state = self.state
+        initial = state["initial"]
+        comp = initial.get("output_completeness")
+        if not isinstance(comp, dict) or comp.get("all_complete", True):
+            return
+        cfg = initial["config"]
+        if not (comp.get("all_truncated") or (comp.get("total", 0) > 0 and comp.get("unclosed_think") == comp.get("total"))):
+            return
+        diagnostics = state.setdefault("diagnostics", [])
+        if (_can_disable_thinking(cfg) and not cfg.get("disable_thinking")
+                and not self.options.live
+                and not any(d.get("kind") == "rebuild_baseline_disable_thinking" for d in diagnostics)):
+            diagnostics.append({
+                "kind": "rebuild_baseline_disable_thinking",
+                "source_run_id": initial["run_id"],
+                "trigger": "all_outputs_truncated_in_thinking",
+                "action": "enable_disable_thinking",
+                "output_completeness": comp,
+                "applied": True,
+                "note": "Qwen3 基线输出在思考阶段全部截断，已启用关闭思考并重建有效基线；新旧思考设置不直接比较。",
+            })
+            state["discarded_initial"] = initial
+            new_cfg = validate_config(dict(cfg, disable_thinking=True))
+            if self.options.quick_explore:
+                state["exploration_config"] = deepcopy(new_cfg)
+                state["provisional_config"] = deepcopy(new_cfg)
+            else:
+                state["best_config"] = deepcopy(new_cfg)
+            rebuilt = self.measure(new_cfg, "initial_rebuilt", 0, 0)
+            state["initial"] = rebuilt
+            if self.options.quick_explore:
+                state["exploration_source_run_id"] = rebuilt["run_id"]
+            self.save()
+            rebuilt_comp = rebuilt.get("output_completeness")
+            if isinstance(rebuilt_comp, dict) and not rebuilt_comp.get("all_complete", True):
+                diagnostics.append({
+                    "kind": "output_incomplete_after_rebuild",
+                    "source_run_id": rebuilt["run_id"],
+                    "trigger": "output_truncated_after_disable_thinking",
+                    "output_completeness": rebuilt_comp,
+                    "note": "关闭思考后输出仍不完整，请提高 max_tokens 后重试。",
+                })
+                raise StopTask("completed", "output_truncated_incomplete")
+            return
+        diagnostics.append({
+            "kind": "output_truncated_warning",
+            "source_run_id": initial["run_id"],
+            "trigger": "all_outputs_truncated",
+            "output_completeness": comp,
+            "note": "基线输出全部被 max_tokens 截断，无法作为有效回答基线，请调整生成上限。",
+        })
+        if self.options.quick_explore:
+            raise StopTask("completed", "output_truncated_incomplete")
+
+    def _build_round_step(self, source, best, candidate, reason, ebpf_degraded, *,
+                          selection=None, block_reuse=None, diagnostic_trigger=None,
+                          action_kind="cache", probe_run_id=None):
+        candidate = validate_config(dict(best, **candidate))
+        if self.options.live and (candidate["policy"] not in CPU_POLICIES or
+                                  any(candidate[k] != best[k] for k in best if k != "policy")):
+            raise ValueError("Only CPU eviction policy can change in a live session")
+        changes = {k: {"baseline": best[k], "candidate": v} for k, v in candidate.items() if best[k] != v}
+        allowed_keys = {"policy", "gpu_policy", "cpu_kv_blocks"}
+        if action_kind == "concurrency":
+            allowed_keys = {"concurrency"}
+        initial_gpu_blocks = (self.state.get("initial") or {}).get("config", {}).get("gpu_kv_blocks", best.get("gpu_kv_blocks"))
+        if candidate.get("gpu_kv_blocks") != initial_gpu_blocks or "gpu_kv_blocks" in changes:
+            raise ValueError("GPU KV block budget is fixed during optimization")
+        if changes.keys() - allowed_keys:
+            raise ValueError("Candidate changed non-cache settings")
+        if "gpu_policy" in changes and (len(changes) != 1 or candidate["gpu_policy"] not in self.options.gpu_policies):
+            raise ValueError("GPU trials must change only the selected GPU policy")
+        if ("cpu_kv_blocks" in changes and candidate["cpu_kv_blocks"]
+                and candidate["cpu_kv_blocks"] not in self.options.budgets):
+            raise ValueError("Candidate exceeds allowed CPU budgets")
+        cand_key = self._config_dedup_key(candidate)
+        seen_keys = {
+            self._config_dedup_key(cfg)
+            for r in self.state["rounds"]
+            for cfg in (r["candidate_config"], r["baseline_config"])
+        }
+        if not changes or cand_key in seen_keys:
+            raise StopTask("completed", "candidate_already_tested")
+        self._ensure_round_budget()
+        index = len(self.state["rounds"]) + 1
+        rng = random.Random(f"{best['seed']}:{index}")
+        pairs = [{"repeat": n + 1, "order": rng.sample(["baseline", "candidate"], 2)}
+                 for n in range(self._effective_repetitions())]
+        step = {"round": index, "source_run_id": source["run_id"], "candidate_reason": reason,
+                "action_kind": action_kind,
+                "baseline_config": best, "candidate_config": candidate, "config_diff": changes,
+                "telemetry_confidence": "degraded" if ebpf_degraded else "ok",
+                "pairs": pairs, "outcome": "running"}
+        if diagnostic_trigger:
+            step["diagnostic_trigger"] = diagnostic_trigger
+        if probe_run_id:
+            step["diagnostic_probe_run_id"] = probe_run_id
+        self.state["rounds"].append(step)
+        if selection is not None:
+            step["selection"] = selection
+        elif "gpu_policy" not in changes and block_reuse:
+            step["block_reuse"] = block_reuse
+        self.save()
+        return step
+
+    def propose(self, source, *, analysis_source=None):
+        evidence_source = analysis_source or source
         ebpf_degraded = (source["config"].get("trace_profile") == "ebpf"
                          and not comparable([source.get("collector", {})]))
-        analysis = read_json(self.jobs.resolve(source["run_id"]) / "analysis.json")
-        analysis["monitor_results"] = deepcopy(source["monitor_results"])
-        best = self.state["best_config"]
+        analysis = read_json(self.jobs.resolve(evidence_source["run_id"]) / "analysis.json")
+        analysis["monitor_results"] = deepcopy(evidence_source.get("monitor_results", {}))
+        best = self._active_config()
         rounds = self.state["rounds"]
         tried = [self.state["initial"]["config"], *(step["candidate_config"] for step in rounds)]
         gpu_policy = best["gpu_policy"]
+        cur_conc = best.get("concurrency", 1)
         analysis["search"] = {
             "live": self.options.live,
             "policies": list(self.options.policies),
@@ -471,9 +744,11 @@ class Controller:
             "explore_candidates": self.options.explore_candidates,
             "telemetry_confidence": "degraded" if ebpf_degraded else "ok",
             "tested_gpu": {cfg.get("gpu_policy", "gpu_lru") for cfg in tried
-                           if (cfg["policy"], cfg["cpu_kv_blocks"]) == (best["policy"], best["cpu_kv_blocks"])},
+                           if (cfg["policy"], cfg["cpu_kv_blocks"], cfg.get("concurrency", 1))
+                           == (best["policy"], best["cpu_kv_blocks"], cur_conc)},
             "tested": {(cfg["policy"], cfg["cpu_kv_blocks"]) for cfg in tried
-                       if cfg.get("gpu_policy", "gpu_lru") == gpu_policy},
+                       if (cfg.get("gpu_policy", "gpu_lru"), cfg.get("concurrency", 1))
+                       == (gpu_policy, cur_conc)},
             "mismatched": {step["candidate_config"]["policy"] for step in rounds
                            if step.get("reason") == "output_mismatch"
                            and step["candidate_config"]["gpu_policy"] == gpu_policy},
@@ -481,7 +756,7 @@ class Controller:
         if self.options.strategy == "adaptive_multi":
             from app.window_advice import WindowUnavailable, analyze_window
             self.state.pop("last_window", None)
-            query = WindowStrategyRequest(run_id=source["run_id"], window_seconds=self.options.window_seconds,
+            query = WindowStrategyRequest(run_id=evidence_source["run_id"], window_seconds=self.options.window_seconds,
                                           candidate_cpu_kv_blocks=self.options.budgets[0])
             try:
                 analysis["window_advice"], _ = analyze_window(self.jobs, None, query)
@@ -490,66 +765,147 @@ class Controller:
                 # must never turn an invalid or stale window into a blind search.
                 metrics = (analysis.get("kv_monitoring") or {}).get("metrics") or {}
                 if "kv_usage_peak" in metrics or best["trace_profile"] == "off":
-                    self.state["last_window"] = {"source_run_id": source["run_id"], "reason": str(exc)}
+                    self.state["last_window"] = {"source_run_id": evidence_source["run_id"], "reason": str(exc)}
                     raise StopTask("completed", "insufficient_window_evidence") from exc
         candidate, reason = self.policy.propose(deepcopy(best), analysis, list(self.options.budgets))
         if candidate is None:
             if "selection" in analysis:
                 self.state["last_window"] = analysis["selection"]
             raise StopTask("completed", reason)
-        candidate = validate_config(dict(best, **candidate))
-        if self.options.live and (candidate["policy"] not in CPU_POLICIES or
-                                  any(candidate[k] != best[k] for k in best if k != "policy")):
-            raise ValueError("Only CPU eviction policy can change in a live session")
-        changes = {k: {"baseline": best[k], "candidate": v} for k, v in candidate.items() if best[k] != v}
-        if changes.keys() - {"policy", "gpu_policy", "gpu_kv_blocks", "cpu_kv_blocks"}:
-            raise ValueError("Candidate changed non-cache settings")
-        if "gpu_policy" in changes and (len(changes) != 1 or candidate["gpu_policy"] not in self.options.gpu_policies):
-            raise ValueError("GPU trials must change only the selected GPU policy")
-        if ("cpu_kv_blocks" in changes and candidate["cpu_kv_blocks"]
-                and candidate["cpu_kv_blocks"] not in self.options.budgets):
-            raise ValueError("Candidate exceeds allowed CPU budgets")
-        if not changes or any(candidate in (r["candidate_config"], r["baseline_config"]) for r in self.state["rounds"]):
-            raise StopTask("completed", "candidate_already_tested")
-        index = len(self.state["rounds"]) + 1
-        rng = random.Random(f"{best['seed']}:{index}")
-        pairs = [{"repeat": n + 1, "order": rng.sample(["baseline", "candidate"], 2)}
-                 for n in range(self.options.repetitions)]
-        step = {"round": index, "source_run_id": source["run_id"], "candidate_reason": reason,
-                "baseline_config": best, "candidate_config": candidate, "config_diff": changes,
-                "telemetry_confidence": "degraded" if ebpf_degraded else "ok",
-                "pairs": pairs, "outcome": "running"}
-        self.state["rounds"].append(step)
-        if "selection" in analysis:
-            step["selection"] = analysis["selection"]
-        elif "gpu_policy" not in changes and analysis.get("block_reuse"):
-            step["block_reuse"] = analysis["block_reuse"]
-        self.save()
-        return step
+        # When candidate was selected from a pressure probe, apply only cache keys onto original best config.
+        if analysis_source is not None:
+            cache_patch = {k: candidate[k] for k in ("policy", "gpu_policy", "cpu_kv_blocks") if k in candidate}
+            candidate = dict(best, **cache_patch)
+        return self._build_round_step(
+            source, best, candidate, reason, ebpf_degraded,
+            selection=analysis.get("selection"),
+            block_reuse=analysis.get("block_reuse"),
+            probe_run_id=evidence_source["run_id"] if analysis_source is not None else None,
+        )
+
+    def propose_with_diagnostic(self, source):
+        """Translate structured run diagnostics into concrete next-round actions or 1-shot supplementary probes."""
+        from app.decisions import extract_diagnostic_next_action
+        active = self._active_config()
+        rounds = self.state["rounds"]
+        diagnostics = self.state.setdefault("diagnostics", [])
+        ebpf_degraded = (source["config"].get("trace_profile") == "ebpf"
+                         and not comparable([source.get("collector", {})]))
+        run_dir = self.jobs.resolve(source["run_id"])
+        analysis = read_json(run_dir / "analysis.json")
+        run_action = extract_diagnostic_next_action(run_dir, analysis)
+        # 1. Check structured CPU contention diagnosis BEFORE analyze_window (even if cache window is empty).
+        tried_concurrencies = {
+            cfg.get("concurrency", 1)
+            for cfg in [self.state["initial"]["config"], *(r["candidate_config"] for r in rounds)]
+            if (cfg["policy"], cfg.get("gpu_policy", "gpu_lru"), cfg["cpu_kv_blocks"],
+                bool(cfg.get("disable_thinking")))
+            == (active["policy"], active.get("gpu_policy", "gpu_lru"), active["cpu_kv_blocks"],
+                bool(active.get("disable_thinking")))
+        }
+        diag_cand, diag_reason, diag_meta = diagnostic_action(
+            active, analysis, tried_concurrencies=tried_concurrencies, live=self.options.live, run_action=run_action,
+        )
+        if diag_reason == "reduce_cpu_kv_blocks_or_disable_offload":
+            raise StopTask("completed", diag_reason)
+        if diag_cand is not None:
+            self._ensure_round_budget()
+            diagnostics.append({
+                "kind": "cpu_contention_concurrency_trial",
+                "source_run_id": source["run_id"],
+                "trigger": diag_meta,
+                "action": f"concurrency {active.get('concurrency', 1)} -> {diag_cand['concurrency']}",
+                "applied": True,
+            })
+            return self._build_round_step(
+                source, active, diag_cand, diag_reason, ebpf_degraded,
+                diagnostic_trigger=diag_meta, action_kind="concurrency",
+            )
+        # 2. Normal cache candidate proposal, with 1-shot diagnostic supplement on missing evidence.
+        try:
+            return self.propose(source)
+        except StopTask as stop:
+            if (self.options.live or self.options.strategy != "adaptive_multi"
+                    or stop.reason not in ("insufficient_window_evidence", "no_supported_candidate")):
+                raise
+            already_supplemented = any(
+                d.get("source_run_id") == source["run_id"]
+                and d.get("kind") in ("resample_window", "pressure_probe")
+                for d in diagnostics
+            )
+            if already_supplemented:
+                raise
+            if stop.reason == "insufficient_window_evidence":
+                self._ensure_round_budget(extra_runs=1)
+                resampled = self.measure(deepcopy(active), "diagnostic_resample", len(rounds) + 1, 0)
+                diagnostics.append({
+                    "kind": "resample_window",
+                    "source_run_id": source["run_id"],
+                    "probe_run_id": resampled["run_id"],
+                    "trigger": "insufficient_window_evidence",
+                    "action": "resample_current_config_once",
+                    "applied": True,
+                })
+                self.save()
+                return self.propose(resampled)
+            # no_supported_candidate -> distinguish lack of cache reuse via 1-shot pressure probe.
+            pressure_path = (ROOT / "workloads" / "kv-reuse-pressure.jsonl").resolve()
+            current_wl = Path(active["workload_path"])
+            if not current_wl.is_absolute():
+                current_wl = (ROOT / current_wl).resolve()
+            else:
+                current_wl = current_wl.resolve()
+            if not pressure_path.is_file() or current_wl == pressure_path:
+                raise
+            self._ensure_round_budget(extra_runs=1)
+            probe_cfg = validate_config(dict(active, workload_path=str(pressure_path)))
+            probe_snap = self.measure(probe_cfg, "diagnostic_pressure", len(rounds) + 1, 0)
+            diagnostics.append({
+                "kind": "pressure_probe",
+                "source_run_id": source["run_id"],
+                "probe_run_id": probe_snap["run_id"],
+                "trigger": "no_supported_candidate_low_reuse",
+                "action": "run_pressure_workload_for_candidate_selection_only",
+                "applied": True,
+            })
+            self.save()
+            return self.propose(source, analysis_source=probe_snap)
 
     def loop(self):
         state = self.state
         if "initial" not in state:
-            state["initial"] = self.measure(state["best_config"], "initial", 0, 0)
+            state["initial"] = self.measure(self._active_config(), "initial", 0, 0)
+            if self.options.quick_explore:
+                state["exploration_source_run_id"] = state["initial"]["run_id"]
             self.save()
         if not state["initial"]["request_summary"].get("successful_requests"):
             raise ValueError("Baseline has no successful requests")
+        self._check_baseline_output()
+        if self.options.quick_explore and not state.get("exploration_source_run_id"):
+            state["exploration_source_run_id"] = state["initial"]["run_id"]
+            self.save()
         rounds = state["rounds"]
         while True:
             self.check()
-            if rounds and not rounds[-1].get("evaluated") and rounds[-1].get("outcome") != "accept":
+            if rounds and not rounds[-1].get("evaluated") and rounds[-1].get("outcome") not in ("accept", "provisional_accept"):
                 step = rounds[-1]
                 step.update(outcome="running")
                 step.pop("reason", None)
             else:
                 if len(rounds) >= self.options.max_rounds:
+                    self._record_unexecuted(self._compute_remaining_candidates())
                     raise StopTask("completed", "round_budget_reached")
-                source = state["initial"]
-                if rounds:
-                    previous = rounds[-1]
-                    role = "candidate" if previous["outcome"] == "accept" else "baseline"
-                    source = previous["pairs"][-1][role]
-                step = self.propose(source)
+                self._ensure_round_budget()
+                source = None
+                if self.options.quick_explore and state.get("exploration_source_run_id"):
+                    source = self._find_snapshot_by_run_id(state["exploration_source_run_id"])
+                if source is None:
+                    source = state["initial"]
+                    if rounds:
+                        previous = rounds[-1]
+                        role = "candidate" if previous["outcome"] in ("accept", "provisional_accept") else "baseline"
+                        source = previous["pairs"][-1][role]
+                step = self.propose_with_diagnostic(source)
             for pair in step["pairs"]:
                 for role in pair["order"]:
                     if role not in pair:
@@ -559,10 +915,24 @@ class Controller:
                                           pair[role]["output_digest"] != state["initial"]["output_digest"]):
                             from tools.live_cache import switch
                             step.update(outcome="inconclusive", reason="output_mismatch", evaluated=True,
-                                        applied=switch(self.live.path, state["best_config"]["policy"]))
+                                        applied=switch(self.live.path, self._active_config()["policy"]))
                             raise StopTask("completed", "output_mismatch")
             self.check()
-            decision, reason, gains = self.policy.evaluate(deepcopy(step["pairs"]), self.options.threshold)
+            if self.options.quick_explore:
+                decision, reason, eval_details = evaluate_quick_pair(
+                    deepcopy(step["pairs"]), self.options.threshold,
+                )
+                gains = eval_details["ttft_p95_gain_pct"]
+                step["exploration_metrics"] = eval_details
+                step["evaluation_mode"] = "exploration"
+                req_n = step["candidate_config"]["requests"]
+                step["sample_limitation"] = (
+                    f"短实验探索对照（每组 {req_n} 条请求，{len(step['pairs'])} 对），仅更新暂优配置；"
+                    "正式采纳需至少 3 对且每组 ≥ 100 条完整成功请求。"
+                )
+            else:
+                decision, reason, gains = self.policy.evaluate(deepcopy(step["pairs"]), self.options.threshold)
+                step["evaluation_mode"] = "formal"
             ebpf_pair_degraded = (
                 step["baseline_config"].get("trace_profile") == "ebpf"
                 and not comparable(
@@ -573,17 +943,53 @@ class Controller:
                 step["telemetry_confidence"] = "degraded"
                 if decision == "accept":
                     decision, reason = "inconclusive", "ebpf_quality_degraded_exploration_only"
-            if decision not in ("accept", "rollback", "inconclusive", "stop"):
+            if decision not in ("accept", "provisional_accept", "rollback", "inconclusive", "stop"):
                 raise ValueError("Unknown strategy decision")
             if self.live:
                 from tools.live_cache import switch
-                selected = step["candidate_config"] if decision == "accept" else state["best_config"]
+                selected = step["candidate_config"] if decision in ("accept", "provisional_accept") else self._active_config()
                 step["applied"] = switch(self.live.path, selected["policy"])
+            base_runs = [p["baseline"] for p in step["pairs"] if "baseline" in p]
+            cand_runs = [p["candidate"] for p in step["pairs"] if "candidate" in p]
+            base_ref = {
+                "client_ttft_ms_p95": _mean_metric(base_runs, "client_ttft_ms_p95"),
+                "successful_output_tokens_per_second": _mean_metric(base_runs, "successful_output_tokens_per_second"),
+                "successful_requests_per_second": _mean_metric(base_runs, "successful_requests_per_second"),
+            }
+            step["vs_baseline"] = _relative_delta(base_ref, cand_runs)
+            step["vs_initial"] = _relative_delta(state["initial"].get("request_summary"), cand_runs)
             step.update(outcome=decision, reason=reason, paired_ttft_p95_gain_pct=gains, evaluated=True)
             if decision == "accept":
                 state["best_config"] = step["candidate_config"]
+            elif decision == "provisional_accept":
+                state["exploration_config"] = step["candidate_config"]
+                state["provisional_config"] = step["candidate_config"]
+                state["exploration_source_run_id"] = step["pairs"][-1]["candidate"]["run_id"]
+                state["provisional_run_id"] = step["pairs"][-1]["candidate"]["run_id"]
+            elif self.options.quick_explore:
+                # Retain round baseline if valid; otherwise preserve the previous valid evidence run.
+                last_base = step["pairs"][-1].get("baseline")
+                if self._snapshot_is_valid(last_base):
+                    state["exploration_source_run_id"] = last_base["run_id"]
+                if reason not in (
+                    "exploration_gain_below_threshold",
+                    "output_mismatch",
+                    "ebpf_quality_degraded_exploration_only",
+                    "output_incomplete_or_truncated",
+                    "incomplete_successful_requests",
+                    "key_metrics_unavailable",
+                    "candidate_failed_slo",
+                    "candidate_host_memory_below_floor",
+                    "candidate_host_memory_unobserved",
+                    "no_gpu_eviction_observed",
+                    "gpu_policy_unverified",
+                ):
+                    raise StopTask("completed", reason)
             elif not (self.policy.continue_on_rejection and
-                      (decision == "rollback" or reason in ("output_mismatch", "ebpf_quality_degraded_exploration_only"))):
+                      (decision == "rollback" or reason in (
+                          "output_mismatch",
+                          "ebpf_quality_degraded_exploration_only",
+                      ))):
                 raise StopTask("completed", reason)
             self.save()
 
@@ -592,6 +998,8 @@ class Controller:
             try:
                 self.loop()
             except StopTask as stop:
+                if stop.reason in ("experiment_budget_reached", "time_budget_reached", "round_budget_reached"):
+                    self._record_unexecuted(self._compute_remaining_candidates())
                 self.state.update(status=stop.status, stop_reason=stop.reason)
             except (Exception, KeyboardInterrupt) as exc:
                 self.state.update(status="interrupted" if isinstance(exc, KeyboardInterrupt) else "failed",

@@ -96,15 +96,25 @@ class Jobs:
         return found
 
     def validate_paths(self, cfg):
-        if str(Path(cfg["model_path"]).resolve()) not in self.models():
+        model_path = cfg.get("model_path")
+        workload_path = cfg.get("workload_path")
+        if not isinstance(model_path, str) or not model_path.strip():
+            raise ValueError("Select a model from the configured model root")
+        if not isinstance(workload_path, str) or not workload_path.strip():
+            raise ValueError("Workload must be inside the repository workloads directory")
+        if str(Path(model_path).resolve()) not in self.models():
             raise ValueError("Select a model from the configured model root")
         workload_root = (ROOT / "workloads").resolve()
-        if not Path(cfg["workload_path"]).is_relative_to(workload_root):
+        candidate = Path(workload_path)
+        if not candidate.is_absolute():
+            candidate = ROOT / candidate
+        if not candidate.resolve().is_relative_to(workload_root):
             raise ValueError("Workload must be inside the repository workloads directory")
 
     def start(self, config, comparison_id=None, reservation=None, recommendation=None, optimization_id=None):
-        cfg = validate_config(config)
+        cfg = validate_config(config, check_paths=False)
         self.validate_paths(cfg)
+        cfg = validate_config(cfg)
         with self.lock:
             if self.reservation is not None and self.reservation != reservation:
                 raise RuntimeError("An automatic comparison owns the experiment queue")
@@ -144,7 +154,10 @@ class Jobs:
                 raise ValueError("No verified running process belongs to this run_id")
             (out / "cancel.flag").touch()
             if owned and manifest.get("runner_ready"):
-                self.process.send_signal(signal.SIGTERM)
+                try:
+                    self.process.send_signal(signal.SIGTERM)
+                except ProcessLookupError as exc:
+                    raise ValueError("Experiment has already ended") from exc
             elif external:
                 try:
                     signal_verified(manifest["runner_identity"])
@@ -161,7 +174,7 @@ class Jobs:
                 continue
             try:
                 manifest = metadata(folder / "manifest.json")
-                if "config" in manifest and "policy" in manifest["config"]:
+                if isinstance(manifest, dict) and isinstance(manifest.get("config"), dict) and "policy" in manifest["config"]:
                     owned = self.active_id == folder.name and self.process is not None and self.process.poll() is None
                     external = alive(manifest.get("runner_identity"))
                     manifest["can_stop"] = bool(manifest.get("status") == "running" and (owned or external))
