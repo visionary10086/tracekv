@@ -5,6 +5,10 @@
 
   const PAGE = document.body?.dataset?.page || "monitor";
 
+  const MAX_CHART_SAMPLES = 80;
+  const MAX_TIMELINE_ROWS = 30;
+  const MAX_CACHE_ENTRIES = 12;
+
   const state = {
     runs: [],
     comparisons: [],
@@ -16,6 +20,7 @@
     selectedOptimizationId: "",
     activeJob: null,
     timelineCursor: null,
+    timelineLoadedKey: "",
     trendData: null,
     trendPoints: [],
     trendHoverIndex: -1,
@@ -24,16 +29,42 @@
     monitorRefresh: null,
     monitorTrendKey: null,
     monitorTrendAt: 0,
+    monitorReportKey: null,
+    monitorReportAt: 0,
+    monitorOptionsKey: "",
+    lastReportView: null,
+    lastReportViewKey: "",
     reportKind: "run",
+    caches: {
+      runHistory: new Map(),
+      reportView: new Map(),
+      drawer: new Map(),
+      runArchive: new Map(),
+      comparison: new Map(),
+    },
     controllers: {
       report: null,
+      trend: null,
       runArchive: null,
+      comparison: null,
+      runsList: null,
       timeline: null,
+      monitorTick: null,
+      drawer: null,
+      expTrack: null,
+      kvCapacity: null,
     },
     reqSeq: {
       report: 0,
+      trend: 0,
       runArchive: 0,
+      comparison: 0,
+      runsList: 0,
       timeline: 0,
+      monitorTick: 0,
+      drawer: 0,
+      expTrack: 0,
+      kvCapacity: 0,
     },
     loopPacer: {
       queue: [],
@@ -45,10 +76,41 @@
       maxPct: 0,
       shownPct: 0,
       lastRound: 0,
-      history: [],
+      history: new Set(),
       cycleTimer: null,
     },
   };
+
+  function getCachedEntry(map, key) {
+    if (!map || !key || !map.has(key)) return null;
+    const val = map.get(key);
+    map.delete(key);
+    map.set(key, val);
+    return val;
+  }
+
+  function setCachedEntry(map, key, val, limit = MAX_CACHE_ENTRIES) {
+    if (!map || !key) return;
+    if (map.has(key)) map.delete(key);
+    map.set(key, val);
+    while (map.size > limit) {
+      const oldestKey = map.keys().next().value;
+      map.delete(oldestKey);
+    }
+  }
+
+  function clearRunCaches() {
+    state.caches.runHistory.clear();
+    state.caches.reportView.clear();
+    state.caches.drawer.clear();
+    state.caches.runArchive.clear();
+    state.caches.comparison.clear();
+  }
+
+  function isActiveStatus(status) {
+    const s = String(status || "").toLowerCase();
+    return s === "running" || s === "queued";
+  }
 
   function beginAbortableRequest(key) {
     if (state.controllers[key]) {
@@ -67,6 +129,18 @@
       seq,
       isStale: () => state.reqSeq[key] !== seq,
     };
+  }
+
+  function abortRequestKey(key) {
+    state.reqSeq[key] = (state.reqSeq[key] || 0) + 1;
+    if (state.controllers[key]) {
+      try {
+        state.controllers[key].abort();
+      } catch {
+        // ignore
+      }
+      state.controllers[key] = null;
+    }
   }
 
   function isAbortError(err) {
@@ -112,9 +186,16 @@
     if (target) target.textContent = value == null ? "--" : String(value);
   }
 
-  function fmtNum(value, digits = 1, unit = "") {
-    if (value === null || value === undefined || Number.isNaN(Number(value))) return "--";
+  function toFiniteNum(value) {
+    if (value === null || value === undefined || typeof value === "boolean") return null;
+    if (typeof value === "string" && value.trim() === "") return null;
     const num = Number(value);
+    return Number.isFinite(num) ? num : null;
+  }
+
+  function fmtNum(value, digits = 1, unit = "", nullText = "--") {
+    const num = toFiniteNum(value);
+    if (num === null) return nullText;
     return `${num.toFixed(digits)}${unit ? " " + unit : ""}`;
   }
 
@@ -126,11 +207,38 @@
     return String(value);
   }
 
-  function fmtSignedPct(value) {
-    if (value === null || value === undefined || Number.isNaN(Number(value))) return "--";
-    const num = Number(value);
+  function fmtSignedPct(value, digits = 1, nullText = "--") {
+    const num = toFiniteNum(value);
+    if (num === null) return nullText;
     const sign = num > 0 ? "+" : "";
-    return `${sign}${num.toFixed(1)}%`;
+    return `${sign}${num.toFixed(digits)}%`;
+  }
+
+  function fmtRatioPct(value, digits = 1, nullText = "—") {
+    const num = toFiniteNum(value);
+    if (num === null) return nullText;
+    return `${(num * 100).toFixed(digits)}%`;
+  }
+
+  function splitCsv(value) {
+    return String(value || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function withButtonBusy(btn, fn) {
+    if (!btn) return fn();
+    if (btn.dataset.busy === "1") return Promise.resolve();
+    btn.dataset.busy = "1";
+    const prevDisabled = btn.disabled;
+    btn.disabled = true;
+    return Promise.resolve()
+      .then(fn)
+      .finally(() => {
+        delete btn.dataset.busy;
+        btn.disabled = prevDisabled;
+      });
   }
 
   const isGguf = (path) => /\.gguf$/i.test(path || "");
@@ -153,18 +261,25 @@
   }
 
   function cacheLabel(cfg) {
-    if (isGguf(cfg.model_path) || cfg.backend === "llama_cpp") return "llama.cpp 原生缓存";
-    const gpu = (cfg.gpu_policy || "gpu_lru").replace("_", "-").toUpperCase();
-    const tier = cfg.policy || cfg.strategy_id || "gpu_only";
-    return tier === "gpu_only" ? gpu : `${gpu} + ${cfg.strategy_name || tier}`;
+    const c = cfg || {};
+    if (isGguf(c.model_path) || c.backend === "llama_cpp") return "llama.cpp 原生缓存";
+    const gpu = String(c.gpu_policy || "gpu_lru").replace(/_/g, "-").toUpperCase();
+    const tier = c.policy || c.strategy_id || "gpu_only";
+    if (tier === "gpu_only") return gpu;
+    const tierLabel = c.strategy_name || (String(tier).startsWith("cpu_") ? String(tier).replace(/_/g, "-").toUpperCase() : tier);
+    return `${gpu} + ${tierLabel}`;
+  }
+
+  function fmtIdTimePart(id, sliceLen = 12) {
+    const str = String(id || "");
+    const tMatch = str.match(/T(\d{2})(\d{2})(\d{2})Z/);
+    return tMatch ? `${tMatch[1]}:${tMatch[2]}:${tMatch[3]}` : str.slice(0, sliceLen);
   }
 
   function fmtShortRunOption(run) {
     const cfg = run.config || {};
     const policy = cacheLabel(cfg);
-    const id = String(run.run_id || "");
-    const tMatch = id.match(/T(\d{2})(\d{2})(\d{2})Z/);
-    const timePart = tMatch ? `${tMatch[1]}:${tMatch[2]}:${tMatch[3]}` : id.slice(0, 12);
+    const timePart = fmtIdTimePart(run.run_id, 12);
     const st =
       run.status === "completed"
         ? "完成"
@@ -177,9 +292,7 @@
   }
 
   function fmtShortCompOption(comp) {
-    const id = String(comp.comparison_id || "");
-    const tMatch = id.match(/T(\d{2})(\d{2})(\d{2})Z/);
-    const timePart = tMatch ? `${tMatch[1]}:${tMatch[2]}:${tMatch[3]}` : id.slice(0, 14);
+    const timePart = fmtIdTimePart(comp.comparison_id, 14);
     const reps = comp.repetitions ?? comp.config?.repetitions ?? "-";
     return `对照 ${timePart} · ${reps}轮 (${comp.status || "-"})`;
   }
@@ -286,8 +399,8 @@
   function setKpiWithUnit(sel, val, digits = 1, unit = "") {
     const node = typeof sel === "string" ? qs(sel) : sel;
     if (!node) return;
-    const n = Number(val);
-    if (val === null || val === undefined || val === "" || Number.isNaN(n)) {
+    const n = toFiniteNum(val);
+    if (n === null) {
       node.classList.add("is-empty");
       node.textContent = unit ? `-- ${unit}` : "--";
       return;
@@ -439,10 +552,24 @@
   async function openRunDetailDrawer(drawerEl, runId, extraTrendItem = null, prevRunId = "") {
     if (!drawerEl || !runId) return;
     drawerEl.hidden = false;
-    drawerEl.replaceChildren(el("div", { class: "section-sub", text: `正在加载 ${runId} 的详细参数调整与报告…` }));
+    const req = beginAbortableRequest("drawer");
+    const cacheKey = `${runId}|${prevRunId || ""}`;
+    let rv = getCachedEntry(state.caches.drawer, cacheKey);
+
+    if (!rv) {
+      drawerEl.replaceChildren(el("div", { class: "section-sub", text: `正在加载 ${runId} 的详细参数调整与报告…` }));
+    }
 
     try {
-      const rv = await apiJson(`/api/v1/runs/${encodeURIComponent(runId)}/report-view?compare_to=prev`);
+      if (!rv) {
+        rv = await apiJson(`/api/v1/runs/${encodeURIComponent(runId)}/report-view?compare_to=prev`, {
+          signal: req.signal,
+        });
+        if (req.isStale()) return;
+        if (!isActiveStatus(rv?.basic?.status)) {
+          setCachedEntry(state.caches.drawer, cacheKey, rv);
+        }
+      }
 
       const basic = rv.basic || {};
       const decision = basic.final_decision || {};
@@ -543,7 +670,7 @@
 
       if (issues.length) {
         parts.push(
-          el("div", { class: "issue-list" }, issues.slice(0, 4).map((iss) =>
+          el("div", { class: "issue-list" }, issues.slice(0, MAX_DRAWER_ISSUES).map((iss) =>
             el("div", { class: `issue-item ${iss.severity || "info"}` }, [
               el("strong", { class: "text-xs text-strong", title: iss.diagnosisCode, text: iss.title || "诊断项" }),
               el("span", { class: "section-sub", text: iss.detail || "" }),
@@ -554,6 +681,7 @@
 
       drawerEl.replaceChildren(...parts);
     } catch (err) {
+      if (isAbortError(err) || req.isStale()) return;
       drawerEl.replaceChildren(el("div", { class: "issue-item critical", text: `加载详情失败：${err.message}` }));
     }
   }
@@ -833,11 +961,32 @@
     );
   }
 
+  const STAGE_ORDER = ["collect", "diagnose", "strategy", "controller", "evaluate", "report"];
+
+  function countStageStates(stageMap) {
+    let doneCount = 0;
+    let runningCount = 0;
+    for (const key of STAGE_ORDER) {
+      const cls = stageToNodeClass(stageMap?.[key]?.status);
+      if (cls === "state-ok" || cls === "state-warn" || cls === "state-alert") doneCount += 1;
+      if (cls === "state-running") runningCount += 1;
+    }
+    return { doneCount, runningCount };
+  }
+
   function animateEdgeDraw(edgeEl, durationMs = 260) {
     if (!edgeEl || prefersReducedMotion() || document.hidden || typeof edgeEl.getTotalLength !== "function") {
       return 0;
     }
     try {
+      if (edgeEl._pulseAnim) {
+        try {
+          edgeEl._pulseAnim.cancel();
+        } catch {
+          // ignore
+        }
+        edgeEl._pulseAnim = null;
+      }
       const len = edgeEl.getTotalLength();
       if (!len || !Number.isFinite(len)) return 0;
       const dur = Math.max(120, Number(durationMs) || 260);
@@ -848,11 +997,15 @@
         [{ strokeDashoffset: `${len}` }, { strokeDashoffset: "0" }],
         { duration: dur, easing: "ease-out", fill: "forwards" }
       );
-      anim.onfinish = () => {
+      edgeEl._pulseAnim = anim;
+      const cleanup = () => {
+        if (edgeEl._pulseAnim === anim) edgeEl._pulseAnim = null;
         edgeEl.style.strokeDasharray = "";
         edgeEl.style.strokeDashoffset = "";
         edgeEl.classList.remove("pulse");
       };
+      anim.onfinish = cleanup;
+      anim.oncancel = cleanup;
       return dur;
     } catch {
       return 0;
@@ -883,14 +1036,7 @@
       cycleCount,
     } = snapshot;
 
-    const stageOrder = ["collect", "diagnose", "strategy", "controller", "evaluate", "report"];
-    let doneCount = 0;
-    let runningCount = 0;
-    for (const key of stageOrder) {
-      const cls = stageToNodeClass(stageMap[key]?.status);
-      if (cls === "state-ok" || cls === "state-warn" || cls === "state-alert") doneCount += 1;
-      if (cls === "state-running") runningCount += 1;
-    }
+    const { doneCount, runningCount } = countStageStates(stageMap);
 
     const clampedPct = Math.max(0, Math.min(100, Number.isFinite(Number(pct)) ? Number(pct) : 0));
     const displayPct = Math.round(clampedPct);
@@ -1204,6 +1350,10 @@
       window.clearTimeout(pacer.timer);
       pacer.timer = null;
     }
+    if (pacer.cycleTimer) {
+      window.clearTimeout(pacer.cycleTimer);
+      pacer.cycleTimer = null;
+    }
   }
 
   function pumpLoopPacer() {
@@ -1220,7 +1370,7 @@
 
     const shown = frame.final ? frame.pct : Math.max(pacer.shownPct, frame.pct);
     pacer.shownPct = shown;
-    if (frame.node) pacer.history.push(frame.node);
+    if (frame.node) pacer.history.add(frame.node);
     pacer.current = { ...frame.snapshot, activeNode: frame.node || frame.snapshot.activeNode, pct: shown };
 
     const isDecisionStep = LOOP_KEY_BRANCH_NODES.has(frame.node);
@@ -1255,13 +1405,14 @@
       pacer.maxPct = 0;
       pacer.shownPct = 0;
       pacer.lastRound = 0;
-      pacer.history = [];
+      pacer.history.clear();
     }
     if (runKey) pacer.runKey = runKey;
 
     const targetRound = Number(targetSnapshot.round || 0);
     const roundAdvanced = targetRound > pacer.lastRound && pacer.lastRound > 0;
     if (targetRound > pacer.lastRound) pacer.lastRound = targetRound;
+    if (roundAdvanced) pacer.history.clear();
 
     const rawPct = Number(targetSnapshot.pct || 0);
     const targetPct = targetSnapshot.isRunning
@@ -1274,7 +1425,7 @@
       stopCollectSubLoop();
       pacer.queue = [];
       pacer.shownPct = targetPct;
-      if (targetSnapshot.activeNode) pacer.history.push(targetSnapshot.activeNode);
+      if (targetSnapshot.activeNode) pacer.history.add(targetSnapshot.activeNode);
       pacer.current = { ...targetSnapshot, pct: targetPct };
       applyLoopSnapshot({
         ...targetSnapshot,
@@ -1435,18 +1586,13 @@
       else stageMap.collect = { status: "running", note: "正在采样运行" };
     }
 
-    const stageOrder = ["collect", "diagnose", "strategy", "controller", "evaluate", "report"];
-    let doneCount = 0;
-    for (const key of stageOrder) {
-      const cls = stageToNodeClass(stageMap[key]?.status);
-      if (cls === "state-ok" || cls === "state-warn" || cls === "state-alert") doneCount += 1;
-    }
-
+    const { doneCount } = countStageStates(stageMap);
+    const stageLen = STAGE_ORDER.length;
     const fallbackPct = isRunning
-      ? Math.max(18, Math.min(92, Math.round(((doneCount + 0.5) / stageOrder.length) * 100)))
+      ? Math.max(18, Math.min(92, Math.round(((doneCount + 0.5) / stageLen) * 100)))
       : doneCount === 0
       ? 0
-      : Math.round((doneCount / stageOrder.length) * 100);
+      : Math.round((doneCount / stageLen) * 100);
     const pct = opts.progressPct != null && Number.isFinite(Number(opts.progressPct))
       ? Number(opts.progressPct)
       : fallbackPct;
@@ -1510,10 +1656,15 @@
     return _chartThemeCache;
   }
 
-  function prepareCanvas(canvas) {
+  function computeCanvasSize(canvas) {
     const dpr = window.devicePixelRatio || 1;
     const w = Math.max(320, canvas.clientWidth || Number(canvas.getAttribute("width")) || 640);
     const h = Math.max(150, canvas.clientHeight || Number(canvas.getAttribute("height")) || 220);
+    return { dpr, w, h };
+  }
+
+  function prepareCanvas(canvas, dims = computeCanvasSize(canvas)) {
+    const { dpr, w, h } = dims;
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
       canvas.width = Math.round(w * dpr);
       canvas.height = Math.round(h * dpr);
@@ -1521,12 +1672,30 @@
     const ctx = canvas.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
-    return { ctx, w, h };
+    return { ctx, w, h, dpr };
+  }
+
+  function drawCanvasEmptyText(ctx, w, h, text, fontSize = 13) {
+    const th = chartTheme();
+    ctx.fillStyle = th.text3;
+    ctx.font = `${fontSize}px ${th.font}`;
+    ctx.textAlign = "center";
+    ctx.fillText(text, w / 2, h / 2);
   }
 
   function drawLineSeriesChart(canvas, seriesList, emptyText = "等待采样数据…") {
     if (!canvas) return;
-    const { ctx, w, h } = prepareCanvas(canvas);
+    const dims = computeCanvasSize(canvas);
+    const sig = [
+      dims.w,
+      dims.h,
+      dims.dpr,
+      emptyText,
+      ...seriesList.map((s) => `${s.label}:${s.color}:${(s.values || []).map((v) => (typeof v === "number" && Number.isFinite(v) ? v.toFixed(3) : "")).join(",")}`),
+    ].join("|");
+    if (canvas._renderSig === sig) return;
+
+    const { ctx, w, h } = prepareCanvas(canvas, dims);
     const pad = { top: 28, right: 16, bottom: 26, left: 44 };
     const pw = w - pad.left - pad.right;
     const ph = h - pad.top - pad.bottom;
@@ -1540,15 +1709,17 @@
 
     const th = chartTheme();
     if (!validValues.length) {
-      ctx.fillStyle = th.text3;
-      ctx.font = `13px ${th.font}`;
-      ctx.textAlign = "center";
-      ctx.fillText(emptyText, w / 2, h / 2);
+      drawCanvasEmptyText(ctx, w, h, emptyText, 13);
+      canvas._renderSig = sig;
       return;
     }
 
     const minV = 0;
-    const maxV = Math.max(10, ...validValues) * 1.15;
+    let maxRaw = 10;
+    for (const v of validValues) {
+      if (v > maxRaw) maxRaw = v;
+    }
+    const maxV = maxRaw * 1.15;
 
     ctx.strokeStyle = th.grid;
     ctx.lineWidth = 1;
@@ -1598,6 +1769,7 @@
       });
       ctx.stroke();
     });
+    canvas._renderSig = sig;
   }
 
   function extractSampleMetrics(s) {
@@ -1627,7 +1799,7 @@
   function drawCharts(samples) {
     const resCanvas = qs("#resource-chart");
     const kvCanvas = qs("#kv-chart");
-    const list = Array.isArray(samples) ? samples.slice(-80) : [];
+    const list = Array.isArray(samples) ? samples.slice(-MAX_CHART_SAMPLES) : [];
 
     const extracted = list.map(extractSampleMetrics);
     const cpu = extracted.map((m) => m.cpuPct);
@@ -1658,14 +1830,22 @@
   function drawEvents(events) {
     const canvas = qs("#events-chart");
     if (!canvas) return;
-    const { ctx, w, h } = prepareCanvas(canvas);
+    const list = Array.isArray(events) ? events.slice(0, MAX_CHART_SAMPLES) : [];
+    const dims = computeCanvasSize(canvas);
+    const sig = [
+      dims.w,
+      dims.h,
+      dims.dpr,
+      list.length,
+      ...list.map((ev) => `${ev?.layer || ev?.source || ""}:${ev?.metric || ev?.event_type || ""}:${ev?.timestamp ?? ev?.ts ?? ""}`),
+    ].join("|");
+    if (canvas._renderSig === sig) return;
+
+    const { ctx, w, h } = prepareCanvas(canvas, dims);
     const th = chartTheme();
-    const list = Array.isArray(events) ? events.slice(0, 80) : [];
     if (!list.length) {
-      ctx.fillStyle = th.text3;
-      ctx.font = `12px ${th.font}`;
-      ctx.textAlign = "center";
-      ctx.fillText("暂无时间线事件", w / 2, h / 2);
+      drawCanvasEmptyText(ctx, w, h, "暂无时间线事件", 12);
+      canvas._renderSig = sig;
       return;
     }
 
@@ -1711,6 +1891,7 @@
       ctx.arc(x, lane.y, 4, 0, Math.PI * 2);
       ctx.fill();
     });
+    canvas._renderSig = sig;
   }
 
   function drawReportChart(reportView) {
@@ -1719,28 +1900,27 @@
     const basic = reportView?.basic || {};
     const changes = Array.isArray(reportView?.metric_changes) ? reportView.metric_changes : [];
     const findChange = (keys) => changes.find((m) => keys.includes(String(m.metric || "").toLowerCase()));
-    const toFiniteOrNaN = (v) => (v === null || v === undefined || v === "" ? NaN : Number(v));
 
     const specs = [
       {
         label: "TTFT P95",
         unit: "ms",
         lowerIsBetter: true,
-        val: toFiniteOrNaN(basic.ttft_p95_ms),
+        val: toFiniteNum(basic.ttft_p95_ms),
         change: findChange(["client_ttft_ms_p95", "ttft_p95_ms", "ttft_p95"]),
       },
       {
         label: "E2E P95",
         unit: "ms",
         lowerIsBetter: true,
-        val: toFiniteOrNaN(basic.e2e_p95_ms),
+        val: toFiniteNum(basic.e2e_p95_ms),
         change: findChange(["client_e2e_ms_p95", "e2e_p95_ms", "e2e_p95"]),
       },
       {
         label: "吞吐量",
         unit: "tok/s",
         lowerIsBetter: false,
-        val: toFiniteOrNaN(basic.throughput_tok_s),
+        val: toFiniteNum(basic.throughput_tok_s),
         change: findChange(["successful_output_tokens_per_second", "throughput_tok_s", "throughput"]),
       },
     ];
@@ -1750,7 +1930,7 @@
       !(reportView?.rounds || []).length &&
       String(basic.status).toLowerCase() !== "running";
 
-    if (!specs.some((s) => Number.isFinite(s.val) && s.val >= 0)) {
+    if (!specs.some((s) => s.val !== null && s.val >= 0)) {
       container.replaceChildren(
         el("div", {
           class: "empty-inline",
@@ -1761,12 +1941,13 @@
     }
 
     const cards = specs.map((s) => {
-      const cur = Number.isFinite(s.val) && s.val >= 0 ? s.val : null;
-      const baseRaw = s.change?.baseline;
-      const hasBase = baseRaw !== null && baseRaw !== undefined && baseRaw !== "" && Number.isFinite(Number(baseRaw)) && Number(baseRaw) > 0;
-      const base = hasBase ? Number(baseRaw) : null;
-      const pct = cur == null ? null : s.change?.relative_change_pct != null
-        ? Number(s.change.relative_change_pct)
+      const cur = s.val !== null && s.val >= 0 ? s.val : null;
+      const baseNum = toFiniteNum(s.change?.baseline);
+      const hasBase = baseNum !== null && baseNum > 0;
+      const base = hasBase ? baseNum : null;
+      const relChange = toFiniteNum(s.change?.relative_change_pct);
+      const pct = cur == null ? null : relChange !== null
+        ? relChange
         : hasBase
         ? ((cur - base) / base) * 100
         : null;
@@ -1775,8 +1956,8 @@
       const pillTone = pct == null ? "pill-neutral" : isGood ? "pill-ok" : isBad ? "pill-alert" : "pill-neutral";
       const pillText = cur == null ? "未采集" : pct != null ? fmtSignedPct(pct) : optBaselineOnly ? "基线收敛" : "单次基线";
 
-      const maxV = Math.max(cur, base || 0, 1);
-      const curPx = cur > 0 ? Math.max(10, Math.round((cur / maxV) * 64)) : 0;
+      const maxV = Math.max(cur ?? 0, base || 0, 1);
+      const curPx = cur != null && cur > 0 ? Math.max(10, Math.round((cur / maxV) * 64)) : 0;
       const basePx = hasBase ? Math.max(10, Math.round((base / maxV) * 64)) : 0;
 
       const bars = [];
@@ -1824,16 +2005,26 @@
   function drawTrendChart(trendData) {
     const canvas = qs("#trend-chart");
     if (!canvas) return;
-    const { ctx, w, h } = prepareCanvas(canvas);
-    const th = chartTheme();
     const items = Array.isArray(trendData?.items) ? trendData.items : [];
+    const dims = computeCanvasSize(canvas);
+    const sig = [
+      dims.w,
+      dims.h,
+      dims.dpr,
+      trendData?.best_run_id || "",
+      state.trendHoverIndex,
+      state.trendSelectedRunId,
+      ...items.map((it) => `${it.run_id}:${toFiniteNum(it.composite_score) ?? ""}:${toFiniteNum(it.delta_vs_prev_pct) ?? ""}:${it.decision_code || ""}`),
+    ].join("|");
+    if (canvas._renderSig === sig && (!items.length || state.trendPoints.length > 0)) return;
+
+    const { ctx, w, h } = prepareCanvas(canvas, dims);
+    const th = chartTheme();
     state.trendPoints = [];
 
     if (!items.length) {
-      ctx.fillStyle = th.text3;
-      ctx.font = `13px ${th.font}`;
-      ctx.textAlign = "center";
-      ctx.fillText("暂无足够历史运行记录以绘制收益曲线", w / 2, h / 2);
+      drawCanvasEmptyText(ctx, w, h, "暂无足够历史运行记录以绘制收益曲线", 13);
+      canvas._renderSig = sig;
       return;
     }
 
@@ -1841,16 +2032,13 @@
     const pw = w - pad.left - pad.right;
     const ph = h - pad.top - pad.bottom;
 
-    const finiteScore = (v) => (v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v)) ? Number(v) : null);
-    const validScores = items.map((it) => finiteScore(it.composite_score)).filter((v) => v !== null);
+    const validScores = items.map((it) => toFiniteNum(it.composite_score)).filter((v) => v !== null);
     if (!validScores.length) {
-      ctx.fillStyle = th.text3;
-      ctx.font = `13px ${th.font}`;
-      ctx.textAlign = "center";
-      ctx.fillText("暂无有效综合得分数据以绘制收益曲线", w / 2, h / 2);
+      drawCanvasEmptyText(ctx, w, h, "暂无有效综合得分数据以绘制收益曲线", 13);
+      canvas._renderSig = sig;
       return;
     }
-    const baseScore = finiteScore(items[0].composite_score) ?? validScores[0];
+    const baseScore = toFiniteNum(items[0].composite_score) ?? validScores[0];
     const rawMin = Math.min(...validScores, baseScore);
     const rawMax = Math.max(...validScores, baseScore);
     const step = rawMax - rawMin > 70 ? 20 : 10;
@@ -1889,7 +2077,7 @@
 
     const coords = items.map((item, idx) => {
       const x = pad.left + (items.length === 1 ? pw / 2 : (idx / (items.length - 1)) * pw);
-      const sc = finiteScore(item.composite_score);
+      const sc = toFiniteNum(item.composite_score);
       const y = sc == null ? null : pad.top + ph - ((sc - minS) / (maxS - minS)) * ph;
       return { x, y, item, idx };
     });
@@ -1991,6 +2179,7 @@
         ctx.fillText(lbl, p.x, h - 14);
       }
     });
+    canvas._renderSig = sig;
   }
 
   function bindTrendInteractions() {
@@ -2044,9 +2233,11 @@
     });
 
     canvas.addEventListener("mouseleave", () => {
-      state.trendHoverIndex = -1;
       tooltip.classList.remove("visible");
-      drawTrendChart(state.trendData);
+      if (state.trendHoverIndex !== -1) {
+        state.trendHoverIndex = -1;
+        drawTrendChart(state.trendData);
+      }
     });
 
     canvas.addEventListener("click", (ev) => {
@@ -2099,10 +2290,9 @@
     setText("#home-delta-sub", `最新 ${latest.run_id} 对比上一次 ${prev.run_id}${grpTag}`);
 
     const safeDeltaPct = (cur, base) => {
-      if (cur === null || cur === undefined || cur === "" || base === null || base === undefined || base === "") return null;
-      const c = Number(cur);
-      const b = Number(base);
-      if (!Number.isFinite(c) || !Number.isFinite(b) || b <= 0) return null;
+      const c = toFiniteNum(cur);
+      const b = toFiniteNum(base);
+      if (c === null || b === null || b <= 0) return null;
       return ((c - b) / b) * 100;
     };
     const scoreDelta = latest.delta_vs_prev_pct;
@@ -2152,13 +2342,15 @@
     );
   }
 
-  function refreshMonitorTick(overview) {
-    if (!state.monitorRefresh) {
-      state.monitorRefresh = runMonitorTick(overview).finally(() => {
-        state.monitorRefresh = null;
-      });
+  function refreshMonitorTick(overview, { force = false } = {}) {
+    if (!force && state.monitorRefresh) {
+      return state.monitorRefresh;
     }
-    return state.monitorRefresh;
+    const p = runMonitorTick(overview).finally(() => {
+      if (state.monitorRefresh === p) state.monitorRefresh = null;
+    });
+    state.monitorRefresh = p;
+    return p;
   }
 
   function renderTrials(box, rv, latestOnly = false) {
@@ -2172,7 +2364,9 @@
     const note = text => el("div", {class: "section-sub", text});
     const rows = [];
     const badge = box.querySelector("summary .pill");
-    badge.textContent = rounds.length ? rounds.length + " 轮" : running ? "采集基线" : "未执行对照";
+    if (badge) {
+      badge.textContent = rounds.length ? rounds.length + " 轮" : running ? "采集基线" : "未执行对照";
+    }
     if (!rounds.length) rows.push(note(running ? "正在采集基线，等待连续监测窗口选出候选策略。" :
       rv.basic?.final_decision?.label || "未执行对照"));
     for (const r of latestOnly ? rounds.slice(-1) : rounds) {
@@ -2190,11 +2384,11 @@
         s.samples != null && s.samples + " 次采样",
         s.preview?.id && "试算首选 " + s.preview.id,
         s.selected?.id && "实际选择 " + s.selected.id,
-        m.prefix_hit_ratio != null && "本地命中率 " + (100*m.prefix_hit_ratio).toFixed(1) + "%",
-        m.total_hit_ratio != null && "总命中率 " + (100*m.total_hit_ratio).toFixed(1) + "%",
+        m.prefix_hit_ratio != null && "本地命中率 " + fmtRatioPct(m.prefix_hit_ratio),
+        m.total_hit_ratio != null && "总命中率 " + fmtRatioPct(m.total_hit_ratio),
         m.reload_ms_p95 != null && "回载 P95 " + fmtNum(m.reload_ms_p95,1,"ms"),
       ].filter(Boolean);
-      if (latestOnly) badge.textContent = "第 " + r.round + " 轮 · " + label;
+      if (latestOnly && badge) badge.textContent = "第 " + r.round + " 轮 · " + label;
       const card = el("div",{class:"glass-inset mb-3 break-all"},[
         el("div",{class:"flex-between flex-wrap mb-2"},[
           el("strong",{text:"第 " + r.round + " 轮 · " + title}),
@@ -2213,8 +2407,9 @@
         pairs.forEach(({baseline:a,candidate:b,repeat},idx)=>{
           const before = a?.request_summary, after = b?.request_summary;
           const compare = (key, n=1) => [before,after].map(x=>x?.[key] == null ? "—" : fmtNum(x[key],n)).join(" → ");
-          const x = before?.client_ttft_ms_p95, y = after?.client_ttft_ms_p95;
-          const gain = x > 0 && y != null ? (x-y)/x*100 : null;
+          const x = toFiniteNum(before?.client_ttft_ms_p95);
+          const y = toFiniteNum(after?.client_ttft_ms_p95);
+          const gain = x !== null && x > 0 && y !== null ? ((x - y) / x) * 100 : null;
           const checked = !!(a?.output_digest && b?.output_digest);
           const equal = checked && a.output_digest === b.output_digest;
           const match = !checked ? (a && b ? "缺少摘要" : "待核对") : !equal ? "不一致" :
@@ -2248,7 +2443,7 @@
     if (!running && rp.stop_label) rows.push(note("停止原因 · " + rp.stop_label));
     if (latestOnly && rv.id) rows.push(el("a", {class:"text-xs text-strong",
       href:"/report?optimization_id=" + encodeURIComponent(rv.id) + "#rpt-window-selection", text:"查看完整闭环 →"}));
-    box.querySelector(".collapse-body").replaceChildren(...rows);
+    box.querySelector(".collapse-body")?.replaceChildren(...rows);
     if (box.dataset.task !== (rv.id || "")) {
       box.dataset.task = rv.id || "";
       box.open = location.hash === "#" + box.id;
@@ -2257,8 +2452,10 @@
   }
 
   async function runMonitorTick(overview) {
+    const req = beginAbortableRequest("monitorTick");
     try {
-      const data = overview || await apiJson("/api/v1/monitor/overview");
+      const data = overview || await apiJson("/api/v1/monitor/overview", { signal: req.signal });
+      if (req.isStale()) return false;
       state.runs = data.runs || [];
       state.comparisons = data.comparisons || [];
       const optimizations = data.optimizations || [];
@@ -2283,6 +2480,8 @@
 
       const isRunning = Boolean(state.activeJob);
       if (previous && !isRunning) {
+        state.caches.runHistory.delete(previous.id);
+        state.caches.reportView.delete(`${previous.kind}:${previous.id}`);
         const ended = previous.kind === "optimization" && optimizations.find(o => o.optimization_id === previous.id);
         const label = {cancelled:"已取消", paused:"已暂停", interrupted:"已中断", failed:"执行失败", completed:"已完成"};
         showToast("#home-action-toast", [
@@ -2299,7 +2498,7 @@
       const pauseBtn = qs("#home-pause-btn");
       const resumeBtn = qs("#home-resume-btn");
       const stopBtn = qs("#home-stop-btn");
-      if (stopBtn) stopBtn.disabled = !isRunning;
+      if (stopBtn && stopBtn.dataset.busy !== "1") stopBtn.disabled = !isRunning;
       if (pauseBtn) pauseBtn.hidden = !runningOpt;
       if (resumeBtn) {
         resumeBtn.hidden = isRunning || !resumableOpt;
@@ -2346,15 +2545,28 @@
       setText("#sidebar-live-text", isRunning ? `正在优化：${state.activeJob.id}` : "实时采样连接正常");
 
       const ctxRunId = qs("#run-context")?.value || runningRun?.run_id || "";
-      const histUrl = ctxRunId ? `/api/v1/runs/${encodeURIComponent(ctxRunId)}/history` : "/api/v1/history";
-      const hist = await apiJson(histUrl + "?compact=true").catch(() => ({ samples: [], source_status: {} }));
-      const samples = hist.samples || [];
+      const selectedRun = state.runs.find((r) => r.run_id === ctxRunId);
+      const isImmutableHistory = Boolean(ctxRunId && selectedRun && !isActiveStatus(selectedRun.status));
+      let hist = isImmutableHistory ? getCachedEntry(state.caches.runHistory, ctxRunId) : null;
+      if (!hist) {
+        const histUrl = ctxRunId ? `/api/v1/runs/${encodeURIComponent(ctxRunId)}/history` : "/api/v1/history";
+        hist = await apiJson(histUrl + "?compact=true", { signal: req.signal }).catch((err) => {
+          if (isAbortError(err)) throw err;
+          return { samples: [], source_status: {} };
+        });
+        if (req.isStale()) return isRunning;
+        if (isImmutableHistory && Array.isArray(hist?.samples)) {
+          setCachedEntry(state.caches.runHistory, ctxRunId, hist);
+        }
+      }
+      const rawSamples = Array.isArray(hist.samples) ? hist.samples : [];
+      const samples = rawSamples.slice(-MAX_CHART_SAMPLES);
 
       const liveChartsDetails = qs("#live-charts-panel");
       if (liveChartsDetails && isRunning && !liveChartsDetails.open) {
         liveChartsDetails.open = true;
       }
-      setText("#sample-meta-badge", isRunning ? `实时采集中 · ${samples.length} 点` : samples.length ? `已缓存 ${samples.length} 点` : "待命 · 自动展开");
+      setText("#sample-meta-badge", isRunning ? `实时采集中 · ${rawSamples.length} 点` : rawSamples.length ? `已缓存 ${rawSamples.length} 点` : "待命 · 自动展开");
       if (liveChartsDetails?.open) drawCharts(samples);
 
       const latestSample = samples[samples.length - 1];
@@ -2362,7 +2574,7 @@
       const intervalMs = latestSample?.window_ms || hist.interval_ms || 2000;
       if (latestSample) {
         setKpiWithUnit("#kpi-cpu", m.cpuPct, 1, "%");
-        setText("#kpi-cpu-sub", m.load1m != null ? `Load1m ${m.load1m} · ${samples.length} 点 (${intervalMs}ms)` : `采样 ${samples.length} 点`);
+        setText("#kpi-cpu-sub", m.load1m != null ? `Load1m ${fmtNum(m.load1m, 2)} · ${rawSamples.length} 点 (${intervalMs}ms)` : `采样 ${rawSamples.length} 点`);
         if (m.rssMb != null) {
           setKpiWithUnit("#kpi-mem", m.rssMb, 0, "MB");
           setText("#kpi-mem-sub", `目标进程 RSS · 主机 ${fmtNum(m.memUsedPct, 1, "%")}`);
@@ -2377,6 +2589,9 @@
         } else if (m.gpuMemPct != null) {
           setKpiWithUnit("#kpi-kv", m.gpuMemPct, 1, "%");
           setText("#kpi-kv-sub", `GPU 显存使用率 · 核心 ${fmtNum(m.gpuUtilPct, 0, "%")}`);
+        } else {
+          setText("#kpi-kv", "--");
+          setText("#kpi-kv-sub", "暂无 KV / 显存采样");
         }
       } else {
         setText("#kpi-cpu", "--");
@@ -2387,7 +2602,6 @@
         setText("#kpi-kv-sub", "暂无 KV / 显存采样");
       }
 
-      const selectedRun = state.runs.find((r) => r.run_id === ctxRunId);
       const collector = selectedRun?.sources?.sched || hist.source_status?.sched;
       const srcBox = qs("#sources");
       if (srcBox) {
@@ -2414,7 +2628,7 @@
           }
           return el("span", { class: `pill ${st === "ok" || st === "active" ? "pill-ok" : ""}`.trim(), text: `${k}: ${st}` });
         });
-        if (!badges.length) badges.push(el("span", { class: "pill", text: `样本 ${samples.length}` }));
+        if (!badges.length) badges.push(el("span", { class: "pill", text: `样本 ${rawSamples.length}` }));
         srcBox.replaceChildren(...badges);
       }
 
@@ -2435,15 +2649,18 @@
         : "";
       const trendKey = state.runs.filter((run) => run.status === "completed").slice(0, 10)
         .map((run) => run.run_id).join("|");
-      const needsTrend = state.monitorTrendKey !== trendKey || Date.now() - state.monitorTrendAt >= 30000;
+      const needsTrend = state.monitorTrendKey !== trendKey || (isRunning && Date.now() - state.monitorTrendAt >= 30000);
       const reportKey = [loopReportUrl, trackedOpt?.status, trackedOpt?.rounds, runningRun?.run_id,
-        runningRun?.phase, runningComp?.status, state.runs[0]?.status].join("|");
-      const refreshReport = !overview || state.monitorReportKey !== reportKey ||
-        Date.now() - state.monitorReportAt >= (isRunning ? 10000 : 30000);
+        runningRun?.phase, runningRun?.recorded_requests, runningComp?.status, runningComp?.completed_runs, state.runs[0]?.status].join("|");
+      const cachedReport = !isRunning && loopRunKey ? getCachedEntry(state.caches.reportView, loopRunKey) : null;
+      const refreshReport = Boolean(loopReportUrl) && !cachedReport && (
+        state.monitorReportKey !== reportKey || (isRunning && Date.now() - state.monitorReportAt >= 5000)
+      );
       const [trendRes, rvRes] = await Promise.allSettled([
-        needsTrend ? apiJson("/api/v1/reports/trend?limit=10") : Promise.resolve(null),
-        refreshReport && loopReportUrl ? apiJson(loopReportUrl) : Promise.resolve(null),
+        needsTrend ? apiJson("/api/v1/reports/trend?limit=10", { signal: req.signal }) : Promise.resolve(null),
+        refreshReport ? apiJson(loopReportUrl, { signal: req.signal }) : Promise.resolve(null),
       ]);
+      if (req.isStale()) return isRunning;
 
       if (trendRes.status === "fulfilled" && trendRes.value) {
         state.monitorTrendKey = trendKey;
@@ -2455,41 +2672,57 @@
         renderCollapsedHistoryRows(qs("#monitor-history-rows"), qs("#home-detail-drawer"), trend.items || []);
       }
 
-      if (!refreshReport) return isRunning;
-      if (rvRes.status === "fulfilled") {
-        state.monitorReportKey = reportKey;
-        state.monitorReportAt = Date.now();
+      const rv = cachedReport || (rvRes.status === "fulfilled" ? rvRes.value : null);
+      if (rv) {
+        state.lastReportView = rv;
+        state.lastReportViewKey = loopRunKey;
+        if (rvRes.status === "fulfilled" && rvRes.value) {
+          state.monitorReportKey = reportKey;
+          state.monitorReportAt = Date.now();
+          if (!isRunning && loopRunKey && !isActiveStatus(rv.basic?.status)) {
+            setCachedEntry(state.caches.reportView, loopRunKey, rv);
+          }
+        }
       }
-      renderTrials(qs("#home-trial"), rvRes.value, true);
-      if (rvRes.status === "fulfilled" && rvRes.value) {
-        const rv = rvRes.value;
-        const dec = rv.basic?.final_decision || {};
-        const decLabel = dec.label || dec.decision || rv.basic?.status || "已完成";
+
+      const activeRv = rv || (state.lastReportViewKey === loopRunKey ? state.lastReportView : null);
+      if (!refreshReport && !cachedReport && !isRunning && state.monitorReportKey === reportKey) {
+        if (activeRv && m.kvPct == null && m.gpuMemPct == null && activeRv.basic?.e2e_p95_ms != null) {
+          setKpiWithUnit("#kpi-kv", activeRv.basic.e2e_p95_ms, 1, "ms");
+          setText("#kpi-kv-sub", `待命 · 最近 E2E P95 (TTFT ${fmtNum(activeRv.basic.ttft_p95_ms, 1, "ms")})`);
+        }
+        return isRunning;
+      }
+
+      if (rv || !loopReportUrl) renderTrials(qs("#home-trial"), rv, true);
+      if (activeRv) {
+        const dec = activeRv.basic?.final_decision || {};
+        const decLabel = dec.label || dec.decision || activeRv.basic?.status || "已完成";
         const kpiDecEl = qs("#kpi-decision");
         if (kpiDecEl) {
           kpiDecEl.textContent = decLabel;
           kpiDecEl.classList.toggle("is-muted", decLabel === "待评估");
         }
         setText("#kpi-decision-sub", dec.summary || "--");
-        if (m.kvPct == null && m.gpuMemPct == null && rv.basic?.e2e_p95_ms != null) {
-          setKpiWithUnit("#kpi-kv", rv.basic.e2e_p95_ms, 1, "ms");
-          setText("#kpi-kv-sub", `待命 · 最近 E2E P95 (TTFT ${fmtNum(rv.basic.ttft_p95_ms, 1, "ms")})`);
+        if (m.kvPct == null && m.gpuMemPct == null && activeRv.basic?.e2e_p95_ms != null) {
+          setKpiWithUnit("#kpi-kv", activeRv.basic.e2e_p95_ms, 1, "ms");
+          setText("#kpi-kv-sub", `待命 · 最近 E2E P95 (TTFT ${fmtNum(activeRv.basic.ttft_p95_ms, 1, "ms")})`);
         }
-        renderLoopStages(rv.loop_stages || {}, {
+        renderLoopStages(activeRv.loop_stages || {}, {
           mode: "live",
           runKey: loopRunKey,
           decisionCode: dec.decision,
           lastRoundDecisionCode: dec.last_round_decision,
           isRunning,
-          isCompleted: String(rv.basic?.status).toLowerCase() === "completed",
+          isCompleted: String(activeRv.basic?.status).toLowerCase() === "completed",
           activePhase: runningRun?.phase || runningComp?.phase || "",
-          progressPct: rv.progress_pct,
-          activeNode: rv.progress?.active_node,
-          recordedRequests: rv.progress?.recorded_requests ?? runningRun?.recorded_requests,
-          plannedRequests: rv.progress?.planned_requests ?? runningRun?.config?.requests,
-          round: rv.round_progress?.current_round ?? rv.progress?.current_round ?? rv.progress?.finished_members,
-          maxRounds: rv.round_progress?.max_rounds ?? rv.progress?.max_rounds ?? rv.progress?.total_members,
-          rounds: rv.rounds || [],
+          progressPct: activeRv.progress_pct,
+          activeNode: activeRv.progress?.active_node,
+          recordedRequests: activeRv.progress?.recorded_requests ?? runningRun?.recorded_requests,
+          plannedRequests: activeRv.progress?.planned_requests ?? runningRun?.config?.requests,
+          round: activeRv.round_progress?.current_round ?? activeRv.progress?.current_round ?? activeRv.progress?.finished_members,
+          maxRounds: activeRv.round_progress?.max_rounds ?? activeRv.progress?.max_rounds ?? activeRv.progress?.total_members,
+          rounds: activeRv.rounds || [],
           collector: runningRun?.sources?.sched,
           liveSources: latestSample?.source_status || hist.source_status || null,
         });
@@ -2505,6 +2738,7 @@
       }
       return isRunning;
     } catch (err) {
+      if (isAbortError(err) || req.isStale()) return Boolean(state.activeJob);
       setText("#sidebar-live-text", `刷新异常：${err.message}`);
       return false;
     }
@@ -2515,34 +2749,44 @@
     if (!details || !details.open) return;
     const targetId = qs("#run-context")?.value || state.runs[0]?.run_id;
     if (!targetId) return;
+    const targetRun = state.runs.find((r) => r.run_id === targetId);
+    const tlKey = `${targetId}|${state.timelineCursor ?? ""}`;
+    if (targetRun && !isActiveStatus(targetRun.status) && state.timelineLoadedKey === tlKey) {
+      return;
+    }
     const req = beginAbortableRequest("timeline");
     try {
       const qsCursor = state.timelineCursor != null ? `&cursor=${encodeURIComponent(state.timelineCursor)}` : "";
-      const data = await apiJson(`/api/v1/runs/${encodeURIComponent(targetId)}/timeline?limit=30${qsCursor}`, {
+      const data = await apiJson(`/api/v1/runs/${encodeURIComponent(targetId)}/timeline?limit=${MAX_TIMELINE_ROWS}${qsCursor}`, {
         signal: req.signal,
       });
       if (req.isStale()) return;
-      drawEvents(data.events || []);
+      const events = Array.isArray(data.events) ? data.events.slice(0, MAX_TIMELINE_ROWS) : [];
+      drawEvents(events);
       setText("#timeline-meta", `运行 ${targetId} · 共 ${data.total_events ?? 0} 条融合事件`);
       const tbody = qs("#timeline-rows");
       if (tbody) {
         tbody.replaceChildren(
-          ...(data.events || []).slice(0, 30).map((ev) =>
-            el("tr", {}, [
-              el("td", { class: "mono", text: String(ev.timestamp ?? ev.ts ?? ev.timestamp_ns ?? "-") }),
-              el("td", { text: ev.layer || ev.source || "-" }),
-              el("td", { class: "mono", text: ev.metric || ev.event_type || ev.kind || "-" }),
-              el("td", { text: JSON.stringify(ev.data || ev.payload || ev.summary || {}) }),
-            ])
-          )
+          ...events.map((ev) => {
+            const safeEv = ev || {};
+            const detailStr = JSON.stringify(safeEv.data || safeEv.payload || safeEv.summary || {});
+            return el("tr", {}, [
+              el("td", { class: "mono", text: String(safeEv.timestamp ?? safeEv.ts ?? safeEv.timestamp_ns ?? "-") }),
+              el("td", { text: safeEv.layer || safeEv.source || "-" }),
+              el("td", { class: "mono", text: safeEv.metric || safeEv.event_type || safeEv.kind || "-" }),
+              el("td", { text: detailStr.length > 240 ? `${detailStr.slice(0, 239)}…` : detailStr }),
+            ]);
+          })
         );
       }
+      state.timelineLoadedKey = tlKey;
       const prevBtn = qs("#timeline-prev-btn");
       if (prevBtn) {
         prevBtn.disabled = data.previous_cursor == null;
         prevBtn.onclick = () => {
           if (data.previous_cursor == null) return;
           state.timelineCursor = data.previous_cursor;
+          state.timelineLoadedKey = "";
           refreshHomeTimeline();
         };
       }
@@ -2552,6 +2796,7 @@
         nextBtn.onclick = () => {
           if (data.next_cursor == null) return;
           state.timelineCursor = data.next_cursor;
+          state.timelineLoadedKey = "";
           refreshHomeTimeline();
         };
       }
@@ -2606,91 +2851,109 @@
           });
           showToast("#home-action-toast", `已启动实时实验：${run.run_id}`);
         }
-        await refreshMonitorTick();
+        await refreshMonitorTick(null, { force: true });
       } catch (err) {
         showToast("#home-action-toast", `启动失败：${err.message}`);
         btn.disabled = false;
       }
     });
 
-    qs("#home-pause-btn")?.addEventListener("click", async () => {
+    qs("#home-pause-btn")?.addEventListener("click", (ev) => {
       if (!state.activeJob || state.activeJob.kind !== "optimization") return;
-      try {
-        await apiJson(`/api/v1/optimizations/${encodeURIComponent(state.activeJob.id)}/pause`, { method: "POST" });
-        showToast("#home-action-toast", `已请求暂停闭环（当前子实验完成后保存检查点）：${state.activeJob.id}`);
-        await refreshMonitorTick();
-      } catch (err) {
-        showToast("#home-action-toast", `暂停失败：${err.message}`);
-      }
+      withButtonBusy(ev.currentTarget, async () => {
+        try {
+          await apiJson(`/api/v1/optimizations/${encodeURIComponent(state.activeJob.id)}/pause`, { method: "POST" });
+          showToast("#home-action-toast", `已请求暂停闭环（当前子实验完成后保存检查点）：${state.activeJob.id}`);
+          await refreshMonitorTick(null, { force: true });
+        } catch (err) {
+          showToast("#home-action-toast", `暂停失败：${err.message}`);
+        }
+      });
     });
 
-    qs("#home-resume-btn")?.addEventListener("click", async () => {
+    qs("#home-resume-btn")?.addEventListener("click", (ev) => {
       if (!state.resumableOpt) return;
-      try {
-        const res = await apiJson(`/api/v1/optimizations/${encodeURIComponent(state.resumableOpt.optimization_id)}/resume`, { method: "POST" });
-        showToast("#home-action-toast", `已从检查点断点恢复闭环：${res.optimization_id}`);
-        await refreshMonitorTick();
-      } catch (err) {
-        showToast("#home-action-toast", `断点续跑失败：${err.message}`);
-      }
+      withButtonBusy(ev.currentTarget, async () => {
+        try {
+          const res = await apiJson(`/api/v1/optimizations/${encodeURIComponent(state.resumableOpt.optimization_id)}/resume`, { method: "POST" });
+          showToast("#home-action-toast", `已从检查点断点恢复闭环：${res.optimization_id}`);
+          await refreshMonitorTick(null, { force: true });
+        } catch (err) {
+          showToast("#home-action-toast", `断点续跑失败：${err.message}`);
+        }
+      });
     });
 
-    qs("#home-stop-btn")?.addEventListener("click", async () => {
+    qs("#home-stop-btn")?.addEventListener("click", (ev) => {
       if (!state.activeJob) return;
-      try {
-        const url =
-          state.activeJob.kind === "optimization"
-            ? `/api/v1/optimizations/${encodeURIComponent(state.activeJob.id)}/cancel`
-            : state.activeJob.kind === "comparison"
-            ? `/api/v1/comparisons/${encodeURIComponent(state.activeJob.id)}/stop`
-            : `/api/v1/runs/${encodeURIComponent(state.activeJob.id)}/stop`;
-        await apiJson(url, { method: "POST" });
-        showToast("#home-action-toast", `已发送停止请求：${state.activeJob.id}`);
-        await refreshMonitorTick();
-      } catch (err) {
-        showToast("#home-action-toast", `停止失败：${err.message}`);
-      }
+      withButtonBusy(ev.currentTarget, async () => {
+        try {
+          const url =
+            state.activeJob.kind === "optimization"
+              ? `/api/v1/optimizations/${encodeURIComponent(state.activeJob.id)}/cancel`
+              : state.activeJob.kind === "comparison"
+              ? `/api/v1/comparisons/${encodeURIComponent(state.activeJob.id)}/stop`
+              : `/api/v1/runs/${encodeURIComponent(state.activeJob.id)}/stop`;
+          await apiJson(url, { method: "POST" });
+          showToast("#home-action-toast", `已发送停止请求：${state.activeJob.id}`);
+          await refreshMonitorTick(null, { force: true });
+        } catch (err) {
+          showToast("#home-action-toast", `停止失败：${err.message}`);
+        }
+      });
     });
 
     qs("#run-context")?.addEventListener("change", () => {
       state.timelineCursor = null;
-      refreshMonitorTick();
+      state.timelineLoadedKey = "";
+      refreshMonitorTick(null, { force: true });
       refreshHomeTimeline();
     });
 
     qs("#live-charts-panel")?.addEventListener("toggle", () => {
-      if (qs("#live-charts-panel")?.open) refreshMonitorTick();
+      if (qs("#live-charts-panel")?.open) refreshMonitorTick(null, { force: true });
     });
 
     qs("#timeline-panel")?.addEventListener("toggle", refreshHomeTimeline);
 
-    let stream = null, lastIdleRefresh = 0;
+    let stream = null, lastIdleRefresh = 0, isConnected = false;
     function armFallback(delay) {
       window.clearTimeout(state.monitorTimer);
-      if (!document.hidden) state.monitorTimer = window.setTimeout(poll, delay);
+      state.monitorTimer = null;
+      if (!document.hidden && isConnected) state.monitorTimer = window.setTimeout(poll, delay);
     }
 
     async function poll() {
-      if (document.hidden) return;
+      if (document.hidden || !isConnected) return;
       const running = await refreshMonitorTick();
+      if (document.hidden || !isConnected) return;
       armFallback(stream?.readyState === 1 ? 7500 : running ? 1500 : 10000);
     }
 
     function disconnect() {
+      isConnected = false;
       window.clearTimeout(state.monitorTimer);
+      state.monitorTimer = null;
+      abortRequestKey("monitorTick");
+      stopLoopPacerTimer();
+      stopCollectSubLoop();
       stream?.close();
       stream = null;
     }
 
     function connect() {
-      if (document.hidden || stream) return;
+      if (document.hidden || isConnected) return;
+      isConnected = true;
+      window.clearTimeout(state.monitorTimer);
+      state.monitorTimer = null;
       poll();
+      syncCollectSubLoop();
       if (typeof window.EventSource !== "function") return;
       try {
         const es = new EventSource("/api/v1/events/stream?interval_ms=2500&dashboard=true");
         stream = es;
         es.onmessage = ev => {
-          if (stream !== es || document.hidden) return;
+          if (stream !== es || document.hidden || !isConnected) return;
           try {
             const data = JSON.parse(ev.data);
             if (!data.overview) return;
@@ -2703,7 +2966,7 @@
             refreshMonitorTick(data.overview);
           } catch { /* The watchdog polls if valid events stop. */ }
         };
-        es.onerror = () => { if (stream === es) armFallback(1500); };
+        es.onerror = () => { if (stream === es && isConnected) armFallback(1500); };
       } catch { /* Unsupported EventSource falls back to polling. */ }
     }
 
@@ -2716,13 +2979,21 @@
   // ---------- Trend & Report Page ----------
 
   async function loadTrendSection() {
+    const req = beginAbortableRequest("trend");
     const limit = Number(qs("#trend-limit")?.value || 10);
     const groupBy = qs("#trend-group-by")?.value || "";
     const compSelect = qs("#trend-comparability-group");
     const compGroup = compSelect?.value || "";
     const qsGroup = groupBy ? `&group_by=${encodeURIComponent(groupBy)}` : "";
     const qsComp = compGroup ? `&comparability_group=${encodeURIComponent(compGroup)}` : "";
-    const trend = await apiJson(`/api/v1/reports/trend?limit=${limit}${qsGroup}${qsComp}`);
+    let trend;
+    try {
+      trend = await apiJson(`/api/v1/reports/trend?limit=${limit}${qsGroup}${qsComp}`, { signal: req.signal });
+    } catch (err) {
+      if (isAbortError(err) || req.isStale()) return;
+      throw err;
+    }
+    if (req.isStale()) return;
     state.trendData = trend;
     if (compSelect && Array.isArray(trend.comparability_groups)) {
       const currentKey = trend.comparability_group || "";
@@ -2798,20 +3069,24 @@
   async function loadSelectedReportView(kind, id) {
     if (!id) return;
     const req = beginAbortableRequest("report");
+    const cacheKey = `${kind}:${id}`;
+    const cachedBundle = getCachedEntry(state.caches.reportView, cacheKey);
     const url =
       kind === "comparison"
         ? `/api/v1/comparisons/${encodeURIComponent(id)}/report-view`
         : kind === "optimization"
         ? `/api/v1/optimizations/${encodeURIComponent(id)}/report-view`
         : `/api/v1/runs/${encodeURIComponent(id)}/report-view`;
-    let rv;
-    try {
-      rv = await apiJson(url, { signal: req.signal });
-    } catch (err) {
-      if (isAbortError(err) || req.isStale()) return;
-      throw err;
+    let rv = cachedBundle?.rv || null;
+    if (!rv) {
+      try {
+        rv = await apiJson(url, { signal: req.signal });
+      } catch (err) {
+        if (isAbortError(err) || req.isStale()) return;
+        throw err;
+      }
+      if (req.isStale()) return;
     }
-    if (req.isStale()) return;
     const basic = rv.basic || {};
     const decision = basic.final_decision || {};
 
@@ -2893,15 +3168,14 @@
       if (rv.kind === "optimization" && Array.isArray(rv.rounds) && rv.rounds.length) {
         const lr = rv.rounds[rv.rounds.length - 1];
         const deltaPills = [];
-        const fmtPct = (v) => (typeof v === "number" && Number.isFinite(v) ? `${v >= 0 ? "+" : ""}${v.toFixed(2)}%` : null);
         if (lr.vs_baseline) {
-          const t = fmtPct(lr.vs_baseline.ttft_p95_gain_pct);
-          const th = fmtPct(lr.vs_baseline.throughput_gain_pct);
+          const t = fmtSignedPct(lr.vs_baseline.ttft_p95_gain_pct, 2, null);
+          const th = fmtSignedPct(lr.vs_baseline.throughput_gain_pct, 2, null);
           if (t || th) deltaPills.push(`相对本轮基线：TTFT ${t ?? "--"} · 吞吐 ${th ?? "--"}`);
         }
         if (lr.vs_initial) {
-          const t = fmtPct(lr.vs_initial.ttft_p95_gain_pct);
-          const th = fmtPct(lr.vs_initial.throughput_gain_pct);
+          const t = fmtSignedPct(lr.vs_initial.ttft_p95_gain_pct, 2, null);
+          const th = fmtSignedPct(lr.vs_initial.throughput_gain_pct, 2, null);
           if (t || th) deltaPills.push(`相对初始配置：TTFT ${t ?? "--"} · 吞吐 ${th ?? "--"}`);
         }
         if (deltaPills.length) {
@@ -2932,8 +3206,9 @@
       rounds: rv.rounds || [],
     });
 
+    let decRecord = cachedBundle?.decRecord;
     if (kind === "optimization") {
-      renderDecisionCard(qs("#rpt-decision-card"), {
+      decRecord = {
         record_id: id,
         strategy_id: basic.strategy_id,
         strategy_name: basic.strategy_name,
@@ -2941,7 +3216,10 @@
         final_decision: decision,
         config_diff: rv.config_diff || [],
         metric_changes: rv.metric_changes || [],
-      });
+      };
+      renderDecisionCard(qs("#rpt-decision-card"), decRecord);
+    } else if (decRecord !== undefined) {
+      renderDecisionCard(qs("#rpt-decision-card"), decRecord);
     } else {
       const decUrl =
         kind === "comparison"
@@ -2950,24 +3228,35 @@
       try {
         const decPayload = await apiJson(decUrl, { signal: req.signal });
         if (req.isStale()) return;
-        renderDecisionCard(qs("#rpt-decision-card"), decPayload.decision_record || decPayload);
+        decRecord = decPayload.decision_record || decPayload;
+        renderDecisionCard(qs("#rpt-decision-card"), decRecord);
       } catch (err) {
         if (isAbortError(err) || req.isStale()) return;
+        decRecord = null;
         renderDecisionCard(qs("#rpt-decision-card"), null);
       }
     }
 
-    if (rv.urls?.report_md && rv.urls?.report_md_available !== false) {
+    let mdText = cachedBundle?.mdText;
+    if (mdText !== undefined) {
+      setText("#rpt-markdown-body", mdText);
+    } else if (rv.urls?.report_md && rv.urls?.report_md_available !== false) {
       try {
         const mdRes = await fetch(rv.urls.report_md, { signal: req.signal });
         if (req.isStale()) return;
-        setText("#rpt-markdown-body", mdRes.ok ? await mdRes.text() : "暂无 report.md 内容");
+        mdText = mdRes.ok ? await mdRes.text() : "暂无 report.md 内容";
+        setText("#rpt-markdown-body", mdText);
       } catch (err) {
         if (isAbortError(err) || req.isStale()) return;
         setText("#rpt-markdown-body", "读取 report.md 失败");
       }
     } else {
-      setText("#rpt-markdown-body", "暂无 report.md 内容");
+      mdText = "暂无 report.md 内容";
+      setText("#rpt-markdown-body", mdText);
+    }
+
+    if (!cachedBundle && !isActiveStatus(basic.status) && mdText !== undefined) {
+      setCachedEntry(state.caches.reportView, cacheKey, { rv, decRecord, mdText });
     }
   }
 
@@ -3025,7 +3314,7 @@
         await loadSelectedReportView(kind, id);
       } catch (err) {
         if (isAbortError(err)) return;
-        setText("#rpt-subtitle", `加载报告失败：${err.message || err}`);
+        setText("#rpt-context-sub", `加载报告失败：${err.message || err}`);
         setText("#rpt-markdown-body", `无法加载 ${kind} 报告 (${id})：${err.message || err}`);
       }
     };
@@ -3084,8 +3373,13 @@
     qs("#trend-comparability-group")?.addEventListener("change", loadTrendSection);
     qs("#trend-limit")?.addEventListener("change", loadTrendSection);
     qs("#trend-group-by")?.addEventListener("change", loadTrendSection);
+    let resizeRaf = 0;
     window.addEventListener("resize", () => {
-      if (state.trendData) drawTrendChart(state.trendData);
+      if (resizeRaf) window.cancelAnimationFrame(resizeRaf);
+      resizeRaf = window.requestAnimationFrame(() => {
+        resizeRaf = 0;
+        if (state.trendData) drawTrendChart(state.trendData);
+      });
     });
 
     if (qOpt && optSelect) {
@@ -3124,18 +3418,28 @@
     if (link) link.href = `/report?run_id=${encodeURIComponent(runId)}`;
 
     const req = beginAbortableRequest("runArchive");
-    let runData;
-    let decData;
-    try {
-      [runData, decData] = await Promise.all([
-        apiJson(`/api/v1/runs/${encodeURIComponent(runId)}`, { signal: req.signal }),
-        apiJson(`/api/v1/runs/${encodeURIComponent(runId)}/decision`, { signal: req.signal }).catch(() => null),
-      ]);
-    } catch (err) {
-      if (isAbortError(err) || req.isStale()) return;
-      throw err;
+    const cached = getCachedEntry(state.caches.runArchive, runId);
+    let runData = cached?.runData || null;
+    let decData = cached?.decData;
+    if (!runData) {
+      try {
+        [runData, decData] = await Promise.all([
+          apiJson(`/api/v1/runs/${encodeURIComponent(runId)}`, { signal: req.signal }),
+          apiJson(`/api/v1/runs/${encodeURIComponent(runId)}/decision`, { signal: req.signal }).catch((err) => {
+            if (isAbortError(err)) throw err;
+            return null;
+          }),
+        ]);
+      } catch (err) {
+        if (isAbortError(err) || req.isStale()) return;
+        setText("#detail-sub", `加载失败：${err.message}`);
+        return;
+      }
+      if (req.isStale()) return;
+      if (!isActiveStatus(runData?.manifest?.status)) {
+        setCachedEntry(state.caches.runArchive, runId, { runData, decData });
+      }
     }
-    if (req.isStale()) return;
 
     const m = runData.manifest || {};
     const cfg = m.config || {};
@@ -3229,11 +3533,42 @@
   }
 
   async function initRunsPage() {
-    async function loadAll() {
-      const [runsPayload, compsPayload] = await Promise.all([
-        apiJson("/api/v1/runs"),
-        apiJson("/api/v1/comparisons"),
-      ]);
+    async function selectComparisonArchive(comparisonId) {
+      const req = beginAbortableRequest("comparison");
+      let d = getCachedEntry(state.caches.comparison, comparisonId);
+      if (!d) {
+        setText("#comparison-detail", `正在加载 ${comparisonId}…`);
+        try {
+          d = await apiJson(`/api/v1/comparisons/${encodeURIComponent(comparisonId)}`, { signal: req.signal });
+        } catch (err) {
+          if (isAbortError(err) || req.isStale()) return;
+          setText("#comparison-detail", `加载对照批次失败：${err.message}`);
+          return;
+        }
+        if (req.isStale()) return;
+        if (!isActiveStatus(d?.status)) {
+          setCachedEntry(state.caches.comparison, comparisonId, d);
+        }
+      }
+      setText("#comparison-detail", JSON.stringify(d.summary || d, null, 2));
+    }
+
+    async function loadAll(forceRefresh = false) {
+      if (forceRefresh) clearRunCaches();
+      const req = beginAbortableRequest("runsList");
+      let runsPayload;
+      let compsPayload;
+      try {
+        [runsPayload, compsPayload] = await Promise.all([
+          apiJson("/api/v1/runs", { signal: req.signal }),
+          apiJson("/api/v1/comparisons", { signal: req.signal }),
+        ]);
+      } catch (err) {
+        if (isAbortError(err) || req.isStale()) return;
+        setText("#detail-sub", `刷新列表失败：${err.message}`);
+        return;
+      }
+      if (req.isStale()) return;
       state.runs = runsPayload.runs || [];
       state.comparisons = compsPayload.comparisons || [];
       renderRunsList();
@@ -3251,10 +3586,7 @@
                   {
                     type: "button",
                     class: "run-item",
-                    onclick: async () => {
-                      const d = await apiJson(`/api/v1/comparisons/${encodeURIComponent(c.comparison_id)}`);
-                      setText("#comparison-detail", JSON.stringify(d.summary || d, null, 2));
-                    },
+                    onclick: () => selectComparisonArchive(c.comparison_id),
                   },
                   [
                     el("strong", { class: "mono", text: c.comparison_id }),
@@ -3268,19 +3600,21 @@
     }
 
     qs("#run-search")?.addEventListener("input", renderRunsList);
-    qs("#refresh-runs-btn")?.addEventListener("click", loadAll);
-    qs("#reanalyze-button")?.addEventListener("click", async () => {
+    qs("#refresh-runs-btn")?.addEventListener("click", (ev) => {
+      withButtonBusy(ev.currentTarget, () => loadAll(true));
+    });
+    qs("#reanalyze-button")?.addEventListener("click", (ev) => {
       if (!state.selectedRunId) return;
-      const btn = qs("#reanalyze-button");
-      if (btn) btn.disabled = true;
-      try {
-        await apiJson(`/api/v1/runs/${encodeURIComponent(state.selectedRunId)}/analyze`, { method: "POST" });
-        await selectRunArchive(state.selectedRunId);
-      } catch (err) {
-        setText("#detail-sub", `重新诊断失败：${err.message}`);
-      } finally {
-        if (btn) btn.disabled = false;
-      }
+      withButtonBusy(ev.currentTarget, async () => {
+        try {
+          await apiJson(`/api/v1/runs/${encodeURIComponent(state.selectedRunId)}/analyze`, { method: "POST" });
+          state.caches.runArchive.delete(state.selectedRunId);
+          state.caches.drawer.clear();
+          await selectRunArchive(state.selectedRunId);
+        } catch (err) {
+          setText("#detail-sub", `重新诊断失败：${err.message}`);
+        }
+      });
     });
 
     await loadAll();
@@ -3289,10 +3623,8 @@
   // ---------- Experiments Workbench Page ----------
 
   function collectRunFormConfig() {
-    const optNum = (sel) => {
-      const raw = qs(sel)?.value?.trim();
-      return raw ? Number(raw) : null;
-    };
+    const optNum = (sel) => toFiniteNum(qs(sel)?.value);
+    const numOr = (sel, fb) => toFiniteNum(qs(sel)?.value) ?? fb;
     let monitoringProfile = undefined;
     const rawProfile = qs("#monitoring-profile")?.value?.trim();
     if (rawProfile) {
@@ -3304,7 +3636,7 @@
     }
 
     const policy = qs("#policy")?.value || "gpu_only";
-    const cpuBlocksRaw = Number(qs("#cpu-kv-blocks")?.value ?? 0);
+    const cpuBlocksRaw = numOr("#cpu-kv-blocks", 0);
     return {
       model_path: qs("#model-path")?.value?.trim() || "",
       workload_path: qs("#workload-path")?.value || "",
@@ -3312,18 +3644,18 @@
       gpu_policy: qs("#gpu-policy")?.value || "gpu_lru",
       trace_profile: qs("#trace-profile")?.value || "sampling",
       ebpf: { probe_set: qs("#probe-set")?.value || "full" },
-      gpu_kv_blocks: Number(qs("#gpu-kv-blocks")?.value || 64),
-      cpu_kv_blocks: policy === "gpu_only" ? 0 : Math.max(1, Number.isFinite(cpuBlocksRaw) ? cpuBlocksRaw : 72),
-      requests: Number(qs("#requests")?.value || 6),
-      concurrency: Number(qs("#concurrency")?.value || 1),
-      max_tokens: Number(qs("#max-tokens")?.value || 32),
-      max_model_len: Number(qs("#max-model-len")?.value || 1024),
-      max_num_seqs: Number(qs("#max-num-seqs")?.value || 4),
-      warmup: Number(qs("#warmup")?.value ?? 1),
-      sample_interval_ms: Number(qs("#sample-interval-ms")?.value || 1000),
-      seed: Number(qs("#seed")?.value ?? 0),
+      gpu_kv_blocks: numOr("#gpu-kv-blocks", 64),
+      cpu_kv_blocks: policy === "gpu_only" ? 0 : Math.max(1, cpuBlocksRaw || 72),
+      requests: numOr("#requests", 6),
+      concurrency: numOr("#concurrency", 1),
+      max_tokens: numOr("#max-tokens", 32),
+      max_model_len: numOr("#max-model-len", 1024),
+      max_num_seqs: numOr("#max-num-seqs", 4),
+      warmup: numOr("#warmup", 1),
+      sample_interval_ms: numOr("#sample-interval-ms", 1000),
+      seed: numOr("#seed", 0),
       batch_invariant: qs("#batch-invariant")?.checked ?? false,
-      ...(!qs("#thinking-row").hidden && qs("#disable-thinking").checked ? {disable_thinking:true} : {}),
+      ...(!qs("#thinking-row")?.hidden && qs("#disable-thinking")?.checked ? {disable_thinking:true} : {}),
       slo_ttft_ms: optNum("#slo-ttft-ms"),
       slo_e2e_ms: optNum("#slo-e2e-ms"),
       slo_tpot_ms: optNum("#slo-tpot-ms"),
@@ -3332,18 +3664,13 @@
   }
 
   function collectBatchConfig() {
-    const splitCsv = (val) =>
-      String(val || "")
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
     const rawCpu = Number(qs("#batch-cpu-blocks")?.value);
     return {
       policies: splitCsv(qs("#batch-policies")?.value || "gpu_only,cpu_lru"),
       trace_profiles: splitCsv(qs("#batch-traces")?.value || "off,sampling"),
-      repetitions: Number(qs("#batch-repetitions")?.value || 3),
+      repetitions: toFiniteNum(qs("#batch-repetitions")?.value) ?? 3,
       cpu_kv_blocks: Number.isInteger(rawCpu) && rawCpu >= 1 ? rawCpu : 72,
-      order_seed: Number(qs("#seed")?.value ?? 42),
+      order_seed: toFiniteNum(qs("#seed")?.value) ?? 42,
     };
   }
 
@@ -3351,31 +3678,30 @@
     const mode = qs("#opt-strategy")?.value || "adaptive_lru";
     const search = {};
     if (mode !== "adaptive_lru") {
-      search.window_seconds = Number(qs("#opt-window").value);
+      search.window_seconds = Number(qs("#opt-window")?.value);
       if (!Number.isInteger(search.window_seconds) || search.window_seconds < 1 || search.window_seconds > 3600)
         throw new Error("回看时长应为 1 到 3600 秒的整数");
     }
     if (mode === "gpu_multi" || mode === "adaptive_multi") {
-      search.gpu_policies = qs("#gpu-candidates").value.split(",").map((name) => name.trim()).filter(Boolean);
+      search.gpu_policies = splitCsv(qs("#gpu-candidates")?.value);
       if (!search.gpu_policies.length) throw new Error("请填写 GPU 候选算法");
     }
     if (mode === "gpu_multi") {
       search.policies = [];
     } else if (mode === "adaptive_multi" || mode === "live_multi") {
-      const selected = qs("#cpu-candidates").value.split(",").map(name => name.trim()).filter(Boolean);
+      const selected = splitCsv(qs("#cpu-candidates")?.value);
       search.policies = selected.length ? selected :
-        Array.from(qs("#policy").options, option => option.value).filter(name => name.startsWith("cpu_"));
+        Array.from(qs("#policy")?.options || [], option => option.value).filter(name => name.startsWith("cpu_"));
     }
-    const budgets = String(qs("#opt-budgets")?.value || "72,96")
-      .split(",")
-      .map((s) => Number(s.trim()))
+    const budgets = splitCsv(qs("#opt-budgets")?.value || "72,96")
+      .map((s) => Number(s))
       .filter((n) => Number.isFinite(n) && n >= 1);
     const quickExplore = Boolean(qs("#opt-exploration")?.checked) && mode !== "live_multi" && mode !== "adaptive_lru";
     return {
-      max_rounds: Number(qs("#opt-max-rounds")?.value || 3),
-      repetitions: quickExplore ? 1 : Number(qs("#opt-repetitions").value || 3),
+      max_rounds: toFiniteNum(qs("#opt-max-rounds")?.value) ?? 3,
+      repetitions: quickExplore ? 1 : (toFiniteNum(qs("#opt-repetitions")?.value) ?? 3),
       budgets: budgets.length ? budgets : [72, 96],
-      threshold: Number(qs("#opt-threshold")?.value ?? 5),
+      threshold: toFiniteNum(qs("#opt-threshold")?.value) ?? 5,
       live: mode === "live_multi",
       quick_explore: quickExplore,
       strategy: mode === "adaptive_lru" ? mode : "adaptive_multi",
@@ -3386,19 +3712,19 @@
   function syncBatchSummary(mode) {
     const activeMode = mode || qs("#mode-switcher .seg-btn.active")?.dataset?.mode || "single";
     if (activeMode === "long_auto_loop") {
-      const maxRounds = Math.max(1, Number(qs("#opt-max-rounds")?.value || 3));
-      const threshold = Number(qs("#opt-threshold")?.value || 5);
+      const maxRounds = Math.max(1, toFiniteNum(qs("#opt-max-rounds")?.value) ?? 3);
+      const threshold = toFiniteNum(qs("#opt-threshold")?.value) ?? 5;
       const optStrat = qs("#opt-strategy")?.value || "adaptive_multi";
       const quickExplore = Boolean(qs("#opt-exploration")?.checked) && optStrat !== "live_multi" && optStrat !== "adaptive_lru";
-      const windowHint = optStrat === "adaptive_lru" ? "" : `每轮回看 ${qs("#opt-window").value} 秒，按监测结果选型。`;
+      const windowHint = optStrat === "adaptive_lru" ? "" : `每轮回看 ${qs("#opt-window")?.value || 60} 秒，按监测结果选型。`;
       const ruleText = quickExplore
         ? `快速探索模式：每轮 1 对、最多 ${maxRounds} 轮，按 ≥${threshold}% 均衡条件更新暂优配置，正式采纳另行验证。`
         : `最多 ${maxRounds} 轮，各组首 token P95 改善均超过 ${threshold}% 且通过校验才采纳。`;
       setText("#batch-result", `${windowHint}${ruleText}`);
     } else if (activeMode === "fixed_comparison") {
-      const policies = (qs("#batch-policies")?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
-      const traces = (qs("#batch-traces")?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
-      const reps = Math.max(1, Number(qs("#batch-repetitions")?.value || 3));
+      const policies = splitCsv(qs("#batch-policies")?.value);
+      const traces = splitCsv(qs("#batch-traces")?.value);
+      const reps = Math.max(1, toFiniteNum(qs("#batch-repetitions")?.value) ?? 3);
       setText("#batch-result", `对照预设：${Math.max(1, policies.length)}×${Math.max(1, traces.length)}×${reps} 组。`);
     } else {
       setText("#batch-result", "批次预设：切换到对照或闭环模式后生效。");
@@ -3476,28 +3802,30 @@
   let capacityTimer, capacityRevision = 0;
   function syncQwen3BlockWarning() {
     const warning = qs("#qwen3-block-warning");
-    if (!warning) return;
+    if (!warning) return "";
     const input = qs("#gpu-kv-blocks");
-    const message = capacityWarning({model_path: qs("#model-path").value.trim(),
-      max_model_len: qs("#max-model-len").value, gpu_kv_blocks: input.value});
+    const message = capacityWarning({model_path: qs("#model-path")?.value.trim() || "",
+      max_model_len: qs("#max-model-len")?.value, gpu_kv_blocks: input?.value});
     warning.hidden = !message;
     warning.textContent = message;
     warning.classList.add("text-alert");
-    input.setCustomValidity(message);
+    input?.setCustomValidity(message);
     const revision = ++capacityRevision;
     clearTimeout(capacityTimer);
+    abortRequestKey("kvCapacity");
     const hint = qs("#parallel-warning");
-    hint.hidden = true;
-    if (!message && !qs("#thinking-row").hidden && Number(qs("#concurrency").value) > 1) {
+    if (hint) hint.hidden = true;
+    if (!message && !qs("#thinking-row")?.hidden && Number(qs("#concurrency")?.value) > 1) {
       capacityTimer = setTimeout(async () => {
+        const req = beginAbortableRequest("kvCapacity");
         try {
           const config = collectRunFormConfig();
-          const result = await apiJson("/api/v1/kv-capacity", {method:"POST", body:JSON.stringify(config)});
-          if (revision !== capacityRevision) return;
+          const result = await apiJson("/api/v1/kv-capacity", {method:"POST", body:JSON.stringify(config), signal: req.signal});
+          if (revision !== capacityRevision || req.isStale() || !hint) return;
           hint.textContent = result.warning || "";
           hint.hidden = !result.warning;
         } catch (err) {
-          if (revision !== capacityRevision) return;
+          if (isAbortError(err) || revision !== capacityRevision || req.isStale() || !hint) return;
           hint.textContent = "容量预检提示 · " + err.message;
           hint.hidden = false;
         }
@@ -3519,9 +3847,13 @@
       const node = qs(sel);
       if (!node || val === undefined || val === null || val === "") return;
       const strVal = String(val);
-      if (node.tagName === "SELECT" && !Array.from(node.options).some((o) => o.value === strVal)) {
-        const displayText = sel === "#workload-path" ? strVal.split("/").pop() || strVal : strVal;
-        node.appendChild(el("option", { value: strVal, text: displayText, title: strVal }));
+      if (node.tagName === "SELECT") {
+        const hasOption = Array.from(node.options).some((o) => o.value === strVal);
+        if (!hasOption) {
+          if (sel !== "#workload-path") return;
+          const displayText = strVal.split("/").pop() || strVal;
+          node.appendChild(el("option", { value: strVal, text: displayText, title: strVal }));
+        }
       }
       node.value = strVal;
       if (sel === "#workload-path") node.title = strVal;
@@ -3543,7 +3875,7 @@
     setVal("#sample-interval-ms", rc.sample_interval_ms);
     setVal("#seed", rc.seed);
     if (qs("#batch-invariant")) qs("#batch-invariant").checked = rc.batch_invariant === true;
-    qs("#disable-thinking").checked = rc.disable_thinking === true;
+    if (qs("#disable-thinking")) qs("#disable-thinking").checked = rc.disable_thinking === true;
     setVal("#slo-ttft-ms", rc.slo_ttft_ms);
     setVal("#slo-e2e-ms", rc.slo_e2e_ms);
     setVal("#slo-tpot-ms", rc.slo_tpot_ms);
@@ -3564,7 +3896,7 @@
       const isQuick = opt.quick_explore ?? opt.exploration ?? (reqCount < 100 && !opt.live && (opt.strategy || "adaptive_multi") === "adaptive_multi");
       if (expEl) expEl.checked = Boolean(isQuick);
       setVal("#opt-repetitions", isQuick ? 1 : (opt.repetitions ?? Math.max(3, cc.repetitions ?? 3)));
-      qs("#cpu-candidates").value = (opt.policies || []).join(",");
+      if (qs("#cpu-candidates")) qs("#cpu-candidates").value = (opt.policies || []).join(",");
     }
     if (opt.max_rounds != null) setVal("#opt-max-rounds", opt.max_rounds);
     if (Array.isArray(opt.budgets)) setVal("#opt-budgets", opt.budgets.join(","));
@@ -3572,6 +3904,7 @@
     const gpuOnly = opt.gpu_policies?.length && !opt.policies?.length;
     if (opt.strategy) setVal("#opt-strategy", opt.live ? "live_multi" : gpuOnly ? "gpu_multi" : opt.strategy);
     if (opt.gpu_policies?.length) setVal("#gpu-candidates", opt.gpu_policies.join(","));
+    syncBatchSummary(preset.mode);
     syncQwen3BlockWarning();
   }
 
@@ -3705,8 +4038,13 @@
         workloadSelect.title = workloadSelect.value || "";
       });
     }
-    fillSelect("#policy", strategies.strategies || ["baseline", "offload", "adaptive"], "id", "name");
-    const gpuStrategies = strategies.gpu_strategies || [];
+    fillSelect("#policy", strategies.strategies?.length ? strategies.strategies : [
+      { id: "gpu_only", name: "GPU-only" },
+      { id: "cpu_lru", name: "CPU LRU" },
+    ], "id", "name");
+    const gpuStrategies = strategies.gpu_strategies?.length ? strategies.gpu_strategies : [
+      { id: "gpu_lru", name: "GPU LRU" },
+    ];
     fillSelect("#gpu-policy", gpuStrategies, "id", "name");
     if (qs("#gpu-candidates") && gpuStrategies.length) {
       qs("#gpu-candidates").value = gpuStrategies.map((entry) => entry.id).join(",");
@@ -3951,36 +4289,55 @@
       showToast("#exp-toast", "已加载最小 eBPF 冒烟预设（10请求 · smoke.jsonl · ebpf/light）");
     });
 
-    qs("#save-preset-btn")?.addEventListener("click", async () => {
-      try {
-        await saveWorkbenchPreset(false);
-      } catch (err) {
-        showToast("#exp-toast", `保存预设失败：${err.message}`);
-      }
+    qs("#save-preset-btn")?.addEventListener("click", (ev) => {
+      withButtonBusy(ev.currentTarget, async () => {
+        try {
+          await saveWorkbenchPreset(false);
+        } catch (err) {
+          showToast("#exp-toast", `保存预设失败：${err.message}`);
+        }
+      });
     });
 
-    qs("#save-and-home-btn")?.addEventListener("click", async () => {
-      try {
-        await saveWorkbenchPreset(true);
-      } catch (err) {
-        showToast("#exp-toast", `保存预设失败：${err.message}`);
-      }
+    qs("#save-and-home-btn")?.addEventListener("click", (ev) => {
+      withButtonBusy(ev.currentTarget, async () => {
+        try {
+          await saveWorkbenchPreset(true);
+        } catch (err) {
+          showToast("#exp-toast", `保存预设失败：${err.message}`);
+        }
+      });
     });
 
     let trackTimer = null;
     let trackErrors = 0;
-    window.addEventListener("pagehide", () => {
+    const stopTrackTimer = () => {
       if (trackTimer !== null) {
         window.clearTimeout(trackTimer);
         trackTimer = null;
       }
+      abortRequestKey("expTrack");
+    };
+    window.addEventListener("pagehide", () => {
+      stopTrackTimer();
+      clearTimeout(capacityTimer);
+      abortRequestKey("kvCapacity");
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        stopTrackTimer();
+      } else if (activeRunId) {
+        trackRun(activeRunId);
+      }
     });
 
     async function trackRun(id) {
-      if (id !== activeRunId) return;
+      if (id !== activeRunId || document.hidden) return;
+      stopTrackTimer();
+      const req = beginAbortableRequest("expTrack");
       try {
-        const { manifest } = await apiJson("/api/v1/runs/" + encodeURIComponent(id));
-        if (id !== activeRunId) return;
+        const { manifest } = await apiJson("/api/v1/runs/" + encodeURIComponent(id), { signal: req.signal });
+        if (id !== activeRunId || req.isStale()) return;
         trackErrors = 0;
         if (manifest.status !== "running") {
           activeRunId = null;
@@ -3997,7 +4354,8 @@
             ? `${runPhaseLabel("measuring")} ${done}/${manifest.config.requests}`
             : runPhaseLabel(manifest.phase, "正在准备模型和负载");
         setText("#status-line", progress + " · " + id);
-      } catch {
+      } catch (err) {
+        if (isAbortError(err) || req.isStale() || document.hidden) return;
         trackErrors += 1;
         if (trackErrors >= 10) {
           setText("#status-line", "多次获取进度失败，已停止自动轮询，请刷新或查看运行记录。");
@@ -4005,7 +4363,9 @@
         }
         setText("#status-line", "暂时无法获取进度，正在重试…");
       }
-      trackTimer = window.setTimeout(() => trackRun(id), 2000);
+      if (!document.hidden && id === activeRunId) {
+        trackTimer = window.setTimeout(() => trackRun(id), 2000);
+      }
     }
 
     const launchBatchOrOptimization = async () => {
@@ -4033,38 +4393,44 @@
       }
     };
 
-    qs("#run-form")?.addEventListener("submit", async (ev) => {
+    qs("#run-form")?.addEventListener("submit", (ev) => {
       ev.preventDefault();
-      const activeMode = qs("#mode-switcher .seg-btn.active")?.dataset?.mode || "single";
-      if (activeMode !== "single") {
-        await launchBatchOrOptimization();
-        return;
-      }
-      try {
-        const runCfg = collectRunFormConfig();
-        const run = await apiJson("/api/v1/runs", { method: "POST", body: JSON.stringify(runCfg) });
-        activeRunId = run.run_id;
-        trackRun(activeRunId);
-        qs("#stop-button").disabled = false;
-        setText("#status-line", `正在运行 ${activeRunId}…`);
-        showToast("#exp-toast", `单次实验已启动：${activeRunId}`);
-      } catch (err) {
-        showToast("#exp-toast", `启动实验失败：${err.message}`);
-      }
+      withButtonBusy(qs("#start-button"), async () => {
+        const activeMode = qs("#mode-switcher .seg-btn.active")?.dataset?.mode || "single";
+        if (activeMode !== "single") {
+          await launchBatchOrOptimization();
+          return;
+        }
+        try {
+          const runCfg = collectRunFormConfig();
+          const run = await apiJson("/api/v1/runs", { method: "POST", body: JSON.stringify(runCfg) });
+          activeRunId = run.run_id;
+          trackRun(activeRunId);
+          qs("#stop-button").disabled = false;
+          setText("#status-line", `正在运行 ${activeRunId}…`);
+          showToast("#exp-toast", `单次实验已启动：${activeRunId}`);
+        } catch (err) {
+          showToast("#exp-toast", `启动实验失败：${err.message}`);
+        }
+      });
     });
 
-    qs("#stop-button")?.addEventListener("click", async () => {
+    qs("#stop-button")?.addEventListener("click", (ev) => {
       if (!activeRunId) return;
-      try {
-        await apiJson(`/api/v1/runs/${encodeURIComponent(activeRunId)}/stop`, { method: "POST" });
-        setText("#status-line", `已发送停止请求：${activeRunId}`);
-        showToast("#exp-toast", `已请求停止 ${activeRunId}`);
-      } catch (err) {
-        showToast("#exp-toast", `停止失败：${err.message}`);
-      }
+      withButtonBusy(ev.currentTarget, async () => {
+        try {
+          await apiJson(`/api/v1/runs/${encodeURIComponent(activeRunId)}/stop`, { method: "POST" });
+          setText("#status-line", `已发送停止请求：${activeRunId}`);
+          showToast("#exp-toast", `已请求停止 ${activeRunId}`);
+        } catch (err) {
+          showToast("#exp-toast", `停止失败：${err.message}`);
+        }
+      });
     });
 
-    qs("#batch-launch-btn")?.addEventListener("click", launchBatchOrOptimization);
+    qs("#batch-launch-btn")?.addEventListener("click", (ev) => {
+      withButtonBusy(ev.currentTarget, launchBatchOrOptimization);
+    });
 
     const source = qs("#advice-source");
     const duration = qs("#advice-window");
@@ -4128,7 +4494,7 @@
           method: "POST", body: JSON.stringify(body),
         });
         renderWindowAdvice(preview, advice);
-        useWindow.hidden = advice.reason_codes.includes("INSUFFICIENT_DATA");
+        useWindow.hidden = Array.isArray(advice.reason_codes) && advice.reason_codes.includes("INSUFFICIENT_DATA");
       } catch (err) {
         preview.textContent = "策略评估失败：" + err.message;
       } finally {
@@ -4138,34 +4504,36 @@
   }
 
   function renderWindowAdvice(box, advice) {
-    const e = advice.evidence;
-    const base = e.current_config;
-    const next = advice.config_patch;
-    const metric = key => e.metrics[key].value;
-    const pct = n => n == null ? "—" : (100 * n).toFixed(1) + "%";
+    if (!box || !advice) return;
+    const e = advice.evidence || {};
+    const base = e.current_config || {};
+    const next = advice.config_patch || {};
+    const metric = key => e.metrics?.[key]?.value;
     const seconds = (Date.parse(e.end) - Date.parse(e.start)) / 1000;
+    const secText = Number.isFinite(seconds) ? seconds.toFixed(1) : "--";
     const changed = next.policy !== base.policy || next.gpu_policy !== base.gpu_policy;
-    const label = advice.reason_codes.includes("INSUFFICIENT_DATA") ? "证据不足，保留" : changed ? "建议对照" : "建议保留";
-    const blocks = e.block_reuse;
+    const isInsufficient = Array.isArray(advice.reason_codes) && advice.reason_codes.includes("INSUFFICIENT_DATA");
+    const label = isInsufficient ? "证据不足，保留" : changed ? "建议对照" : "建议保留";
+    const blocks = e.block_reuse || {};
     const facts = [
-      ["本地前缀命中率", pct(metric("prefix_hit_ratio"))],
+      ["本地前缀命中率", fmtRatioPct(metric("prefix_hit_ratio"))],
       ["连续高占用", fmtNum(metric("kv_high_usage_streak"), 0, "次")],
       ["最低可用内存", fmtNum(metric("host_available_mb_min"), 0, "MB")],
-      ["KV 占用峰值", pct(metric("kv_usage_peak"))],
-      ["总前缀命中率", pct(metric("total_hit_ratio"))],
+      ["KV 占用峰值", fmtRatioPct(metric("kv_usage_peak"))],
+      ["总前缀命中率", fmtRatioPct(metric("total_hit_ratio"))],
       ["回载 P95", fmtNum(metric("reload_ms_p95"), 1, "ms")],
     ];
-    if (e.case_reuse.requests) facts.push(["重复用例请求", e.case_reuse.repeats + " / " + e.case_reuse.requests]);
-    if (blocks.loads != null) facts.push(["块加载次数", blocks.loads], ["淘汰前未加载", pct(blocks.unused_eviction_fraction)],
-      ["稳定热点加载占比", pct(blocks.stable_hot_load_fraction)], ["短间隔复用占比", pct(blocks.recent_repeat_fraction)]);
+    if (e.case_reuse?.requests) facts.push(["重复用例请求", e.case_reuse.repeats + " / " + e.case_reuse.requests]);
+    if (blocks.loads != null) facts.push(["块加载次数", blocks.loads], ["淘汰前未加载", fmtRatioPct(blocks.unused_eviction_fraction)],
+      ["稳定热点加载占比", fmtRatioPct(blocks.stable_hot_load_fraction)], ["短间隔复用占比", fmtRatioPct(blocks.recent_repeat_fraction)]);
     const matches = (e.ranked || []).slice(1);
     box.replaceChildren(
       el("strong", { text: label + " " + cacheLabel(next) }),
-      el("div", { class: "mt-2", text: advice.reason }),
-      el("div", { class: "section-sub mt-2", text: "基线 " + cacheLabel(base) + " · GPU " + next.gpu_kv_blocks +
-        " 块 · CPU " + base.cpu_kv_blocks + " → " + next.cpu_kv_blocks + " 块" }),
-      el("div", { class: "section-sub", text: (e.source === "live" ? "实时监测" : e.run_id) +
-        " · 实际覆盖 " + seconds.toFixed(1) + " 秒 · " + e.samples + " 次采样" }),
+      el("div", { class: "mt-2", text: advice.reason || "--" }),
+      el("div", { class: "section-sub mt-2", text: "基线 " + cacheLabel(base) + " · GPU " + (next.gpu_kv_blocks ?? "-") +
+        " 块 · CPU " + (base.cpu_kv_blocks ?? "-") + " → " + (next.cpu_kv_blocks ?? "-") + " 块" }),
+      el("div", { class: "section-sub", text: (e.source === "live" ? "实时监测" : (e.run_id || "--")) +
+        " · 实际覆盖 " + secText + " 秒 · " + (e.samples ?? 0) + " 次采样" }),
       el("div", { class: "decision-meta mt-3" }, facts.map(([name, value]) =>
         el("div", { class: "decision-meta-item" }, [
           el("span", { class: "decision-meta-label", text: name }),
