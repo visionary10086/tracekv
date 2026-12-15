@@ -287,26 +287,34 @@ class Comparisons:
         self.stop_event.set()
         return {"comparison_id":name,"status":"stopping"}
 
-    def _read_manifest(self, folder):
+    def _read_manifest(self, folder, *, cached=False):
+        from app.monitor_data import metadata
         name = folder.name
-        manifest = read_json(folder / "manifest.json")
-        if manifest["status"]=="running" and not (name==self.active_id and self.thread and self.thread.is_alive()):
-            manifest["status"]="external_running" if alive(manifest.get("owner_identity")) else "interrupted"
-            manifest["error"]="Controller ownership changed; member runs retain their individual process state."
+        manifest = metadata(folder / "manifest.json") if cached else read_json(folder / "manifest.json")
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("status"), str):
+            raise ValueError(f"Invalid comparison manifest: {folder / 'manifest.json'}")
+        with self.lock:
+            is_owned = name == self.active_id and self.thread is not None and self.thread.is_alive()
+        if manifest["status"] == "running" and not is_owned:
+            manifest["status"] = "external_running" if alive(manifest.get("owner_identity")) else "interrupted"
+            manifest["error"] = "Controller ownership changed; member runs retain their individual process state."
         return manifest
 
     def get(self, name):
         folder = self.resolve(name)
-        manifest = self._read_manifest(folder)
-        result={"manifest":manifest, "decisions": {
+        manifest = self._read_manifest(folder, cached=True)
+        result = {"manifest": manifest, "decisions": {
             profile: f"/api/v1/comparisons/{name}/decisions/{profile}"
             for profile in ("off", "sampling", "ebpf")
             if (folder / f"decision-{profile}.json").is_file()
         }}
-        if (folder/"summary.json").exists():
-            result["summary"]=json.loads((folder/"summary.json").read_text())
+        summary = None
+        summary_path = folder / "summary.json"
+        if summary_path.exists():
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            result["summary"] = summary
         from app.decisions import load_comparison_decision_record
-        decision = load_comparison_decision_record(folder)
+        decision = load_comparison_decision_record(folder, manifest=manifest, summary=summary)
         if decision is not None:
             result["decision_record"] = decision
         return result
@@ -334,11 +342,15 @@ class Comparisons:
     def list(self, optimization_id=None):
         if not self.root.exists():
             return []
+        root_resolved = self.root.resolve()
         found = []
         for path in sorted(self.root.iterdir(), reverse=True):
             if path.is_dir() and not path.is_symlink():
                 try:
-                    manifest = self._read_manifest(self.resolve(path.name))
+                    resolved = path.resolve()
+                    if not resolved.is_relative_to(root_resolved) or resolved == root_resolved:
+                        continue
+                    manifest = self._read_manifest(resolved, cached=True)
                 except (ValueError, OSError):
                     continue
                 if optimization_id is None or manifest.get("optimization_id", path.name) == optimization_id:

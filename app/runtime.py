@@ -1,10 +1,16 @@
 """Linux process identity and advisory port ownership; lock files alone prove no liveness."""
 import fcntl
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
 import signal
 import tempfile
+
+
+@lru_cache(maxsize=1)
+def _boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
 
 def identity(pid=None):
@@ -14,7 +20,7 @@ def identity(pid=None):
         if fields[0] == "Z":
             return None
         return {"pid": int(pid), "start_ticks": int(fields[19]),
-                "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip()}
+                "boot_id": _boot_id()}
     except (OSError, ValueError, IndexError):
         return None
 

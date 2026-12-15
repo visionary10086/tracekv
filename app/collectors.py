@@ -14,12 +14,13 @@ from collector.quality import reconcile
 def capability():
     binary = shutil.which("bpftrace")
     permitted = os.geteuid() == 0
-    try:
-        cap = next(line.split()[1] for line in Path("/proc/self/status").read_text().splitlines() if line.startswith("CapEff:"))
-        bits = int(cap, 16)
-        permitted |= bool(bits & (1 << 21)) or bool(bits & (1 << 38) and bits & (1 << 39))
-    except (OSError, StopIteration, ValueError):
-        pass
+    if not permitted:
+        try:
+            cap = next(line.split()[1] for line in Path("/proc/self/status").read_text().splitlines() if line.startswith("CapEff:"))
+            bits = int(cap, 16)
+            permitted |= bool(bits & (1 << 21)) or bool(bits & (1 << 38) and bits & (1 << 39))
+        except (OSError, StopIteration, ValueError):
+            pass
     mode = "direct" if permitted and binary else None
     reason = None
     missing = []

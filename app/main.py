@@ -326,7 +326,7 @@ def get_snapshot():
 
 @app.get("/api/v1/history")
 def get_history(compact: bool = False):
-    samples = monitor.get_history()
+    samples = monitor.get_history(compact=compact)
     return {"samples": compact_samples(samples) if compact else samples, "interval_ms": int(monitor.interval * 1000)}
 
 
@@ -346,7 +346,7 @@ def kv_capacity(config: dict):
 def environment():
     root = Path(__file__).resolve().parents[1]
     model_roots = jobs.model_roots()
-    models = jobs.models()
+    models = jobs.models(model_roots)
     primary_root = str(model_roots[0]) if model_roots else "/opt/tracekv/models"
     return {
         "platform": os.uname().sysname if hasattr(os, "uname") else os.name,
@@ -387,8 +387,8 @@ def _live_progress_fields(active_run: dict, active_comp: dict, active_opt: dict)
             fields.update(round=prog["current_round"], max_rounds=prog["max_rounds"],
                           last_round_outcome=prog["last_outcome"])
         elif active_comp.get("comparison_id"):
-            manifest = active_comp if "members" in active_comp else json.loads(
-                (comparisons.resolve(active_comp["comparison_id"]) / "manifest.json").read_text(encoding="utf-8"))
+            manifest = active_comp if "members" in active_comp else metadata(
+                comparisons.resolve(active_comp["comparison_id"]) / "manifest.json")
             member_runs = {active_run["run_id"]: active_run} if active_run.get("run_id") else {}
             prog = comparison_progress(manifest, member_runs)
             fields.update(round=prog["finished_members"], max_rounds=prog["total_members"])
@@ -438,7 +438,10 @@ async def stream_events(
     async def event_gen():
         sent = 0
         deadline = time.monotonic() + SSE_MAX_DURATION_S if max_events is None else None
+        interval_s = interval_ms / 1000.0
         while not (max_events is None and _shutting_down.is_set()):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             if await request.is_disconnected():
                 break
             payload = await asyncio.to_thread(heartbeat)
@@ -446,9 +449,16 @@ async def stream_events(
             sent += 1
             if max_events is not None and sent >= max_events:
                 break
-            if deadline is not None and time.monotonic() >= deadline:
+            next_tick = time.monotonic() + interval_s
+            if deadline is not None and next_tick >= deadline:
                 break
-            await asyncio.sleep(interval_ms / 1000.0)
+            while True:
+                remaining = next_tick - time.monotonic()
+                if remaining <= 0:
+                    break
+                if (max_events is None and _shutting_down.is_set()) or await request.is_disconnected():
+                    return
+                await asyncio.sleep(min(0.25, remaining))
 
     return StreamingResponse(event_gen(), media_type="text/event-stream")
 
@@ -492,7 +502,7 @@ def optimization_report_view(task: str):
         if view is None:
             raise FileNotFoundError("history.json")
         return view
-    except (OSError, ValueError, FileNotFoundError) as exc:
+    except (OSError, ValueError) as exc:
         raise HTTPException(404, "Optimization report view not found") from exc
 
 
@@ -716,7 +726,10 @@ def get_run(run_id: str):
             result["decision_record"] = decision_record
         result["telemetry"] = integrations.summarize(out)
         has_external = any(s["batch_count"] for s in result["telemetry"]["sources"].values())
-        result["report_outdated"] = has_external and result.get("analysis", {}).get("telemetry_revision") != result["telemetry"]["revision"]
+        analysis_obj = result.get("analysis")
+        result["report_outdated"] = has_external and (
+            analysis_obj.get("telemetry_revision") if isinstance(analysis_obj, dict) else None
+        ) != result["telemetry"]["revision"]
         return result
     except (ValueError, OSError) as exc:
         raise HTTPException(404, "Experiment not found") from exc

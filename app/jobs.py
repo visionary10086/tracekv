@@ -79,18 +79,31 @@ class Jobs:
             roots.append(repo_models)
         return roots
 
-    def models(self):
+    def models(self, roots=None):
         found = []
         seen = set()
-        for root in self.model_roots():
-            if not root.is_dir():
+        for root in (self.model_roots() if roots is None else roots):
+            try:
+                if not root.is_dir():
+                    continue
+                children = sorted(root.iterdir())
+            except OSError:
                 continue
-            children = sorted(root.iterdir())
             # Keep directory models first so adding GGUF does not switch the default.
-            directories = [p for p in children if p.is_dir()]
+            directories = []
+            for p in children:
+                try:
+                    if p.is_dir():
+                        directories.append(p)
+                except OSError:
+                    continue
             candidates = [p for p in directories if (p / "config.json").is_file()]
             for folder in [root, *directories]:
-                candidates.extend(p for p in sorted(folder.glob("*.[gG][gG][uU][fF]"))
+                try:
+                    ggufs = sorted(folder.glob("*.[gG][gG][uU][fF]"))
+                except OSError:
+                    continue
+                candidates.extend(p for p in ggufs
                                   if p.resolve().is_relative_to(root) and is_gguf(p))
             for candidate in candidates:
                 resolved = str(candidate.resolve())
@@ -174,16 +187,17 @@ class Jobs:
         if not self.root.exists():
             return runs
         for folder in sorted(self.root.iterdir(), reverse=True):
-            if folder.is_symlink() or not folder.is_dir():
+            if folder.name.startswith(".") or folder.is_symlink() or not folder.is_dir():
                 continue
             try:
                 manifest = metadata(folder / "manifest.json")
                 if isinstance(manifest, dict) and isinstance(manifest.get("config"), dict) and "policy" in manifest["config"]:
-                    owned = self.active_id == folder.name and self.process is not None and self.process.poll() is None
-                    external = alive(manifest.get("runner_identity"))
-                    manifest["can_stop"] = bool(manifest.get("status") == "running" and (owned or external))
+                    is_running = manifest.get("status") == "running"
+                    owned = is_running and self.active_id == folder.name and self.process is not None and self.process.poll() is None
+                    external = is_running and not owned and alive(manifest.get("runner_identity"))
+                    manifest["can_stop"] = bool(is_running and (owned or external))
                     manifest["process_status"] = "verified" if owned or external else "not_running_or_unknown"
-                    if manifest.get("status") == "running" and not owned and not external:
+                    if is_running and not owned and not external:
                         manifest["status"] = "orphaned"
                         manifest["error"] = "No matching process identity; inspect saved logs. No PID was adopted."
                     if manifest.get("status")=="running" and (folder/"cancel.flag").exists():

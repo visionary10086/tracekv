@@ -6,20 +6,25 @@ import os
 from threading import Lock
 
 
-@lru_cache(maxsize=1024)
+@lru_cache(maxsize=4096)
 def _metadata(path):
     return {"lock": Lock(), "revision": None}
 
 
 def metadata(path):
     """Read a display-only manifest or summary. Callers never mutate nested values."""
+    # Stat before touching the LRU so missing files never pollute cached slots,
+    # and cache hits cost a single stat() syscall instead of open+fstat+close.
+    s = path.stat()
+    stat_rev = (s.st_dev, s.st_ino, s.st_mtime_ns, s.st_ctime_ns, s.st_size)
     state = _metadata(path)
     with state["lock"]:
-        with path.open("rb") as handle:
-            s = os.fstat(handle.fileno())
-            revision = (s.st_dev, s.st_ino, s.st_mtime_ns, s.st_ctime_ns, s.st_size)
-            if state["revision"] != revision:
-                state.update(obj=json.loads(handle.read().decode("utf-8")), revision=revision)
+        if state["revision"] != stat_rev:
+            with path.open("rb") as handle:
+                fs = os.fstat(handle.fileno())
+                revision = (fs.st_dev, fs.st_ino, fs.st_mtime_ns, fs.st_ctime_ns, fs.st_size)
+                if state["revision"] != revision:
+                    state.update(obj=json.loads(handle.read().decode("utf-8")), revision=revision)
         obj = state["obj"]
     return obj.copy() if isinstance(obj, dict) else obj
 

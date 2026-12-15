@@ -93,8 +93,11 @@ class Monitor:
 
     def latest(self):
         with self.lock:
-            return len(self.history), copy.deepcopy(self.history[-1]) if self.history else None
+            n = len(self.history)
+            item = self.history[-1] if n else None
+        return n, copy.deepcopy(item) if item is not None else None
 
-    def get_history(self):
+    def get_history(self, *, compact=False):
         with self.lock:
-            return copy.deepcopy(list(self.history))
+            items = list(self.history)[-80:] if compact else list(self.history)
+        return copy.deepcopy(items)

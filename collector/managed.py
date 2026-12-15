@@ -15,8 +15,16 @@ from collector.ebpf.probe_registry import PROFILES
 SOCKET_PATH = "/run/tracekv-ebpf.sock"
 
 
+_PROBE_DIGEST_CACHE = {"stat": None, "digest": None}
+
+
 def probe_digest():
-    return hashlib.sha256(_TELEMETRY_FULL_PATH.read_bytes()).hexdigest()
+    st = _TELEMETRY_FULL_PATH.stat()
+    key = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    if _PROBE_DIGEST_CACHE["stat"] != key:
+        _PROBE_DIGEST_CACHE["digest"] = hashlib.sha256(_TELEMETRY_FULL_PATH.read_bytes()).hexdigest()
+        _PROBE_DIGEST_CACHE["stat"] = key
+    return _PROBE_DIGEST_CACHE["digest"]
 
 
 @contextmanager

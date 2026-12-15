@@ -264,10 +264,10 @@ def build_run_decision_record(
     if source_run_id:
         source_dir = out_dir.parent / source_run_id
         if baseline_cfg is None:
-            old_manifest = _read_json(source_dir / "manifest.json")
+            old_manifest = _read_json(source_dir / "manifest.json", cached=True)
             baseline_cfg = (old_manifest or {}).get("config")
-        baseline_summary = _read_json(source_dir / "request_summary.json")
-        baseline_monitoring = _read_json(source_dir / "kv_monitoring.json")
+        baseline_summary = _read_json(source_dir / "request_summary.json", cached=True)
+        baseline_monitoring = _read_json(source_dir / "kv_monitoring.json", cached=True)
 
     current_metrics = _extract_run_metrics(summary, monitoring)
     baseline_metrics = _extract_run_metrics(baseline_summary, baseline_monitoring) if (baseline_summary or baseline_monitoring) else None
@@ -363,11 +363,12 @@ def build_run_decision_record(
             "单次运行结果不建立因果关系，策略收益结论需要固定预算与负载下的多轮随机对照。",
         ]
 
+    run_id_val = manifest.get("run_id") or out_dir.name
     record = {
         "schema_version": "1.0",
         "record_kind": "run",
-        "record_id": manifest["run_id"],
-        "run_id": manifest["run_id"],
+        "record_id": run_id_val,
+        "run_id": run_id_val,
         "comparison_id": manifest.get("comparison_id"),
         "recommendation_id": (rec or {}).get("recommendation_id"),
         "created_at_utc": manifest.get("finished_at_utc") or manifest.get("created_at_utc") or utc_now(),
@@ -507,12 +508,13 @@ def build_comparison_decision_record(
         f"E2E P95 均值相对变化阈值 {cfg.get('effect_threshold_pct', 5)}%。"
     )
 
+    comp_id_val = manifest.get("comparison_id") or "comparison"
     record = {
         "schema_version": "1.0",
         "record_kind": "comparison",
-        "record_id": manifest["comparison_id"],
+        "record_id": comp_id_val,
         "run_id": None,
-        "comparison_id": manifest["comparison_id"],
+        "comparison_id": comp_id_val,
         "recommendation_id": None,
         "created_at_utc": manifest.get("finished_at_utc") or manifest.get("created_at_utc") or utc_now(),
         "strategy_id": candidate_policy,
@@ -573,36 +575,47 @@ def load_run_decision_record(
     summary: dict[str, Any] | None = None,
     diagnosis: dict[str, Any] | None = None,
     monitoring: dict[str, Any] | None = None,
+    cached: bool = False,
 ) -> dict[str, Any] | None:
     out = Path(folder)
-    saved = _read_json(out / "decision_record.json")
+    saved = _read_json(out / "decision_record.json", cached=cached)
     if saved is not None:
         return saved
     if manifest is None:
-        manifest = _read_json(out / "manifest.json")
-    if not isinstance(manifest, dict) or "config" not in manifest:
+        manifest = _read_json(out / "manifest.json", cached=cached)
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("config"), dict):
         return None
     if analysis is None:
-        analysis = _read_json(out / "analysis.json") or {}
+        analysis = _read_json(out / "analysis.json", cached=cached) or {}
     if summary is None:
-        summary = _read_json(out / "request_summary.json") or analysis.get("summary")
+        summary = _read_json(out / "request_summary.json", cached=cached) or analysis.get("summary")
     if diagnosis is None:
-        diagnosis = _read_json(out / "bottleneck_diagnosis.json") or analysis.get("diagnosis")
+        diagnosis = _read_json(out / "bottleneck_diagnosis.json", cached=cached) or analysis.get("diagnosis")
     if monitoring is None:
-        monitoring = _read_json(out / "kv_monitoring.json") or analysis.get("kv_monitoring")
+        monitoring = _read_json(out / "kv_monitoring.json", cached=cached) or analysis.get("kv_monitoring")
     assessment = analysis.get("recommendation_assessment")
     return build_run_decision_record(out, manifest, summary, diagnosis, monitoring, assessment)
 
 
-def load_comparison_decision_record(folder: Path | str) -> dict[str, Any] | None:
+def load_comparison_decision_record(
+    folder: Path | str,
+    *,
+    manifest: dict[str, Any] | None = None,
+    summary: dict[str, Any] | None = None,
+    cached: bool = False,
+) -> dict[str, Any] | None:
     comp_dir = Path(folder)
-    saved = _read_json(comp_dir / "decision_record.json")
+    saved = _read_json(comp_dir / "decision_record.json", cached=cached)
     if saved is not None:
         return saved
-    manifest = _read_json(comp_dir / "manifest.json")
-    summary = _read_json(comp_dir / "summary.json")
-    if manifest is None or summary is None:
+    if manifest is None:
+        manifest = _read_json(comp_dir / "manifest.json", cached=cached)
+    if summary is None:
+        summary = _read_json(comp_dir / "summary.json", cached=cached)
+    if not isinstance(manifest, dict) or not isinstance(summary, dict):
         return None
+    if not manifest.get("comparison_id"):
+        manifest = dict(manifest, comparison_id=comp_dir.name)
     return build_comparison_decision_record(manifest, summary)
 
 
@@ -1091,7 +1104,7 @@ def _load_run_manifests(results_root: Path | None, run_ids: list[str]) -> dict[s
     for rid in run_ids:
         if not rid or "/" in rid or "\\" in rid or rid.startswith("."):
             continue
-        data = _read_json(Path(results_root) / rid / "manifest.json")
+        data = _read_json(Path(results_root) / rid / "manifest.json", cached=True)
         if data:
             found[rid] = data
     return found
@@ -1103,16 +1116,17 @@ def build_run_report_view(
 ) -> dict[str, Any] | None:
     """Build a focused view containing only basic metrics, loop stage status, and potential issues."""
     out = Path(folder)
-    manifest = _read_json(out / "manifest.json")
-    if manifest is None or "config" not in manifest:
+    manifest = _read_json(out / "manifest.json", cached=True)
+    if manifest is None or not isinstance(manifest.get("config"), dict):
         return None
-    analysis = _read_json(out / "analysis.json") or {}
-    summary = _read_json(out / "request_summary.json") or analysis.get("summary") or {}
-    diagnosis = _read_json(out / "bottleneck_diagnosis.json") or analysis.get("diagnosis") or {}
-    monitoring = _read_json(out / "kv_monitoring.json") or analysis.get("kv_monitoring") or {}
-    telemetry = _read_json(out / "telemetry_summary.json") or analysis.get("telemetry") or {}
+    run_id_val = manifest.get("run_id") or out.name
+    analysis = _read_json(out / "analysis.json", cached=True) or {}
+    summary = _read_json(out / "request_summary.json", cached=True) or analysis.get("summary") or {}
+    diagnosis = _read_json(out / "bottleneck_diagnosis.json", cached=True) or analysis.get("diagnosis") or {}
+    monitoring = _read_json(out / "kv_monitoring.json", cached=True) or analysis.get("kv_monitoring") or {}
+    telemetry = _read_json(out / "telemetry_summary.json", cached=True) or analysis.get("telemetry") or {}
     record = load_run_decision_record(
-        out, manifest=manifest, analysis=analysis, summary=summary, diagnosis=diagnosis, monitoring=monitoring,
+        out, manifest=manifest, analysis=analysis, summary=summary, diagnosis=diagnosis, monitoring=monitoring, cached=True,
     )
     if record is None:
         return None
@@ -1162,10 +1176,12 @@ def build_run_report_view(
                 issues.append(_issue("info", f"source:{src_name}", f"采集源 {src_name} 不可用", src_state.get("error") or "未获取到有效样本。", s_status))
 
     for ext_name, ext_state in (telemetry.get("sources") or {}).items():
+        if not isinstance(ext_state, dict):
+            continue
         if ext_state.get("errors"):
-            issues.append(_issue("warning", f"telemetry:{ext_name}", f"外部 {ext_name} 采集报错", "；".join(ext_state["errors"]), len(ext_state["errors"])))
+            issues.append(_issue("warning", f"telemetry:{ext_name}", f"外部 {ext_name} 采集报错", "；".join(str(e) for e in ext_state["errors"]), len(ext_state["errors"])))
         for grp in ext_state.get("groups") or []:
-            if (grp.get("dropped_events") or 0) > 0:
+            if isinstance(grp, dict) and (grp.get("dropped_events") or 0) > 0:
                 issues.append(_issue("warning", f"telemetry:{ext_name}", f"外部 {ext_name} 存在丢事件", f"采集器 {grp.get('collector_id')} 丢失 {grp['dropped_events']} 条。", grp["dropped_events"]))
 
     diag_primary = diagnosis.get("primary_bottleneck")
@@ -1205,10 +1221,10 @@ def build_run_report_view(
     compared_baseline_run_id: str | None = None
     if baseline_folder is not None and not any(m.get("baseline") is not None for m in metrics):
         base_out = Path(baseline_folder)
-        base_manifest = _read_json(base_out / "manifest.json") or {}
-        base_summary = _read_json(base_out / "request_summary.json") or {}
-        base_monitoring = _read_json(base_out / "kv_monitoring.json") or {}
-        if "config" in base_manifest:
+        base_manifest = _read_json(base_out / "manifest.json", cached=True) or {}
+        base_summary = _read_json(base_out / "request_summary.json", cached=True) or {}
+        base_monitoring = _read_json(base_out / "kv_monitoring.json", cached=True) or {}
+        if isinstance(base_manifest.get("config"), dict):
             base_cfg = base_manifest.get("config") or {}
             active_diffs = build_config_diff(base_cfg, cfg)
             curr_metrics = _extract_run_metrics(summary, monitoring)
@@ -1237,6 +1253,7 @@ def build_run_report_view(
     )
     if cfg.get("backend") == "llama_cpp":
         collect_channels["kv"]["label"] = "llama.cpp /metrics"
+    has_report_md = (out / "report.md").is_file()
     if status == "running":
         is_measuring = phase == "measuring"
         is_stopping = phase in ("stopping", "analyzing")
@@ -1267,7 +1284,7 @@ def build_run_report_view(
             "strategy": {"status": "defer" if decision.get("decision") == "defer_for_cpu_contention" else ("proposed" if active_diffs else "keep"), "note": record.get("strategy_name")},
             "controller": {"status": status or "unknown", "note": f"{summary.get('successful_requests', 0)}/{planned_reqs} 请求"},
             "evaluate": {"status": eval_branch, "note": decision.get("label")},
-            "report": {"status": "ready" if (out / "report.md").is_file() else "pending", "note": "已生成同源报告"},
+            "report": {"status": "ready" if has_report_md else "pending", "note": "已生成同源报告"},
         }
         diag_note = diag_primary if diag_primary and diag_primary != "NO_RULE_TRIGGERED" else "未见系统瓶颈"
         process_trace = (
@@ -1283,9 +1300,9 @@ def build_run_report_view(
         "kind": "run",
         "progress_pct": progress["pct"],
         "progress": progress,
-        "id": manifest["run_id"],
+        "id": run_id_val,
         "basic": {
-            "id": manifest["run_id"],
+            "id": run_id_val,
             "status": status,
             "strategy_id": record.get("strategy_id"),
             "strategy_name": record.get("strategy_name"),
@@ -1318,11 +1335,11 @@ def build_run_report_view(
         "config_diff": active_diffs,
         "metric_changes": metrics,
         "urls": {
-            "report_md": f"/api/v1/runs/{manifest['run_id']}/files/report.md",
-            "report_md_available": (out / "report.md").is_file(),
-            "report_html": f"/api/v1/runs/{manifest['run_id']}/files/report.html",
+            "report_md": f"/api/v1/runs/{run_id_val}/files/report.md",
+            "report_md_available": has_report_md,
+            "report_html": f"/api/v1/runs/{run_id_val}/files/report.html",
             "report_html_available": (out / "report.html").is_file(),
-            "decision_json": f"/api/v1/runs/{manifest['run_id']}/decision",
+            "decision_json": f"/api/v1/runs/{run_id_val}/decision",
         },
     }
 
@@ -1335,17 +1352,20 @@ def build_comparison_report_view(
     folder = Path(comp_dir)
     if results_root is None and folder.parent.name == ".comparisons":
         results_root = folder.parent.parent
-    manifest = _read_json(folder / "manifest.json")
+    manifest = _read_json(folder / "manifest.json", cached=True)
     if manifest is None:
         return None
-    summary = _read_json(folder / "summary.json")
+    summary = _read_json(folder / "summary.json", cached=True)
     if summary is None:
         if manifest.get("status") not in ("running", "external_running"):
             return None
         summary = {"cells": {}, "identity_checks": {}, "evaluation_rule": {}, "limitations": []}
-        record = build_comparison_decision_record(manifest, summary)
+        record = build_comparison_decision_record(
+            manifest if manifest.get("comparison_id") else dict(manifest, comparison_id=folder.name),
+            summary,
+        )
     else:
-        record = load_comparison_decision_record(folder)
+        record = load_comparison_decision_record(folder, manifest=manifest, summary=summary, cached=True)
     if record is None:
         return None
 
@@ -1397,6 +1417,7 @@ def build_comparison_report_view(
     running_member = next((m for m in manifest.get("members") or [] if m.get("status") == "running"), None)
     comp_traces = (manifest.get("config") or {}).get("trace_profiles") or ["sampling"]
     comp_channels = _member_channels([m for cell in cells.values() for m in cell.get("members", [])], comp_traces, is_running)
+    has_report_md = (folder / "report.md").is_file()
     loop_stages = {
         "collect": {
             "status": _collection_status(comp_channels),
@@ -1416,7 +1437,7 @@ def build_comparison_report_view(
             ),
         },
         "evaluate": {"status": eval_branch, "note": decision.get("label")},
-        "report": {"status": "ready" if (folder / "report.md").is_file() else "pending", "note": "已生成对照报告" if (folder / "report.md").is_file() else "等待汇总"},
+        "report": {"status": "ready" if has_report_md else "pending", "note": "已生成对照报告" if has_report_md else "等待汇总"},
     }
 
     process_trace = (
@@ -1465,7 +1486,7 @@ def build_comparison_report_view(
         "metric_changes": metrics,
         "urls": {
             "report_md": f"/api/v1/comparisons/{cid}/files/report.md",
-            "report_md_available": (folder / "report.md").is_file(),
+            "report_md_available": has_report_md,
             "report_html": f"/api/v1/comparisons/{cid}/files/report.html",
             "report_html_available": (folder / "report.html").is_file(),
             "decision_json": f"/api/v1/comparisons/{cid}/decision",
@@ -1517,7 +1538,8 @@ def build_optimization_report_view(
     from tools.results import history_path
 
     hist_file = history_path(Path(results_root), task_id)
-    state = opt_status(hist_file)
+    state = opt_status(hist_file, listing=True)
+    has_report_md = (hist_file.parent / "report.md").is_file()
     rounds = state.get("rounds") or []
     runs = state.get("runs") or []
     last_round = rounds[-1] if rounds else None
@@ -1696,7 +1718,6 @@ def build_optimization_report_view(
             dec_code = "keep_baseline"
             dec_label = "保留当前基线"
 
-        report_file = hist_file.parent / "report.md"
         sel_note = None
         if isinstance(selected, dict) and selected.get("id"):
             sel_reason = selected.get("reason")
@@ -1709,7 +1730,7 @@ def build_optimization_report_view(
                                   last_window.get("reason") or (state.get("options") or {}).get("strategy") or "adaptive_lru")},
             "controller": {"status": opt_status_str, "note": stop_text or f"{current_round}/{max_rounds} 轮"},
             "evaluate": {"status": eval_st, "note": dec_label},
-            "report": {"status": "ready" if report_file.is_file() else "pending", "note": "闭环报告已归档" if report_file.is_file() else "等待报告"},
+            "report": {"status": "ready" if has_report_md else "pending", "note": "闭环报告已归档" if has_report_md else "等待报告"},
         }
         decision = {
             "decision": dec_code,
@@ -1776,7 +1797,9 @@ def build_optimization_report_view(
             completed_runs = [r for r in runs if r.get("status") == "completed" and r.get("run_id")]
             target_run = next((r for r in completed_runs if r.get("role") == "initial"), completed_runs[-1] if completed_runs else None)
             if target_run:
-                initial_summary = _read_json(Path(results_root) / target_run["run_id"] / "request_summary.json")
+                rid = target_run["run_id"]
+                if isinstance(rid, str) and rid and "/" not in rid and "\\" not in rid and not rid.startswith("."):
+                    initial_summary = _read_json(Path(results_root) / rid / "request_summary.json", cached=True)
         if isinstance(initial_summary, dict):
             current_metrics = _mean_summary([initial_summary])
 
@@ -1840,7 +1863,7 @@ def build_optimization_report_view(
         "metric_changes": metric_changes,
         "urls": {
             "report_md": f"/api/v1/optimizations/{task_id}/files/report.md",
-            "report_md_available": (opt_dir / "report.md").is_file(),
+            "report_md_available": has_report_md,
             "report_html": f"/api/v1/optimizations/{task_id}/files/report.html",
             "report_html_available": (opt_dir / "report.html").is_file(),
             "decision_json": f"/api/v1/optimizations/{task_id}",
@@ -1884,7 +1907,7 @@ def build_recent_trend(
             if folder.is_symlink() or not folder.is_dir() or folder.name.startswith("."):
                 continue
             manifest = _read_json(folder / "manifest.json", cached=True)
-            if not manifest or "config" not in manifest:
+            if not manifest or not isinstance(manifest.get("config"), dict):
                 continue
             st = manifest.get("status") or "unknown"
             if st != "completed":
@@ -2088,7 +2111,7 @@ def _default_optimization_options() -> dict[str, Any]:
 
 def load_launch_preset(results_root: Path | str) -> dict[str, Any]:
     path = Path(results_root) / ".launch_preset.json"
-    saved = _read_json(path)
+    saved = _read_json(path, cached=True)
     if saved and saved.get("mode") in ("single", "fixed_comparison", "long_auto_loop"):
         saved.setdefault("optimization_options", _default_optimization_options())
         return saved
