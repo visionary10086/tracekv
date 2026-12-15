@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, Query
-from fastapi.responses import HTMLResponse, FileResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, FileResponse, RedirectResponse, StreamingResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from app.jobs import ARTIFACTS, Jobs
@@ -99,9 +99,27 @@ async def local_writes(request: Request, call_next):
     return await call_next(request)
 
 
+_FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    '<rect width="32" height="32" rx="8" fill="#1758a3"/>'
+    '<text x="16" y="21.5" text-anchor="middle" font-family="system-ui,sans-serif" '
+    'font-size="14" font-weight="700" fill="#ffffff">TK</text>'
+    '</svg>'
+)
+
+
 @app.get("/")
 def index():
     return RedirectResponse("/monitor", status_code=307)
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    return Response(
+        content=_FAVICON_SVG,
+        media_type="image/svg+xml",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 @app.get("/monitor", include_in_schema=False)

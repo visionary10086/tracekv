@@ -1638,6 +1638,60 @@ def build_optimization_report_view(
 
     best_cfg = state.get("best_config") or {}
     opt_dir = hist_file.parent
+
+    def _mean_summary(summaries: list[dict[str, Any]]) -> dict[str, float | None]:
+        out: dict[str, float | None] = {}
+        for key in ("client_ttft_ms_p95", "client_e2e_ms_p95", "successful_output_tokens_per_second"):
+            vals = [_finite_number(s.get(key)) for s in summaries if isinstance(s, dict)]
+            vals = [v for v in vals if v is not None]
+            out[key] = sum(vals) / len(vals) if vals else None
+        return out
+
+    baseline_metrics: dict[str, float | None] | None = None
+    current_metrics: dict[str, float | None] | None = None
+    metric_changes: list[dict[str, Any]] = []
+    config_diff: list[dict[str, Any]] = []
+
+    if last_round:
+        pairs = last_round.get("pairs") or []
+        base_summaries = [
+            (p.get("baseline") or {}).get("request_summary")
+            for p in pairs
+            if isinstance(p, dict) and isinstance((p.get("baseline") or {}).get("request_summary"), dict)
+        ]
+        cand_summaries = [
+            (p.get("candidate") or {}).get("request_summary")
+            for p in pairs
+            if isinstance(p, dict) and isinstance((p.get("candidate") or {}).get("request_summary"), dict)
+        ]
+        if base_summaries:
+            baseline_metrics = _mean_summary(base_summaries)
+        if cand_summaries:
+            current_metrics = _mean_summary(cand_summaries)
+        if baseline_metrics and current_metrics:
+            metric_changes = [
+                row
+                for row in build_metric_changes(
+                    baseline_metrics,
+                    current_metrics,
+                    scope=f"round-{last_round.get('round', len(rounds))}",
+                )
+                if row["baseline"] is not None or row["current"] is not None
+            ]
+        if last_round.get("baseline_config") and last_round.get("candidate_config"):
+            config_diff = build_config_diff(last_round.get("baseline_config"), last_round.get("candidate_config"))
+
+    if not current_metrics:
+        initial_summary = (state.get("initial") or {}).get("request_summary")
+        if not isinstance(initial_summary, dict):
+            completed_runs = [r for r in runs if r.get("status") == "completed" and r.get("run_id")]
+            target_run = next((r for r in completed_runs if r.get("role") == "initial"), completed_runs[-1] if completed_runs else None)
+            if target_run:
+                initial_summary = _read_json(Path(results_root) / target_run["run_id"] / "request_summary.json")
+        if isinstance(initial_summary, dict):
+            current_metrics = _mean_summary([initial_summary])
+
+    display_metrics = current_metrics or baseline_metrics or {}
     return {
         "kind": "optimization",
         "id": task_id,
@@ -1652,6 +1706,9 @@ def build_optimization_report_view(
             "trace_profile": best_cfg.get("trace_profile", "sampling"),
             "gpu_kv_blocks": best_cfg.get("gpu_kv_blocks"),
             "cpu_kv_blocks": best_cfg.get("cpu_kv_blocks"),
+            "ttft_p95_ms": display_metrics.get("client_ttft_ms_p95"),
+            "e2e_p95_ms": display_metrics.get("client_e2e_ms_p95"),
+            "throughput_tok_s": display_metrics.get("successful_output_tokens_per_second"),
             "final_decision": decision,
         },
         "round_progress": {
@@ -1673,6 +1730,8 @@ def build_optimization_report_view(
         "rounds": display_rounds,
         "last_window": last_window,
         "best_config": best_cfg,
+        "config_diff": config_diff,
+        "metric_changes": metric_changes,
         "urls": {
             "report_md": f"/api/v1/optimizations/{task_id}/files/report.md",
             "report_md_available": (opt_dir / "report.md").is_file(),

@@ -616,6 +616,83 @@ class UnifiedDecisionCliWebTests(unittest.TestCase):
         self.assertEqual(trend_c4["count"], 1)
         self.assertEqual(trend_c4["best_run_id"], "20261206T000100Z-gpu-only-c4")
 
+    def test_favicon_and_optimization_report_view_metrics_and_html_entry(self):
+        # Item 1: /favicon.ico returns inline SVG with 200 (zero 404)
+        fav = self.client.get("/favicon.ico")
+        self.assertEqual(fav.status_code, 200)
+        self.assertIn("image/svg+xml", fav.headers.get("content-type", ""))
+        self.assertIn("<svg", fav.text)
+
+        # Item 4: /report contains offline HTML report entry
+        rpt_html = self.client.get("/report").text
+        self.assertIn('id="rpt-open-html"', rpt_html)
+        self.assertIn("app.js?v=24", rpt_html)
+
+        # Item 3a: early-stop optimization (rounds=[]) falls back to baseline run metrics
+        self._make_run("20261206T000400Z-baseline-only", policy="gpu_only", cpu_blocks=0, e2e_ms=112.5, ttft_ms=24.0, tok_s=42.5)
+        opt_early = self.root / ".optimizations" / "opt-early-stop"
+        opt_early.mkdir(parents=True)
+        write_json(opt_early / "history.json", {
+            "schema_version": 2,
+            "optimization_id": "opt-early-stop",
+            "status": "completed",
+            "max_rounds": 1,
+            "options": {"max_rounds": 1, "repetitions": 3, "budgets": [72], "threshold": 5, "strategy": "monitoring"},
+            "best_config": {"policy": "gpu_only", "gpu_kv_blocks": 33, "cpu_kv_blocks": 0, "trace_profile": "sampling"},
+            "rounds": [],
+            "runs": [{"run_id": "20261206T000400Z-baseline-only", "role": "initial", "status": "completed"}],
+            "elapsed_seconds": 5.0,
+            "stop_reason": "insufficient_window_evidence",
+        })
+        early_rv = self.client.get("/api/v1/optimizations/opt-early-stop/report-view")
+        self.assertEqual(early_rv.status_code, 200)
+        early_data = early_rv.json()
+        self.assertAlmostEqual(early_data["basic"]["ttft_p95_ms"], 24.0)
+        self.assertAlmostEqual(early_data["basic"]["e2e_p95_ms"], 112.5)
+        self.assertAlmostEqual(early_data["basic"]["throughput_tok_s"], 42.5)
+        self.assertEqual(early_data["metric_changes"], [])
+
+        # Item 3b: paired optimization round populates candidate means and metric_changes
+        opt_paired = self.root / ".optimizations" / "opt-paired-1"
+        opt_paired.mkdir(parents=True)
+        write_json(opt_paired / "history.json", {
+            "schema_version": 2,
+            "optimization_id": "opt-paired-1",
+            "status": "completed",
+            "max_rounds": 1,
+            "options": {"max_rounds": 1, "repetitions": 3, "budgets": [72], "threshold": 5, "strategy": "monitoring"},
+            "best_config": {"policy": "cpu_lru", "gpu_kv_blocks": 33, "cpu_kv_blocks": 72, "trace_profile": "sampling"},
+            "rounds": [{
+                "round": 1,
+                "outcome": "accept",
+                "evaluated": True,
+                "reason": "paired_ttft_gain_above_threshold",
+                "paired_ttft_p95_gain_pct": 15.0,
+                "baseline_config": {"policy": "gpu_only", "gpu_kv_blocks": 33, "cpu_kv_blocks": 0},
+                "candidate_config": {"policy": "cpu_lru", "gpu_kv_blocks": 33, "cpu_kv_blocks": 72},
+                "pairs": [
+                    {
+                        "repeat": 1,
+                        "order": ["baseline", "candidate"],
+                        "baseline": {"request_summary": {"client_ttft_ms_p95": 40.0, "client_e2e_ms_p95": 120.0, "successful_output_tokens_per_second": 50.0}},
+                        "candidate": {"request_summary": {"client_ttft_ms_p95": 34.0, "client_e2e_ms_p95": 108.0, "successful_output_tokens_per_second": 55.0}},
+                    },
+                ],
+            }],
+            "runs": [],
+            "elapsed_seconds": 10.0,
+            "stop_reason": "round_budget_reached",
+        })
+        paired_rv = self.client.get("/api/v1/optimizations/opt-paired-1/report-view")
+        self.assertEqual(paired_rv.status_code, 200)
+        paired_data = paired_rv.json()
+        self.assertAlmostEqual(paired_data["basic"]["ttft_p95_ms"], 34.0)
+        self.assertAlmostEqual(paired_data["basic"]["e2e_p95_ms"], 108.0)
+        self.assertAlmostEqual(paired_data["basic"]["throughput_tok_s"], 55.0)
+        by_metric = {m["metric"]: m for m in paired_data["metric_changes"]}
+        self.assertAlmostEqual(by_metric["client_ttft_ms_p95"]["baseline"], 40.0)
+        self.assertAlmostEqual(by_metric["client_ttft_ms_p95"]["current"], 34.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1064,6 +1064,9 @@
           } else if (rawSt === "running") {
             chCls = "ch-running";
             chLabel = "采集中";
+          } else if (chKey === "kv" && !isRunning && !chMap[chKey] && (rawSt === "unavailable" || rawSt === "failed")) {
+            chCls = "ch-muted";
+            chLabel = "未运行推理";
           } else if (rawSt === "warning" || rawSt === "failed" || rawSt === "unavailable") {
             chCls = "ch-warn";
             chLabel = "未就绪/异常";
@@ -1742,9 +1745,17 @@
       },
     ];
 
+    const optBaselineOnly =
+      reportView?.kind === "optimization" &&
+      !(reportView?.rounds || []).length &&
+      String(basic.status).toLowerCase() !== "running";
+
     if (!specs.some((s) => Number.isFinite(s.val) && s.val >= 0)) {
       container.replaceChildren(
-        el("div", { class: "empty-inline", text: "等待加载单次指标对比" })
+        el("div", {
+          class: "empty-inline",
+          text: optBaselineOnly ? "已在基线阶段收敛（无对照轮次）" : "等待加载单次指标对比",
+        })
       );
       return;
     }
@@ -1762,7 +1773,7 @@
       const isGood = pct != null && (s.lowerIsBetter ? pct <= 0 : pct >= 0);
       const isBad = pct != null && (s.lowerIsBetter ? pct > 2 : pct < -2);
       const pillTone = pct == null ? "pill-neutral" : isGood ? "pill-ok" : isBad ? "pill-alert" : "pill-neutral";
-      const pillText = cur == null ? "未采集" : pct != null ? fmtSignedPct(pct) : "单次基线";
+      const pillText = cur == null ? "未采集" : pct != null ? fmtSignedPct(pct) : optBaselineOnly ? "基线收敛" : "单次基线";
 
       const maxV = Math.max(cur, base || 0, 1);
       const curPx = cur > 0 ? Math.max(10, Math.round((cur / maxV) * 64)) : 0;
@@ -2389,6 +2400,11 @@
             return badge;
           }
           const st = typeof v === "string" ? v : v?.status || "unknown";
+          if (k === "kv" && !isRunning && !ctxRunId && (st === "unavailable" || st === "failed")) {
+            const badge = el("span", { class: "pill pill-neutral", text: "kv: 未运行推理" });
+            badge.title = "当前无运行中推理服务，KV 指标通道待命";
+            return badge;
+          }
           return el("span", { class: `pill ${st === "ok" || st === "active" ? "pill-ok" : ""}`.trim(), text: `${k}: ${st}` });
         });
         if (!badges.length) badges.push(el("span", { class: "pill", text: `样本 ${samples.length}` }));
@@ -2803,6 +2819,19 @@
     setText("#rpt-decision-summary", decision.summary || "--");
     renderTrials(qs("#rpt-window-selection"), rv);
 
+    const openHtml = qs("#rpt-open-html");
+    if (openHtml) {
+      const htmlUrl = rv.urls?.report_html;
+      const htmlAvail = Boolean(htmlUrl) && rv.urls?.report_html_available !== false;
+      openHtml.hidden = !htmlAvail;
+      if (htmlAvail) {
+        openHtml.href = htmlUrl;
+        openHtml.removeAttribute("aria-disabled");
+      } else {
+        openHtml.href = "#";
+        openHtml.setAttribute("aria-disabled", "true");
+      }
+    }
     if (rv.urls) {
       const dlMd = qs("#rpt-dl-md");
       const dlJson = qs("#rpt-dl-json");
