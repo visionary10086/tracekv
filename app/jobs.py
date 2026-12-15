@@ -64,6 +64,10 @@ class Jobs:
     def model_roots(self):
         primary = Path(os.environ.get("TRACEKV_MODEL_ROOT", "/opt/tracekv/models")).resolve()
         roots = [primary]
+        if "TRACEKV_MODEL_ROOT" not in os.environ and not primary.is_dir():
+            home_models = (Path.home() / "tracekv-models").resolve()
+            if home_models.is_dir() and home_models not in roots:
+                roots.append(home_models)
         extra_env = os.environ.get("TRACEKV_EXTRA_MODEL_ROOTS", "")
         for part in extra_env.split(":"):
             if part.strip():

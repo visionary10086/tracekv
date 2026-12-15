@@ -3560,7 +3560,7 @@
       setVal("#opt-window", opt.window_seconds ?? 60);
       setVal("#advice-window", opt.window_seconds ?? 60);
       const expEl = qs("#opt-exploration");
-      const reqCount = Number(cfg.requests ?? qs("#requests")?.value ?? 100);
+      const reqCount = Number(rc.requests ?? qs("#requests")?.value ?? 100);
       const isQuick = opt.quick_explore ?? opt.exploration ?? (reqCount < 100 && !opt.live && (opt.strategy || "adaptive_multi") === "adaptive_multi");
       if (expEl) expEl.checked = Boolean(isQuick);
       setVal("#opt-repetitions", isQuick ? 1 : (opt.repetitions ?? Math.max(3, cc.repetitions ?? 3)));
@@ -3868,6 +3868,7 @@
     }
 
     syncModel(true);
+    syncQuickExploreDefault();
 
     qs("#qwen3-live-preset")?.addEventListener("click", () => {
       applyPresetToForm({
