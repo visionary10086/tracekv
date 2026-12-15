@@ -76,7 +76,7 @@ function renderers(events = [], custom = {}) {
   };
   const app = fs.readFileSync(path.join(__dirname, "../app/static/app.js"), "utf8");
   vm.runInNewContext(app.replace("// ---------- Bootstrap ----------",
-    "globalThis.render = { state, drawReportChart, renderHomeDeltaStrip, refreshHomeTimeline, cacheLabel, fmtNum, fmtSignedPct, drawLineSeriesChart, drawEvents, drawTrendChart, enqueueLoopSteps, runMonitorTick, openRunDetailDrawer };"), context);
+    "globalThis.render = { state, drawReportChart, renderHomeDeltaStrip, refreshHomeTimeline, cacheLabel, fmtNum, fmtSignedPct, drawLineSeriesChart, drawEvents, drawTrendChart, enqueueLoopSteps, runMonitorTick, openRunDetailDrawer, isCacheableStatus, withButtonBusy };"), context);
   return { nodes, context, ...context.render };
 }
 
@@ -280,4 +280,85 @@ test("openRunDetailDrawer aborts stale request so slower response does not overw
   assert.match(rendered, /run-fast/);
   assert.match(rendered, /FRESH_FAST/);
   assert.doesNotMatch(rendered, /STALE_SLOW/);
+});
+
+test("openRunDetailDrawer renders up to 4 issues without ReferenceError", async () => {
+  const drawer = {
+    hidden: true,
+    children: [],
+    replaceChildren(...c) { this.children = c; },
+  };
+  const issues = Array.from({ length: 6 }, (_, i) => ({
+    severity: "warn",
+    title: `ISSUE_${i + 1}`,
+    detail: `DETAIL_${i + 1}`,
+  }));
+  const { openRunDetailDrawer } = renderers([], {
+    fetch: async () => ({
+      ok: true,
+      text: async () => JSON.stringify({
+        basic: { status: "completed", policy: "gpu_only", final_decision: { summary: "OK" } },
+        issues,
+      }),
+    }),
+  });
+
+  await openRunDetailDrawer(drawer, "run-with-issues");
+  const rendered = JSON.stringify(drawer.children);
+  assert.doesNotMatch(rendered, /加载详情失败/);
+  assert.match(rendered, /ISSUE_1/);
+  assert.match(rendered, /ISSUE_4/);
+  assert.doesNotMatch(rendered, /ISSUE_5/);
+});
+
+test("runMonitorTick does not cache transient history fetch errors and recovers on retry", async () => {
+  let historyCalls = 0;
+  const overview = {
+    runs: [{ run_id: "run-retry-1", status: "completed", config: { policy: "gpu_only" } }],
+    comparisons: [],
+    optimizations: [],
+  };
+  const { nodes, state, runMonitorTick } = renderers([], {
+    hidden: true,
+    fetch: async (url) => {
+      if (url.includes("/history")) {
+        historyCalls += 1;
+        if (historyCalls === 1) return { ok: false, status: 500, text: async () => JSON.stringify({ detail: "boom" }) };
+        return { ok: true, text: async () => JSON.stringify({ samples: [{ system: { cpu: { utilization_pct: 42 } } }], source_status: {} }) };
+      }
+      if (url.includes("/reports/trend")) return { ok: true, text: async () => JSON.stringify({ items: [] }) };
+      if (url.includes("/report-view")) return { ok: true, text: async () => JSON.stringify({ kind: "run", basic: { status: "completed", final_decision: { label: "保持" } }, loop_stages: {} }) };
+      return { ok: true, text: async () => JSON.stringify(overview) };
+    },
+  });
+  nodes["#run-context"].value = "run-retry-1";
+  await runMonitorTick(overview);
+  assert.equal(state.caches.runHistory.has("run-retry-1"), false);
+  await runMonitorTick(overview);
+  assert.equal(historyCalls, 2);
+  assert.equal(state.caches.runHistory.has("run-retry-1"), true);
+  await runMonitorTick(overview);
+  assert.equal(historyCalls, 2);
+});
+
+test("isCacheableStatus only caches terminal immutable statuses and withButtonBusy always unlocks", async () => {
+  const { isCacheableStatus, withButtonBusy } = renderers();
+  for (const s of ["running", "queued", "stopping", "pending", "external_running", "starting", "pausing", "paused", "", null, undefined]) {
+    assert.equal(isCacheableStatus(s), false, `expected ${String(s)} not cacheable`);
+  }
+  for (const s of ["completed", "failed", "interrupted", "cancelled"]) {
+    assert.equal(isCacheableStatus(s), true, `expected ${s} cacheable`);
+  }
+
+  const btn = { disabled: false, dataset: {} };
+  await assert.rejects(
+    withButtonBusy(btn, async () => {
+      assert.equal(btn.disabled, true);
+      assert.equal(btn.dataset.busy, "1");
+      throw new Error("boom");
+    }),
+    /boom/
+  );
+  assert.equal(btn.disabled, false);
+  assert.equal(btn.dataset.busy, undefined);
 });

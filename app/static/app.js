@@ -8,6 +8,7 @@
   const MAX_CHART_SAMPLES = 80;
   const MAX_TIMELINE_ROWS = 30;
   const MAX_CACHE_ENTRIES = 12;
+  const MAX_DRAWER_ISSUES = 4;
 
   const state = {
     runs: [],
@@ -107,9 +108,23 @@
     state.caches.comparison.clear();
   }
 
+  const ACTIVE_STATUSES = new Set([
+    "running",
+    "queued",
+    "stopping",
+    "pending",
+    "external_running",
+    "starting",
+    "pausing",
+  ]);
+
   function isActiveStatus(status) {
+    return ACTIVE_STATUSES.has(String(status || "").toLowerCase());
+  }
+
+  function isCacheableStatus(status) {
     const s = String(status || "").toLowerCase();
-    return s === "running" || s === "queued";
+    return Boolean(s) && !ACTIVE_STATUSES.has(s) && s !== "paused";
   }
 
   function beginAbortableRequest(key) {
@@ -566,7 +581,7 @@
           signal: req.signal,
         });
         if (req.isStale()) return;
-        if (!isActiveStatus(rv?.basic?.status)) {
+        if (isCacheableStatus(rv?.basic?.status)) {
           setCachedEntry(state.caches.drawer, cacheKey, rv);
         }
       }
@@ -2546,16 +2561,18 @@
 
       const ctxRunId = qs("#run-context")?.value || runningRun?.run_id || "";
       const selectedRun = state.runs.find((r) => r.run_id === ctxRunId);
-      const isImmutableHistory = Boolean(ctxRunId && selectedRun && !isActiveStatus(selectedRun.status));
+      const isImmutableHistory = Boolean(ctxRunId && selectedRun && isCacheableStatus(selectedRun.status));
       let hist = isImmutableHistory ? getCachedEntry(state.caches.runHistory, ctxRunId) : null;
       if (!hist) {
         const histUrl = ctxRunId ? `/api/v1/runs/${encodeURIComponent(ctxRunId)}/history` : "/api/v1/history";
+        let histOk = true;
         hist = await apiJson(histUrl + "?compact=true", { signal: req.signal }).catch((err) => {
           if (isAbortError(err)) throw err;
+          histOk = false;
           return { samples: [], source_status: {} };
         });
         if (req.isStale()) return isRunning;
-        if (isImmutableHistory && Array.isArray(hist?.samples)) {
+        if (histOk && isImmutableHistory && Array.isArray(hist?.samples)) {
           setCachedEntry(state.caches.runHistory, ctxRunId, hist);
         }
       }
@@ -2679,7 +2696,7 @@
         if (rvRes.status === "fulfilled" && rvRes.value) {
           state.monitorReportKey = reportKey;
           state.monitorReportAt = Date.now();
-          if (!isRunning && loopRunKey && !isActiveStatus(rv.basic?.status)) {
+          if (!isRunning && loopRunKey && isCacheableStatus(rv.basic?.status)) {
             setCachedEntry(state.caches.reportView, loopRunKey, rv);
           }
         }
@@ -2873,9 +2890,11 @@
 
     qs("#home-resume-btn")?.addEventListener("click", (ev) => {
       if (!state.resumableOpt) return;
+      const optId = state.resumableOpt.optimization_id;
       withButtonBusy(ev.currentTarget, async () => {
         try {
-          const res = await apiJson(`/api/v1/optimizations/${encodeURIComponent(state.resumableOpt.optimization_id)}/resume`, { method: "POST" });
+          const res = await apiJson(`/api/v1/optimizations/${encodeURIComponent(optId)}/resume`, { method: "POST" });
+          state.caches.reportView.delete(`optimization:${optId}`);
           showToast("#home-action-toast", `已从检查点断点恢复闭环：${res.optimization_id}`);
           await refreshMonitorTick(null, { force: true });
         } catch (err) {
@@ -2886,7 +2905,8 @@
 
     qs("#home-stop-btn")?.addEventListener("click", (ev) => {
       if (!state.activeJob) return;
-      withButtonBusy(ev.currentTarget, async () => {
+      const btn = ev.currentTarget;
+      withButtonBusy(btn, async () => {
         try {
           const url =
             state.activeJob.kind === "optimization"
@@ -2900,6 +2920,8 @@
         } catch (err) {
           showToast("#home-action-toast", `停止失败：${err.message}`);
         }
+      }).finally(() => {
+        if (btn) btn.disabled = !state.activeJob;
       });
     });
 
@@ -3245,6 +3267,7 @@
         const mdRes = await fetch(rv.urls.report_md, { signal: req.signal });
         if (req.isStale()) return;
         mdText = mdRes.ok ? await mdRes.text() : "暂无 report.md 内容";
+        if (req.isStale()) return;
         setText("#rpt-markdown-body", mdText);
       } catch (err) {
         if (isAbortError(err) || req.isStale()) return;
@@ -3255,7 +3278,7 @@
       setText("#rpt-markdown-body", mdText);
     }
 
-    if (!cachedBundle && !isActiveStatus(basic.status) && mdText !== undefined) {
+    if (!cachedBundle && isCacheableStatus(basic.status) && mdText !== undefined) {
       setCachedEntry(state.caches.reportView, cacheKey, { rv, decRecord, mdText });
     }
   }
@@ -3436,7 +3459,7 @@
         return;
       }
       if (req.isStale()) return;
-      if (!isActiveStatus(runData?.manifest?.status)) {
+      if (isCacheableStatus(runData?.manifest?.status)) {
         setCachedEntry(state.caches.runArchive, runId, { runData, decData });
       }
     }
@@ -3546,7 +3569,7 @@
           return;
         }
         if (req.isStale()) return;
-        if (!isActiveStatus(d?.status)) {
+        if (isCacheableStatus(d?.manifest?.status || d?.status)) {
           setCachedEntry(state.caches.comparison, comparisonId, d);
         }
       }
@@ -4417,7 +4440,8 @@
 
     qs("#stop-button")?.addEventListener("click", (ev) => {
       if (!activeRunId) return;
-      withButtonBusy(ev.currentTarget, async () => {
+      const btn = ev.currentTarget;
+      withButtonBusy(btn, async () => {
         try {
           await apiJson(`/api/v1/runs/${encodeURIComponent(activeRunId)}/stop`, { method: "POST" });
           setText("#status-line", `已发送停止请求：${activeRunId}`);
@@ -4425,6 +4449,8 @@
         } catch (err) {
           showToast("#exp-toast", `停止失败：${err.message}`);
         }
+      }).finally(() => {
+        if (btn) btn.disabled = !activeRunId;
       });
     });
 
