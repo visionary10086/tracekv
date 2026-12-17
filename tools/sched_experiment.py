@@ -60,9 +60,9 @@ def _get_cpu_ticks(pid: int) -> int:
     """Read utime + stime ticks from /proc/<pid>/stat."""
     try:
         with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as f:
-            fields = f.read().split()
-            # fields[13] is utime, fields[14] is stime (0-indexed)
-            return int(fields[13]) + int(fields[14])
+            # comm may itself contain spaces and closing parentheses.
+            fields = f.read().rsplit(")", 1)[1].split()
+            return int(fields[11]) + int(fields[12])
     except (FileNotFoundError, ProcessLookupError, IndexError, ValueError, PermissionError):
         pass
     return 0
@@ -175,6 +175,7 @@ def run_experiment_scenario(
             run_id=scenario,
             output_path=jsonl_path,
             duration_seconds=duration,
+            on_started=overhead_monitor.target_pids.append,
         )
     finally:
         # Stop workload workers cleanly
@@ -184,7 +185,7 @@ def run_experiment_scenario(
             if p.is_alive():
                 p.kill()
 
-    overhead_stats = overhead_monitor.stop()
+        overhead_stats = overhead_monitor.stop()
 
     # 3. Assemble and persist summary
     summary = stats_to_dict(collector_result)

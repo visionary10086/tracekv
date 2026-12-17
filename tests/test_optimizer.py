@@ -68,6 +68,38 @@ class OptimizerTests(unittest.TestCase):
                                  run["artifacts"]["requests.jsonl"]["sha256"])
                 self.assertEqual(read_json(folder / "manifest.json")["optimization_id"], result["optimization_id"])
 
+    def test_multi_search_keeps_incumbent_and_skips_mismatched_policy(self):
+        def run(out):
+            self.fixture(out)
+            manifest = read_json(out / "manifest.json")
+            if manifest["config"]["policy"] == "cpu_lru":
+                output = out / "requests.jsonl"
+                output.write_text(output.read_text().replace('"output_text": "ok"', '"output_text": "changed"'))
+
+        path = optimize(self.config, self.root, runner=run, strategy="adaptive_multi",
+                        policies=["cpu_lru", "cpu_fifo"], budgets=[72], max_rounds=2)
+        state = read_json(path)
+        self.assertEqual([r["candidate_config"]["policy"] for r in state["rounds"]], ["cpu_lru", "cpu_fifo"])
+        self.assertEqual(state["rounds"][0]["reason"], "output_mismatch")
+        self.assertEqual(state["rounds"][1]["baseline_config"]["policy"], "gpu_only")
+        self.assertEqual(state["best_config"]["policy"], "cpu_fifo")
+
+    def test_monitor_schedules_gpu_only_then_next_cpu_policy_after_rollback(self):
+        def run(out):
+            self.fixture(out)
+            analysis = read_json(out / "analysis.json")
+            analysis["kv_monitoring"]["next_detection"]["cache_config_patch"] = {"policy": "gpu_only"}
+            write_json(out / "analysis.json", analysis)
+
+        path = optimize(dict(self.config, policy="cpu_lru", cpu_kv_blocks=72), self.root, runner=run,
+                        strategy="adaptive_multi", policies=["cpu_sieve"], budgets=[72], max_rounds=2)
+        state = read_json(path)
+        self.assertEqual([(r["candidate_config"]["policy"], r["candidate_config"]["cpu_kv_blocks"])
+                          for r in state["rounds"]], [("gpu_only", 0), ("cpu_sieve", 72)])
+        self.assertEqual(state["rounds"][0]["outcome"], "rollback")
+        self.assertEqual(state["best_config"]["policy"], "cpu_lru")
+        self.assertEqual(len(state["runs"]), 13)
+
     def test_failure_preserves_previous_configuration_and_run_id(self):
         def fail(out):
             if read_json(out / "manifest.json")["config"]["cpu_kv_blocks"]:
@@ -108,6 +140,46 @@ class OptimizerTests(unittest.TestCase):
         self.assertEqual(final["rounds"][0]["pairs"][0][first["order"][0]]["run_id"], calls[1])
         with self.assertRaises(RuntimeError):
             Controller(self.root, run).resume(path.parent.name)
+
+    def test_resume_rejects_unregistered_extensions_without_changing_checkpoint(self):
+        def pause(out):
+            self.fixture(out)
+            control(self.root, "latest", "pause")
+
+        path = optimize(self.config, self.root, runner=pause)
+        for options in ({"strategy": "missing"}, {"monitors": ["missing"]}):
+            state = read_json(path)
+            state["options"] = Options().model_dump() | options
+            write_json(path, state)
+            with self.assertRaisesRegex(ValueError, "Unknown strategy or monitoring algorithm"):
+                Controller(self.root, self.fixture).resume(path.parent.name)
+            self.assertEqual(read_json(path), state)
+
+    def test_live_pause_resume_reopens_session_and_keeps_capacity(self):
+        calls = []
+
+        def measure(out, check):
+            self.fixture(out)
+            cfg = read_json(out / "manifest.json")["config"]
+            calls.append((cfg["policy"], cfg["cpu_kv_blocks"]))
+            if len(calls) == 2:
+                control(self.root, "latest", "pause")
+            return {"policy": cfg["policy"]}
+
+        config = dict(self.config, policy="cpu_lru", cpu_kv_blocks=72)
+        with patch("tools.live_cache.LiveSession") as session, patch("tools.live_cache.switch", return_value={}) as switch:
+            session.return_value.measure.side_effect = measure
+            path = Controller(self.root).start(config, Options(live=True, strategy="adaptive_multi",
+                                                              policies=["cpu_lfu"], max_rounds=1))
+            self.assertEqual(read_json(path)["status"], "paused")
+            session.return_value.close.assert_called_once()
+            Controller(self.root).resume(path.parent.name)
+            self.assertEqual(read_json(path)["status"], "completed")
+            self.assertEqual(session.call_count, 2)
+            self.assertEqual(session.return_value.close.call_count, 2)
+            switch.assert_called_once_with(session.return_value.path, "cpu_lru")
+        self.assertEqual(len(calls), 7)
+        self.assertEqual(set(calls), {("cpu_lru", 72), ("cpu_lfu", 72)})
 
     def test_checkpoint_detects_changed_requests(self):
         def pause(out):
@@ -220,3 +292,89 @@ class OptimizerTests(unittest.TestCase):
             self.assertEqual(client.post(f"/api/v1/optimizations/{task}/resume").status_code, 202)
             api.active_optimizer.thread.join(timeout=5)
             self.assertEqual(client.get(f"/api/v1/optimizations/{task}").json()["stop_reason"], "experiment_budget_reached")
+
+    def test_degraded_ebpf_explores_candidates_without_auto_accept(self):
+        cfg = dict(self.config, trace_profile="ebpf")
+        def degraded_runner(out):
+            self.fixture(out)
+            meta = read_json(out / "manifest.json")
+            meta["sources"]["sched"] = {
+                "status": "ok", "event_count": 50, "probe_set": "light",
+                "access_mode": "systemd", "protocol_version": 2, "probe_digest": "abc",
+                "quality": {"status": "degraded", "issues": ["scheduler.loss"]},
+            }
+            write_json(out / "manifest.json", meta)
+            # Make candidate much faster so evaluate_pairs would normally accept
+            if meta["config"]["policy"] != "gpu_only":
+                rs = read_json(out / "request_summary.json")
+                rs["client_ttft_ms_p95"] = 10.0
+                write_json(out / "request_summary.json", rs)
+        path = Controller(self.root, degraded_runner).start(
+            cfg, Options(strategy="adaptive_multi", max_rounds=2, repetitions=3, budgets=[72],
+                         policies=["cpu_lru", "cpu_lfu"], gpu_policies=[]),
+        )
+        history = read_json(path)
+        self.assertEqual(len(history["rounds"]), 2)
+        self.assertEqual(history["best_config"]["policy"], "gpu_only")
+        for step in history["rounds"]:
+            self.assertEqual(step["telemetry_confidence"], "degraded")
+            self.assertEqual(step["outcome"], "inconclusive")
+            self.assertEqual(step["reason"], "ebpf_quality_degraded_exploration_only")
+            self.assertTrue(len(step["paired_ttft_p95_gain_pct"]) == 3)
+
+    def test_explore_candidates_continues_on_non_critical_warning(self):
+        from policy.optimization import propose_multi
+        cfg = {"policy": "gpu_only", "gpu_policy": "gpu_lru", "cpu_kv_blocks": 0}
+        analysis = {
+            "search": {"live": False, "policies": [], "gpu_policies": ["gpu_lru", "gpu_lfu"],
+                       "tested_gpu": {"gpu_lru"}, "tested": set(), "mismatched": set(),
+                       "explore_candidates": True},
+            "diagnosis": {"severity": "WARNING", "cross_layer": {"findings": [{"category": "sync_contention"}]}},
+            "decision_record": {"final_decision": {"decision": "defer_for_cpu_contention"}},
+            "kv_monitoring": {"next_detection": {"cache_config_patch": {}},
+                              "metrics": {"host_available_mb_min": {"value": 8000}},
+                              "profile": {"thresholds": {"host_available_mb_for_offload": 4096}}},
+        }
+        cand, reason = propose_multi(cfg, analysis, [72])
+        self.assertEqual(cand["gpu_policy"], "gpu_lfu")
+        self.assertIn("with_diagnostic_caveat", reason)
+        analysis["diagnosis"]["severity"] = "CRITICAL"
+        self.assertEqual(propose_multi(cfg, analysis, [72]), (None, "repeat_with_host_contention_controlled"))
+
+    def test_budget_interrupted_round_not_reported_as_regression(self):
+        from app.decisions import build_optimization_report_view
+        # 1) Controller stops mid-round due to experiment_budget_reached and marks evaluated=False.
+        path = Controller(self.root, self.fixture).start(
+            self.config, Options(max_rounds=2, repetitions=3, max_runs=2, budgets=[72])
+        )
+        history = read_json(path)
+        self.assertEqual(history["status"], "completed")
+        self.assertEqual(history["stop_reason"], "experiment_budget_reached")
+        self.assertIs(history["rounds"][-1]["evaluated"], False)
+        view = build_optimization_report_view(self.root, path.parent.name)
+        self.assertEqual(view["basic"]["final_decision"]["decision"], "run_incomplete")
+        self.assertEqual(view["loop_stages"]["evaluate"]["status"], "warning")
+
+        # 2) Legacy/persisted history without `evaluated` key and experiment_budget_reached must not report regression.
+        legacy_id = "opt-legacy-budget-stop"
+        legacy_dir = self.root / ".optimizations" / legacy_id
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+        write_json(legacy_dir / "history.json", {
+            "schema_version": 2,
+            "optimization_id": legacy_id,
+            "status": "completed",
+            "stop_reason": "experiment_budget_reached",
+            "best_config": self.config,
+            "options": {"strategy": "adaptive_lru", "max_rounds": 2},
+            "runs": [],
+            "rounds": [
+                {
+                    "round": 1,
+                    "outcome": "rollback",
+                    "pairs": [{"repeat": 1, "order": ["baseline", "candidate"]}],
+                }
+            ],
+        })
+        legacy_view = build_optimization_report_view(self.root, legacy_id)
+        self.assertEqual(legacy_view["basic"]["final_decision"]["decision"], "run_incomplete")
+        self.assertNotEqual(legacy_view["basic"]["final_decision"]["decision"], "reject_candidate")

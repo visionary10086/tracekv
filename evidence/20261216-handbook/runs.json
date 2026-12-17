@@ -1,0 +1,200 @@
+{
+  "20261216T073822Z-gpu-only-2e11703eca": {
+    "optimization_id": "opt-47a723a899e54c748deeb1d0f0d3d3d4",
+    "git_commit": "70d0e1c770198e3db414f7421c3f35d75be0bc23",
+    "workload_sha256": "1dd85b571c5daba03eae95f6c59f24409aa7488621ae99000747c154753b941a",
+    "model_weights_digest": "fa4d6ec15ec2de119ddb2fdac9a36018f4580b92536de055b5a22539bc464c39",
+    "measurement_seconds": 19.05049612599987,
+    "measurement_started_at_utc": "2026-12-16T07:39:01.775395Z",
+    "gpu_policy": "gpu_lru",
+    "evicted_blocks": 1459,
+    "prefix_block_hits": 50
+  },
+  "20261216T073926Z-gpu-only-ee03f9500a": {
+    "optimization_id": "opt-47a723a899e54c748deeb1d0f0d3d3d4",
+    "git_commit": "70d0e1c770198e3db414f7421c3f35d75be0bc23",
+    "workload_sha256": "1dd85b571c5daba03eae95f6c59f24409aa7488621ae99000747c154753b941a",
+    "model_weights_digest": "fa4d6ec15ec2de119ddb2fdac9a36018f4580b92536de055b5a22539bc464c39",
+    "measurement_seconds": 13.715981106000072,
+    "measurement_started_at_utc": "2026-12-16T07:40:08.896434Z",
+    "gpu_policy": "gpu_slru",
+    "evicted_blocks": 879,
+    "prefix_block_hits": 628
+  },
+  "20261216T074130Z-gpu-only-e0b8a8b6f4": {
+    "optimization_id": "opt-47a723a899e54c748deeb1d0f0d3d3d4",
+    "git_commit": "70d0e1c770198e3db414f7421c3f35d75be0bc23",
+    "workload_sha256": "1dd85b571c5daba03eae95f6c59f24409aa7488621ae99000747c154753b941a",
+    "model_weights_digest": "fa4d6ec15ec2de119ddb2fdac9a36018f4580b92536de055b5a22539bc464c39",
+    "measurement_seconds": 20.695614246000105,
+    "measurement_started_at_utc": "2026-12-16T07:42:16.800637Z",
+    "gpu_policy": "gpu_lru",
+    "evicted_blocks": 1459,
+    "prefix_block_hits": 50
+  },
+  "20261216T074027Z-gpu-only-2387bc6d3b": {
+    "optimization_id": "opt-47a723a899e54c748deeb1d0f0d3d3d4",
+    "git_commit": "70d0e1c770198e3db414f7421c3f35d75be0bc23",
+    "workload_sha256": "1dd85b571c5daba03eae95f6c59f24409aa7488621ae99000747c154753b941a",
+    "model_weights_digest": "fa4d6ec15ec2de119ddb2fdac9a36018f4580b92536de055b5a22539bc464c39",
+    "measurement_seconds": 14.506551972999887,
+    "measurement_started_at_utc": "2026-12-16T07:41:10.151245Z",
+    "gpu_policy": "gpu_slru",
+    "evicted_blocks": 879,
+    "prefix_block_hits": 628
+  },
+  "20261216T074242Z-gpu-only-e60d5c14d3": {
+    "optimization_id": "opt-47a723a899e54c748deeb1d0f0d3d3d4",
+    "git_commit": "70d0e1c770198e3db414f7421c3f35d75be0bc23",
+    "workload_sha256": "1dd85b571c5daba03eae95f6c59f24409aa7488621ae99000747c154753b941a",
+    "model_weights_digest": "fa4d6ec15ec2de119ddb2fdac9a36018f4580b92536de055b5a22539bc464c39",
+    "measurement_seconds": 19.83866943599992,
+    "measurement_started_at_utc": "2026-12-16T07:43:25.630840Z",
+    "gpu_policy": "gpu_lru",
+    "evicted_blocks": 1459,
+    "prefix_block_hits": 50
+  },
+  "20261216T074351Z-gpu-only-bfe27ade46": {
+    "optimization_id": "opt-47a723a899e54c748deeb1d0f0d3d3d4",
+    "git_commit": "70d0e1c770198e3db414f7421c3f35d75be0bc23",
+    "workload_sha256": "1dd85b571c5daba03eae95f6c59f24409aa7488621ae99000747c154753b941a",
+    "model_weights_digest": "fa4d6ec15ec2de119ddb2fdac9a36018f4580b92536de055b5a22539bc464c39",
+    "measurement_seconds": 14.163075735999882,
+    "measurement_started_at_utc": "2026-12-16T07:44:36.582513Z",
+    "gpu_policy": "gpu_slru",
+    "evicted_blocks": 879,
+    "prefix_block_hits": 628
+  },
+  "20261216T074614Z-gpu-only-582a975475": {
+    "optimization_id": "opt-5ecece5b0fb447d38115211f6235d0c9",
+    "git_commit": "70d0e1c770198e3db414f7421c3f35d75be0bc23",
+    "workload_sha256": "1dd85b571c5daba03eae95f6c59f24409aa7488621ae99000747c154753b941a",
+    "model_weights_digest": "fa4d6ec15ec2de119ddb2fdac9a36018f4580b92536de055b5a22539bc464c39",
+    "measurement_seconds": 19.442592605000073,
+    "measurement_started_at_utc": "2026-12-16T07:46:57.601906Z",
+    "gpu_policy": "gpu_lru",
+    "evicted_blocks": 1459,
+    "prefix_block_hits": 50
+  },
+  "20261216T074722Z-gpu-only-4a0be8de7b": {
+    "optimization_id": "opt-5ecece5b0fb447d38115211f6235d0c9",
+    "git_commit": "70d0e1c770198e3db414f7421c3f35d75be0bc23",
+    "workload_sha256": "1dd85b571c5daba03eae95f6c59f24409aa7488621ae99000747c154753b941a",
+    "model_weights_digest": "fa4d6ec15ec2de119ddb2fdac9a36018f4580b92536de055b5a22539bc464c39",
+    "measurement_seconds": 14.31205055800001,
+    "measurement_started_at_utc": "2026-12-16T07:48:00.295059Z",
+    "gpu_policy": "gpu_slru",
+    "evicted_blocks": 879,
+    "prefix_block_hits": 628
+  },
+  "20261216T074920Z-gpu-only-d78b1e3a10": {
+    "optimization_id": "opt-5ecece5b0fb447d38115211f6235d0c9",
+    "git_commit": "70d0e1c770198e3db414f7421c3f35d75be0bc23",
+    "workload_sha256": "1dd85b571c5daba03eae95f6c59f24409aa7488621ae99000747c154753b941a",
+    "model_weights_digest": "fa4d6ec15ec2de119ddb2fdac9a36018f4580b92536de055b5a22539bc464c39",
+    "measurement_seconds": 19.42101104199992,
+    "measurement_started_at_utc": "2026-12-16T07:49:57.914622Z",
+    "gpu_policy": "gpu_lru",
+    "evicted_blocks": 1459,
+    "prefix_block_hits": 50
+  },
+  "20261216T074818Z-gpu-only-805d5730c8": {
+    "optimization_id": "opt-5ecece5b0fb447d38115211f6235d0c9",
+    "git_commit": "70d0e1c770198e3db414f7421c3f35d75be0bc23",
+    "workload_sha256": "1dd85b571c5daba03eae95f6c59f24409aa7488621ae99000747c154753b941a",
+    "model_weights_digest": "fa4d6ec15ec2de119ddb2fdac9a36018f4580b92536de055b5a22539bc464c39",
+    "measurement_seconds": 14.122681745000136,
+    "measurement_started_at_utc": "2026-12-16T07:49:03.164502Z",
+    "gpu_policy": "gpu_slru",
+    "evicted_blocks": 879,
+    "prefix_block_hits": 628
+  },
+  "20261216T075021Z-gpu-only-a21fb4fa79": {
+    "optimization_id": "opt-5ecece5b0fb447d38115211f6235d0c9",
+    "git_commit": "70d0e1c770198e3db414f7421c3f35d75be0bc23",
+    "workload_sha256": "1dd85b571c5daba03eae95f6c59f24409aa7488621ae99000747c154753b941a",
+    "model_weights_digest": "fa4d6ec15ec2de119ddb2fdac9a36018f4580b92536de055b5a22539bc464c39",
+    "measurement_seconds": 19.232701003999864,
+    "measurement_started_at_utc": "2026-12-16T07:50:57.552044Z",
+    "gpu_policy": "gpu_lru",
+    "evicted_blocks": 1459,
+    "prefix_block_hits": 50
+  },
+  "20261216T075120Z-gpu-only-5e73e63097": {
+    "optimization_id": "opt-5ecece5b0fb447d38115211f6235d0c9",
+    "git_commit": "70d0e1c770198e3db414f7421c3f35d75be0bc23",
+    "workload_sha256": "1dd85b571c5daba03eae95f6c59f24409aa7488621ae99000747c154753b941a",
+    "model_weights_digest": "fa4d6ec15ec2de119ddb2fdac9a36018f4580b92536de055b5a22539bc464c39",
+    "measurement_seconds": 13.570768760999954,
+    "measurement_started_at_utc": "2026-12-16T07:51:56.205144Z",
+    "gpu_policy": "gpu_slru",
+    "evicted_blocks": 879,
+    "prefix_block_hits": 628
+  },
+  "20261216T075326Z-gpu-only-919ec2a588": {
+    "optimization_id": "opt-79cb4056ad184075a741b6ba4b608e95",
+    "git_commit": "70d0e1c770198e3db414f7421c3f35d75be0bc23",
+    "workload_sha256": "1dd85b571c5daba03eae95f6c59f24409aa7488621ae99000747c154753b941a",
+    "model_weights_digest": "fa4d6ec15ec2de119ddb2fdac9a36018f4580b92536de055b5a22539bc464c39",
+    "measurement_seconds": 20.432458793000023,
+    "measurement_started_at_utc": "2026-12-16T07:54:07.927330Z",
+    "gpu_policy": "gpu_lru",
+    "evicted_blocks": 1459,
+    "prefix_block_hits": 50
+  },
+  "20261216T075432Z-gpu-only-6cbc8d17cf": {
+    "optimization_id": "opt-79cb4056ad184075a741b6ba4b608e95",
+    "git_commit": "70d0e1c770198e3db414f7421c3f35d75be0bc23",
+    "workload_sha256": "1dd85b571c5daba03eae95f6c59f24409aa7488621ae99000747c154753b941a",
+    "model_weights_digest": "fa4d6ec15ec2de119ddb2fdac9a36018f4580b92536de055b5a22539bc464c39",
+    "measurement_seconds": 14.229060276999917,
+    "measurement_started_at_utc": "2026-12-16T07:55:21.269493Z",
+    "gpu_policy": "gpu_slru",
+    "evicted_blocks": 879,
+    "prefix_block_hits": 628
+  },
+  "20261216T075636Z-gpu-only-da9da18bd0": {
+    "optimization_id": "opt-79cb4056ad184075a741b6ba4b608e95",
+    "git_commit": "70d0e1c770198e3db414f7421c3f35d75be0bc23",
+    "workload_sha256": "1dd85b571c5daba03eae95f6c59f24409aa7488621ae99000747c154753b941a",
+    "model_weights_digest": "fa4d6ec15ec2de119ddb2fdac9a36018f4580b92536de055b5a22539bc464c39",
+    "measurement_seconds": 20.28832268799988,
+    "measurement_started_at_utc": "2026-12-16T07:57:18.828960Z",
+    "gpu_policy": "gpu_lru",
+    "evicted_blocks": 1459,
+    "prefix_block_hits": 50
+  },
+  "20261216T075539Z-gpu-only-0b81962e89": {
+    "optimization_id": "opt-79cb4056ad184075a741b6ba4b608e95",
+    "git_commit": "70d0e1c770198e3db414f7421c3f35d75be0bc23",
+    "workload_sha256": "1dd85b571c5daba03eae95f6c59f24409aa7488621ae99000747c154753b941a",
+    "model_weights_digest": "fa4d6ec15ec2de119ddb2fdac9a36018f4580b92536de055b5a22539bc464c39",
+    "measurement_seconds": 13.831249048000245,
+    "measurement_started_at_utc": "2026-12-16T07:56:18.092913Z",
+    "gpu_policy": "gpu_slru",
+    "evicted_blocks": 879,
+    "prefix_block_hits": 628
+  },
+  "20261216T075743Z-gpu-only-f7ecc2bfb9": {
+    "optimization_id": "opt-79cb4056ad184075a741b6ba4b608e95",
+    "git_commit": "70d0e1c770198e3db414f7421c3f35d75be0bc23",
+    "workload_sha256": "1dd85b571c5daba03eae95f6c59f24409aa7488621ae99000747c154753b941a",
+    "model_weights_digest": "fa4d6ec15ec2de119ddb2fdac9a36018f4580b92536de055b5a22539bc464c39",
+    "measurement_seconds": 27.191444817000047,
+    "measurement_started_at_utc": "2026-12-16T07:58:23.530625Z",
+    "gpu_policy": "gpu_lru",
+    "evicted_blocks": 1459,
+    "prefix_block_hits": 50
+  },
+  "20261216T075856Z-gpu-only-4666f87c34": {
+    "optimization_id": "opt-79cb4056ad184075a741b6ba4b608e95",
+    "git_commit": "70d0e1c770198e3db414f7421c3f35d75be0bc23",
+    "workload_sha256": "1dd85b571c5daba03eae95f6c59f24409aa7488621ae99000747c154753b941a",
+    "model_weights_digest": "fa4d6ec15ec2de119ddb2fdac9a36018f4580b92536de055b5a22539bc464c39",
+    "measurement_seconds": 14.221282529999826,
+    "measurement_started_at_utc": "2026-12-16T07:59:32.783422Z",
+    "gpu_policy": "gpu_slru",
+    "evicted_blocks": 879,
+    "prefix_block_hits": 628
+  }
+}

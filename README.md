@@ -1,25 +1,100 @@
-# TraceKV：LLM KV Cache 性能追踪与策略优化（开发中）
+# TraceKV · 大模型 KV 缓存性能追踪与策略优化平台
 
-团队当前的交付节奏、三人分工、验收测试和 Git 协作命令见 [两周完整 Demo 计划（2026-11-12）](docs/两周完整Demo计划与Git协作_2026-11-12.md)。
+TraceKV 在 Linux 上关联请求延迟、KV 缓存事件和内核指标，提出候选策略，再用配对实验决定是否采纳。可从 Web 工作台或命令行运行。
 
-面向 Linux 上的大模型推理，建立从请求到系统指标、KV 缓存事件和性能报告的可复现实验链路。仓库提供 vLLM 小模型基线和 CPU LRU 缓存对照工具，可保存逐请求、指标和迁移任务记录。
+| 查阅内容 | 入口 |
+| --- | --- |
+| 工程与环境 | [安装、运行与复现](docs/submission.md) · [基础依赖](requirements-mvp.in) · [推理环境锁定版本](requirements-linux.lock) |
+| 设计与验证 | [模块设计、实现重点与同类项目对比](docs/submission.md#设计与实现) · [早期设计文档](docs/KVCache性能追踪与策略优化平台_设计文档.md) · [功能与性能测试](docs/submission.md#功能与性能测试) |
+| 开发过程 | [阶段记录与对应提交](docs/submission.md#开发过程) · [协作计划](docs/两周完整Demo计划与Git协作_2026-11-12.md) · [GitLab 提交历史](https://gitlab.eduxiji.net/T2026102699912710/project3331747-415419/-/commits/main) |
 
-## 当前实测
+仅复核实测数据时，在仓库根目录运行 `python evidence/20261216-handbook/verify.py`。只用 Python 标准库，无需模型或 GPU。脚本会校验 9 组对照的 1,800 条请求，重新计算首 token 延迟、端到端延迟和输出吞吐量。
+
+## 自优化演示
+
+打开 [离线实测回放](app/static/demo.html)，或在服务主页点「实测回放」进入 `/demo`。可自动播放，也可用左右方向键分步讲解。页面内含数据，无需联网或启动 GPU。
+
+1. **监测与选型**。第一组 GPU 基线窗口有 86 次用例重访，本地命中率 9.2%。按当前规则试算，首选 CPU LRU。
+2. **对照与评估**。切换吞吐量和首 token P95。三组共 600 个请求成功，300 对短输出一致。吞吐都提高了，首 token P95 却分别增加 11.63%、13.59%、29.04%。采纳要求每组首 token P95 改善率都严格超过 5%，本例保留 GPU LRU。
+3. **现场验证**。在实验工作台选 Qwen3-8B-AWQ，点「加载 Qwen3 8GB 自动优化预设」，核对并启动。预设使用 `kv-reuse-strict.jsonl`，关闭思考，要求按逗号分隔输出 1 到 12。默认上下文 512、GPU 33 块、CPU 候选预算 72 块、并发 1、每次 100 个请求、最多生成 64 token。加载预设不会修改已保存的主页配置。现场选型会随监测变化。
+
+自定义 Qwen3 实验可单独勾选关闭思考，预热和正式请求使用相同设置。并发容量提示按最长输入和输出上限估算，未扣除共享前缀，超出建议仍可做压力测试。新旧负载和不同思考设置应分开对照。历史回放使用原始短输出数据。
+
+回放将 2026-12-14 的六次独立运行按相邻时间配对，用当前窗口试算及成对评估函数复盘。它没有在后台执行新的闭环，也不能推断长输出一致性。保留本机原始归档时，可以在项目根目录用 TraceKV 的 Linux 环境重新导出。
+
+```bash
+python -m tools.export_demo work/offload-check-1214/after app/static/demo.html
+```
+
+## 早期小模型基线（2026-11-01）
 
 - 环境：WSL 2 Ubuntu 24.04、RTX 5070 Laptop GPU、vLLM 0.11.2、PyTorch 2.9.0+cu128。
 - 模型：Qwen2.5-0.5B-Instruct，修订 `7ae557604adf67be50417f59c2c2f167def9a775`；模型权重不包含在仓库中。
 - 并发 1、2、4 各三轮，每轮 30 次正式请求，共 270/270 成功。原始结果见 `results/20261101-wsl-02/`，解释和限制见 [阶段测试报告](docs/队长阶段测试报告_2026-11-01.md)。
 - 这些是短提示小模型基线，缓存状态未重置；没有验证 eBPF 开销、真实 KV 迁移或长上下文性能。
 
+## 在工作台切换本地模型
+
+打开 [实验工作台](http://127.0.0.1:8010/experiments)，在「推理模型」选择 Qwen 或 Gemma 4 E4B。工作台会扫描模型根目录（默认 `/opt/tracekv/models`，可设置 `TRACEKV_MODEL_ROOT`）中的 Hugging Face 模型目录，以及根目录和一级子目录中的 GGUF 文件。切换模型不会覆盖主页预设，点击「保存为主页启动预设」才会保存。
+
+Gemma 4 E4B GGUF 使用本地 llama.cpp b12359。若安装位置不同，将 `TRACEKV_LLAMA_SERVER` 指向可执行的 `llama-server`。选择 GGUF 后默认使用短负载和普通采样。每个并发槽的上下文长度决定缓存预算，仅支持单次实验。vLLM 专用的淘汰策略、CPU 卸载、块预算和多轮优化仍需选择目录模型。未采集到的 KV 占用率和前缀命中率保留为空。
+
+### Qwen3-8B-AWQ 在 8 GB 显卡上的自动对照
+
+把 [Qwen3-8B-AWQ](https://huggingface.co/Qwen/Qwen3-8B-AWQ/tree/4da05a8edb55c6046cce958586c33b61da07bb79) 的完整目录放在 `/opt/tracekv/models/Qwen3-8B-AWQ`。工作台选择该模型，点击「加载 Qwen3 8GB 自动优化预设」，再启动对照。预设使用单并发、512 上下文、每次 100 个正式请求、每个请求最多 64 个生成 token。命令行示例中的 `configs/qwen3-8b-awq.json` 单独使用 4 token 上限和压力负载。它不衡量长回答质量。原有主页预设需主动保存才会更改。
+
+预设从 GPU-LRU 开始。选择「按监测结果选择 GPU / CPU 算法」后，控制器每轮使用当前基线最近 60 秒的连续采样，与「试算推荐策略」使用同一套规则。候选列表限定可执行的范围。每轮做三组配对，最多启动 13 次模型。通过 CLI 复现实验可使用
+
+```bash
+/opt/tracekv/venv/bin/python -m tools.optimize --config configs/qwen3-8b-awq.json \
+  --strategy adaptive_multi --window-seconds 60 --gpu-policies gpu_lru gpu_lfu gpu_clock gpu_slru \
+  --policies cpu_lru cpu_fifo cpu_lfu cpu_clock cpu_sieve cpu_random cpu_lru2 \
+  --cpu-budgets 72 --max-rounds 2 --repetitions 3 --max-seconds 2400
+```
+
+单 GPU 下，这个模型的 FP16 KV 每块占 2.25 MiB，33 块包含一个保留块，可容纳 512 个 token。启动器显式设置 KV 字节数，另需为权重和运行时留出显存。其他模型沿用原启动参数。工作区有未提交改动、同一请求的输出不一致或样本不够时，优化器不会采纳候选。只想验证 CPU 热切换时可用 `configs/qwen3-8b-awq-live.json` 配合 `--strategy adaptive_multi --live`。
+
+试算后可将窗口和 CPU 预算带入自动优化，模型、负载和基线仍取自当前表单。启动后重新测量，采纳后分析胜出的候选，回退后分析本轮最后一组基线。普通多策略模式使用采样或 eBPF，缺少连续有效采样时停止。查看报告的「监测选型依据」可核对首选、实际候选及跳过原因。单个回载耗时告警不能证明关闭卸载更快，控制器还会核对总命中率和块复用。热切换固定 CPU 容量，跳过需要重启的建议，内存充足时可继续验证有证据的 CPU 替代算法。
+
 ## Linux 可视化监测平台
+
+首次演示、采集验收、策略对照和后续开发任务见 [TraceKV 后续任务与 Web 验收流程](docs/tracekv-web-validation.md)。
 
 在 Linux 仓库根目录运行：
 
     /opt/tracekv/venv/bin/python -m tools.serve_platform
 
-打开 http://localhost:8010/monitor ，查看 GPU / CPU / PSI / I/O / KV 实时指标与曲线，启动与停止真实推理实验，
+从项目父目录用 PowerShell 启动时，可显式指定仓库路径。在另一个 PowerShell 窗口打开页面，退出服务时回到启动窗口按 Ctrl+C。
+
+```powershell
+$repo = (Resolve-Path '.\project3331747-415419').Path
+wsl.exe --cd "$repo" --exec /opt/tracekv/venv/bin/python -m tools.serve_platform --port 8010
+```
+
+```powershell
+Start-Process 'http://127.0.0.1:8010/monitor'
+```
+
+如果 8010 已由 TraceKV 使用，可直接打开页面。打开 http://127.0.0.1:8010/monitor ，查看 GPU / CPU / PSI / I/O / KV 实时指标与曲线，启动与停止真实推理实验，
 检查逐请求记录、原始采样及报告。页面离线可用，无需 Node 构建。
 本版提供 eBPF 接入、可选受管采集与自动重复对照；真实内核挂载取决于本机工具和权限，具体范围见 [平台使用说明](docs/Linux监测平台_使用与验收.md)。
+
+### 普通用户使用 eBPF
+
+在启用 systemd 的 Ubuntu 或 WSL 中，用运行 Web 的账号进入仓库根目录，首次执行以下安装命令。
+
+```sh
+sudo apt-get install bpftrace
+sudo sh collector/ebpf/install.sh
+```
+
+之后用普通用户运行 `/opt/tracekv/venv/bin/python -m tools.cli serve --port 8010`。在实验工作台选择 `ebpf`，预热完成后才会启动内核采集。`GET /api/v1/integrations` 中的 `ebpf.access_mode=systemd` 和 `can_attempt=true` 表示入口就绪，实际挂载结果见本次实验的 `manifest.json`。
+
+本机套接字只对安装时指定的账号开放。受管服务只执行安装到 `/usr/local/lib/tracekv` 的固定探针，采集范围限于该账号启动的推理会话。更新探针或受管服务后，重新执行安装脚本。停用入口可执行 `sudo systemctl disable --now tracekv-ebpf.socket`。
+
+新版服务支持 `full`（全量）、`light`（调度与 CPU）、`memory`（缺页、回收与规整）和 `sync`（调度、CPU 与 Futex）。可在实验工作台选择，或在 JSON 配置中加入 `"trace_profile": "ebpf", "ebpf": {"probe_set": "light"}`。不指定组合时默认使用 `full`。
+
+升级旧版时，在没有运行中采集任务的情况下重新执行 `sudo sh collector/ebpf/install.sh`，然后重启普通用户 Web 服务。旧版入口仅支持 `full`。新版的 `GET /api/v1/integrations` 返回 `ebpf.protocol_version=2` 及当前内核可用的 `probe_sets`。采集阶段、目标事件和计数核对结果见 `manifest.json` 的 `sources.sched` 与 `sched_summary.json`。设计与验收清单见 [独立特权采集进程完善方案](docs/ebpf-collector-plan.md)。
 
 ## 统一实验命令
 
@@ -27,6 +102,8 @@
 
     /opt/tracekv/venv/bin/python -m tools.run_experiment --config configs/smoke-gpu-only.json
     /opt/tracekv/venv/bin/python -m tools.run_experiment --config configs/smoke-cpu-lru.json
+
+在实验配置中设置 `"trace_profile": "ebpf"`，受管实验会在预热后启动 `telemetry_full.bt`，同时采集 CPU 调度与运行时间、缺页、直接回收、内存规整和 Futex 等待事件。原始事件只保存目标推理线程的数据，汇总写入 `sched_summary.json`，并进入时间对齐、瓶颈诊断和决策记录。`manifest.json` 的 `sources.sched` 记录探针集合、事件数和失败原因；此档位需要 Linux 上的 `bpftrace` 及挂载权限。
 
 启动时打印 run_id 与结果目录；可用 --results-dir 指定结果根目录。示例使用本机默认模型路径，其他机器需在 JSON 中设置 model_path。失败与停止也保留清单和报告。
 
@@ -39,6 +116,27 @@
     python -m tools.optimize --config configs/smoke-gpu-only.json --max-rounds 1
     python -m tools.report results/<run_id>
     python -m tools.report results/.optimizations/<optimization_id>
+
+### 固定容量热切换
+
+    python -m tools.cli optimize --config configs/live-cpu.json --live --strategy adaptive_multi --policies cpu_lru2 cpu_lfu cpu_sieve
+
+`adaptive_multi` 会在允许的 CPU 算法中决定先试哪一个。正式测量期间，`kv_block_events.jsonl` 按块记录写入、回读、淘汰和每次前缀查询的首个未命中块。可以在 `analysis.json` 的 `block_reuse` 中核对计数和排序理由。
+
+| 实际观察到的现象 | 优先试验 |
+| --- | --- |
+| 窗口前后两半都是同一小批块贡献了至少一半的回读 | LFU |
+| 至少一半的块只回读一次，同时有反复回读的块刚被淘汰又被需要 | LRU-2 |
+| 大部分重复回读间隔很短 | LRU。如果准备写入的 CPU 时间达到窗口时长的 2%，先试 CLOCK |
+| 回读集中在新写入的块上，且未观察到淘汰后的再次未命中 | FIFO |
+| 至少观察到 8 个完整的块驻留周期，其中至少 75% 的块从写入到淘汰都没被回读 | SIEVE |
+| 样本足够，但没有出现上述规律 | Random，作为对照 |
+
+单项监测规则的建议保留在原始报告中。多策略控制器结合窗口内总命中率和回载成本决定是否对照 GPU-only。热切换无法执行 GPU-only 且没有其他安全可用的候选时，停止原因为 `gpu_only_comparison_requires_restart`。主机内存不足会阻止新的 CPU 候选，严重跨层干扰会暂停选型。候选仍需通过重复对照才能成为最佳配置。
+
+也可在实验工作台选 CPU 缓存策略和正数块预算，再选“CPU 算法热切换”。每次连续运行只加载一次模型。初始策略为基线，控制器在请求窗口之间等待迁移结束，切换淘汰算法并核对引擎返回的版本。LRU-2 优先淘汰未被重复加载的块，其余按倒数第二次加载的先后排序。
+
+此模式固定启动时的 CPU、GPU 块数，忽略候选容量列表。窗口共享缓存，回退只恢复算法，不能找回已淘汰的块。暂停或结束会释放服务，恢复任务时重新加载。示例每窗口 10 条请求用于检查流程，正式收益验证仍需独立冷启动对照。
 
 优化器运行一次基线后，从实测规则结果选择候选。用 `--cpu-budgets 72 96` 限定 CPU 块预算，用 `--max-rounds` 限定候选次数。每次对同一负载随机安排基线和候选顺序，以各轮 TTFT P95 评价。正式评价请在配置中设定至少 100 个请求，可配置 SLO。默认至少三组成对实验，每组改善均超过 5%，且请求输出、模型、工作负载、代码版本、主机内存和 SLO 检查通过，才接受候选。小样本用于验证流程。每个任务的 `history.json` 保存最佳配置、每次选择的理由、运行 ID 和配置差异。
 
@@ -82,9 +180,9 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8010
 | 路径 | 内容 |
 | --- | --- |
 | `tools/` | 环境检查、vLLM 启动、流式基线客户端、WSL 测试批次 |
-| `app/`、`collector/`、`engine/`、`policy/`、`contracts/` | MVP 联调 API、采集、指标适配、规则与数据契约 |
-| `workloads/` | 固定短提示冒烟负载 |
-| `tests/` | 客户端与统计逻辑测试 |
+| `app/`、`collector/`、`engine/`、`policy/`、`contracts/` | Web 工作台与 API、采集、推理适配、优化策略与数据契约 |
+| `workloads/` | 短提示、重复访问、共享前缀与压力负载 |
+| `tests/` | 采集、策略、平台、报告和前端回归测试 |
 | `results/` | 成功批次的逐请求记录、指标、服务日志和 GPU 采样 |
 | `evidence/` | CUDA、环境和模型文件校验记录 |
 | `docs/` | 设计、分工与阶段测试报告 |
@@ -118,11 +216,13 @@ python tools/run_kv_lru.py \
 
 WSL 上的 RTX 4060 实测中，两组各完成 5 次请求，输出一致。CPU LRU 组在目标重访中命中 240 个外部前缀 token，完成 15 个 GPU KV 块的回读。逐请求、迁移和占用事件见 [实测证据](evidence/20261109-cpu-lru-02.json)。
 
-## 下一步
+## 缓存算法与监测规则
+
+缓存替换已提供 FIFO、LRU、LFU、CLOCK、SIEVE 和 Random；时序检测提供 SMA、EWMA、MAD、CUSUM 和 M-of-N。配置、工业实践来源与对照入口见 [算法说明](docs/cache-and-detection-algorithms.md)。
 
 KV 监测支持五项独立规则、AND / OR 组合与自定义条件，自动写入报告并导出下一轮检测配置。使用方式与论文依据见 [KV 监测说明](docs/kv-monitoring.md)，组合样例见 [监测配置](configs/kv-monitoring.json)。
 
-统一实验入口、run_id、框架 KV 与系统指标、跨层时间线、SLO 和自动多轮对照已接入；下一步使用长上下文、共享及非共享前缀负载验证缓存策略与采集开销。参赛提交还需补充完整过程记录与演示视频链接。
+共享前缀实测数据与复核脚本见 [12 月 16 日实验归档](evidence/20261216-handbook/)。
 
 ## 参考
 

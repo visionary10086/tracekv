@@ -47,6 +47,10 @@
 #define TARGET_TID 0
 #endif
 
+#ifndef EXCLUDE_TGID
+#define EXCLUDE_TGID 0
+#endif
+
 BEGIN
 {
     /* E0: emit clock anchor for monotonic→wall conversion in userspace */
@@ -66,8 +70,8 @@ BEGIN
  */
 tracepoint:vmscan:mm_vmscan_direct_reclaim_begin
 {
-    /* Cut off tracer self-interference */
-    if (comm == "bpftrace" || comm == "python3" || comm == "python") {
+    /* Cut off tracer self-interference (never globally block python/vLLM) */
+    if (comm == "bpftrace" || (EXCLUDE_TGID != 0 && curtask->tgid == EXCLUDE_TGID)) {
         return;
     }
     if ((TARGET_TGID == 0 && TARGET_TID == 0) ||
@@ -85,8 +89,8 @@ tracepoint:vmscan:mm_vmscan_direct_reclaim_begin
  */
 tracepoint:vmscan:mm_vmscan_direct_reclaim_end
 {
-    /* Cut off tracer self-interference */
-    if (comm == "bpftrace" || comm == "python3" || comm == "python") {
+    /* Cut off tracer self-interference (never globally block python/vLLM) */
+    if (comm == "bpftrace" || (EXCLUDE_TGID != 0 && curtask->tgid == EXCLUDE_TGID)) {
         return;
     }
     if ((TARGET_TGID == 0 && TARGET_TID == 0) ||

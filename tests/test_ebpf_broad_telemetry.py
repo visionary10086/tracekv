@@ -38,6 +38,28 @@ from contracts.schema import validate_snapshot
 class TestBroadTelemetryStreamParsing(unittest.TestCase):
     """Test parsing of multi-subsystem kernel event streams."""
 
+    def test_managed_output_keeps_all_probe_families_for_target_only(self):
+        families = (
+            "SCHED|1000100000|1000050000|{tid}|0|50000|worker\n"
+            "RUNWAIT|1000200000|1000150000|{tid}|0|50000|worker\n"
+            "ONCPU|1000300000|{tid}|0|100000|worker\n"
+            "FAULT|1000350000|{tid}|0x1000|0x2000|0|worker|user_page_fault\n"
+            "RECLAIM|1000450000|{tid}|2000000|128\n"
+            "COMPACT|1000550000|{tid}|3000000|1\n"
+            "FUTEX|1000650000|{tid}|1500000|0|worker\n"
+        )
+        stream = io.StringIO("HEADER|type|data\n" + families.format(tid=101) + families.format(tid=202))
+        output = io.StringIO()
+        with patch("collector.cpu_scheduler.ThreadTracker.refresh"):
+            process_stream(stream, "managed", output=output, target_pids=[101], target_only_output=True)
+        records = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(len(records), 7)
+        self.assertEqual({row["tid"] for row in records}, {101})
+        self.assertEqual({row["metric"] for row in records}, {
+            "wakeup_to_run_latency", "runnable_wait", "on_cpu", "user_page_fault",
+            "direct_reclaim", "compaction", "blocked",
+        })
+
     def test_fault_tracepoints_do_not_claim_minor_or_major_classification(self):
         script_dir = Path(__file__).resolve().parents[1] / "collector" / "ebpf"
         for name in ("telemetry_full.bt", "vm_pagefault.bt"):

@@ -1,0 +1,15 @@
+{
+  "policy": "cpu_lru",
+  "cpu_kv_blocks": 72,
+  "gpu_kv_blocks": 33,
+  "workload_path": "workloads/kv-reuse-pressure.jsonl",
+  "max_model_len": 512,
+  "max_num_seqs": 1,
+  "requests": 10,
+  "warmup": 1,
+  "max_tokens": 24,
+  "sample_interval_ms": 250,
+  "port": 18197,
+  "batch_invariant": true,
+  "seed": 42
+}

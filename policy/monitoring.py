@@ -6,6 +6,7 @@ import math
 import operator
 
 from contracts.monitoring import METRICS, Condition, MonitoringProfile
+from contracts.cache import CPU_POLICIES
 
 
 PAPERS = {
@@ -41,6 +42,7 @@ OPS = {"ge": operator.ge, "gt": operator.gt, "le": operator.le, "lt": operator.l
 
 
 def catalog():
+    from policy.detectors import SOURCES
     return {
         "version": "1.0", "default_profile": MonitoringProfile().model_dump(),
         "profile_schema": MonitoringProfile.model_json_schema(),
@@ -48,6 +50,8 @@ def catalog():
         "rules": [{"id": key, "name": rule[0], "paper": rule[1], "next_action": rule[2]}
                   for key, rule in RULES.items()],
         "composition": "all / any；组合引用启用的基础规则或自定义规则。",
+        "detectors": [{"id": key, "source_url": url} for key, url in SOURCES.items()],
+        "detector_series": ["kv_usage", "prefix_hit_ratio", "waiting_requests", "host_available_mb", "ttft_ms", "reload_ms"],
     }
 
 
@@ -199,8 +203,9 @@ def collect_metrics(manifest, samples, transfers, occupancy, records, profile):
         jobs = [job for job in completed if job.get("direction") == direction]
         durations = [number(job.get("elapsed_ms")) for job in jobs]
         durations = [duration for duration in durations if duration is not None]
-        # An absent event file cannot prove a zero transfer count.
-        put(prefix + "_jobs", len(jobs) if completed else None, len(jobs))
+        # An absent event file cannot prove a zero transfer count, but once completed
+        # transfers are observed in the window a zero count for one direction is observed.
+        put(prefix + "_jobs", len(jobs) if completed else None, len(jobs) if jobs else len(completed))
         put(prefix + "_ms_p95", percentile(durations), len(durations))
     cpu_rows = [row for row in occupancy if not row.get("synthetic") and monotonic_window(row, "monotonic_ns")]
     ratios, evictions = [], []
@@ -224,6 +229,54 @@ def evaluate_condition(condition, metrics):
     else:
         state = "triggered" if OPS[condition.op](evidence["value"], condition.threshold) else "clear"
     return dict(condition.model_dump(), **evidence, status=state)
+
+
+def detector_points(rule, manifest, samples, transfers, records):
+    start = epoch(manifest.get("measurement_started_at_utc"))
+    end = epoch(manifest.get("measurement_finished_at_utc"))
+    if start is None or end is None:
+        return []
+    points = []
+    if rule.series == "ttft_ms":
+        for row in records:
+            stamp = epoch(row.get("finished_at_utc") or row.get("started_at_utc"))
+            if stamp is not None and start <= stamp <= end and not row.get("synthetic"):
+                points.append({"timestamp": stamp, "value": number(row.get("ttft_ms")) if row.get("success") else None})
+    elif rule.series == "reload_ms":
+        anchor = manifest.get("clock_anchor") or {}
+        if "wall_ns" not in anchor or "monotonic_ns" not in anchor:
+            return []
+        seen = set()
+        for row in transfers:
+            observed = number(row.get("observed_ns"))
+            key = (row.get("worker_id", "single-worker"), row.get("job_id"))
+            if (observed is None or row.get("direction") != "cpu_to_gpu" or key in seen
+                    or key[1] is None or row.get("synthetic") or row.get("status") not in ("completed", "failed")):
+                continue
+            seen.add(key)
+            stamp = (anchor["wall_ns"] + observed - anchor["monotonic_ns"]) / 1e9
+            if start <= stamp <= end:
+                points.append({"timestamp": stamp, "value": number(row.get("elapsed_ms")) if row.get("status") == "completed" else None})
+    else:
+        fields = {"kv_usage": "usage_ratio", "prefix_hit_ratio": "prefix_hit_ratio",
+                  "waiting_requests": "waiting_requests", "host_available_mb": "mem_available_mb"}
+        section = "system" if rule.series == "host_available_mb" else "kv"
+        for row in samples:
+            stamp = epoch(row.get("timestamp"))
+            if stamp is None or not start <= stamp <= end or row.get("synthetic"):
+                continue
+            source = row.get("sources", {}).get(section)
+            valid = source in ("proc", "proc+ebpf_sched") if section == "system" else source == "vllm"
+            labels = row.get("kv", {}).get("metric_labels", []) if section == "kv" else []
+            valid &= all(sum(item["name"] == name for item in labels) <= 1 for name in {item["name"] for item in labels})
+            value = number(row.get(section, {}).get(fields[rule.series])) if valid else None
+            if rule.series in ("kv_usage", "prefix_hit_ratio") and value is not None and value > 1:
+                value = None
+            scope = json.dumps(sorted(labels, key=lambda item: (item["name"], json.dumps(item["labels"], sort_keys=True))), sort_keys=True)
+            points.append({"timestamp": stamp, "value": value, "scope": scope})
+    if rule.series in ("ttft_ms", "reload_ms"):
+        points.sort(key=lambda point: point["timestamp"])
+    return points
 
 
 def evaluate(manifest, samples, transfers, occupancy, records, profile=None):
@@ -254,6 +307,9 @@ def evaluate(manifest, samples, transfers, occupancy, records, profile=None):
         ],
     }
     findings = []
+    cfg_policy = (manifest.get("config") or {}).get("policy")
+    cfg_cpu_blocks = (manifest.get("config") or {}).get("cpu_kv_blocks") or 0
+    is_gpu_only = (cfg_policy == "gpu_only" and cfg_cpu_blocks == 0)
     for key in profile.enabled:
         name, paper, action, next_check = RULES[key]
         checks = [evaluate_condition(item, metrics) for item in conditions[key]]
@@ -262,13 +318,24 @@ def evaluate(manifest, samples, transfers, occupancy, records, profile=None):
             state = "insufficient_data"
         if key == "cache_churn" and metrics["total_hit_ratio"]["queried_tokens"] < t.min_query_tokens:
             state = "insufficient_data"
-        findings.append({"id": key, "name": name, "status": state,
-                         "conditions": checks, "paper_ids": [paper], "next_action": action, "next_check": next_check})
+        entry = {"id": key, "name": name, "status": state,
+                 "conditions": checks, "paper_ids": [paper], "next_action": action, "next_check": next_check}
+        if is_gpu_only and key in ("offload_cost", "cache_churn"):
+            entry["applicable"] = False
+            entry["not_applicable_reason"] = "当前为 GPU-only 模式且未启用 CPU KV 卸载，该规则不适用。"
+        findings.append(entry)
     for rule in profile.custom_rules:
         checks = [evaluate_condition(item, metrics) for item in rule.conditions]
         findings.append({"id": rule.id, "name": rule.name, "status": combine([c["status"] for c in checks], rule.mode),
                          "conditions": checks, "paper_ids": [], "next_action": rule.next_action,
                          "next_check": "按自定义阈值重复检测，并与相同输入的基线比较。"})
+    from policy.detectors import evaluate_series
+    for rule in profile.detectors:
+        points = detector_points(rule, manifest, samples, transfers, records)
+        max_gap = rule.max_gap_ms / 1000 if rule.max_gap_ms is not None else None
+        if max_gap is None and rule.series not in ("ttft_ms", "reload_ms"):
+            max_gap = max(.25, manifest["config"].get("sample_interval_ms", 1000) / 1000) * 3
+        findings.append(evaluate_series(rule, points, max_gap))
     by_id = {finding["id"]: finding for finding in findings}
     for combo in profile.combinations:
         members = [by_id[key] for key in combo.rules]
@@ -287,7 +354,7 @@ def evaluate(manifest, samples, transfers, occupancy, records, profile=None):
     actions = {item["next_action"] for item in active}
     memory = metrics["host_available_mb_min"]["value"]
     patch = {}
-    if "compare_gpu_only" in actions and config.get("policy") == "cpu_lru":
+    if "compare_gpu_only" in actions and config.get("policy") in CPU_POLICIES:
         patch = {"policy": "gpu_only", "cpu_kv_blocks": 0}
     elif ("compare_cpu_lru" in actions and config.get("policy") == "gpu_only"
           and memory is not None and memory >= t.host_available_mb_for_offload):
@@ -322,7 +389,7 @@ def evaluate(manifest, samples, transfers, occupancy, records, profile=None):
 
 def report_lines(result):
     lines = ["", "## KV Cache 监测策略", ""]
-    states = {"triggered": "触发", "clear": "未触发", "insufficient_data": "证据不足"}
+    states = {"triggered": "触发", "clear": "未触发", "insufficient_data": "证据不足", "not_applicable": "不适用"}
     for item in result["findings"]:
         evidence = "，".join(
             f"{condition['metric']}={condition['value']}（有效观测 {condition['observations']}，"
@@ -331,7 +398,11 @@ def report_lines(result):
         )
         if "rules" in item:
             evidence = item["mode"] + " " + ", ".join(item["rules"])
-        lines.append(f"- {item['name']} — {states[item['status']]}。{evidence}")
+        if "algorithm" in item:
+            evidence = f"{item['algorithm']} / {item['series']}。有效检测 {item['evaluated_points']}，触发 {item['alarm_count']}。"
+            evidence += " ".join(f"[方法依据]({url})" for url in item["source_urls"])
+        state_label = "不适用" if item.get("applicable") is False and item["status"] == "insufficient_data" else states[item["status"]]
+        lines.append(f"- {item['name']} — {state_label}。{evidence}")
     lines += ["", "### 下一轮检测", ""]
     lines += ["- " + check for check in result["next_detection"]["checks"]]
     lines += ["- 可加载配置见 next_detection.json。", "- 对照建议为每组 3 轮、每轮至少 100 次成功请求。", ""]

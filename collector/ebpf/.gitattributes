@@ -1,0 +1,7 @@
+install.sh text eol=lf
+tracekv-ebpf.socket text eol=lf
+tracekv-ebpf@.service text eol=lf
+ebpf_service.py text eol=lf
+probe_registry.py text eol=lf
+protocol.py text eol=lf
+telemetry_full.bt text eol=lf

@@ -55,7 +55,7 @@ python -m policy.demo < contracts/sample_snapshot.json
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8010
 ```
 
-启动后可用 `http://127.0.0.1:8010/docs` 测接口。现行版本已提供创建实验与读取报告的 HTTP 路由，字段见下文与实验闭环文档。首周曾计划的配置字段为 `model_id`、`scenario`、`policy`、`concurrency`、`duration_s`、`seed`。
+启动后可在 `http://127.0.0.1:8010/docs` 离线查阅接口定义。现行版本已提供创建实验与读取报告的 HTTP 路由，字段见下文与实验闭环文档。首周曾计划的配置字段为 `model_id`、`scenario`、`policy`、`concurrency`、`duration_s`、`seed`。
 
 团队从 `main` 创建功能分支，通过 PR 合并。邓智文负责证明事件、采集窗口与丢失率；侯振宇负责策略正确性和固定访问序列测试；队长负责统一 `run_id`、同负载对照和报告。首周联合验收是同一份模拟快照经 HTTP 获得建议，并单独证明至少一项真实 Linux 采样。
 
@@ -77,7 +77,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8010
 
 | 方法与路径 | 输入 | 返回 |
 | --- | --- | --- |
-| GET /api/v1/strategies | 无 | 可执行策略 gpu_only、cpu_lru，及 apply_modes |
+| GET /api/v1/strategies | 无 | gpu_only 及 CPU LRU/FIFO/LFU/CLOCK/SIEVE/Random 策略，及 apply_modes |
 | GET /api/v1/monitoring/strategies | 无 | KV 监测规则、论文来源、默认配置与自定义条件 schema |
 | POST /api/v1/strategies/evaluate | interface_version、snapshot、current_config、candidate_cpu_kv_blocks | strategy_id、config_patch、reason_codes、evidence、limitations、apply_mode=next_run |
 | POST /api/v1/runs | 实验配置 | 新 run_id 与实际配置清单 |
@@ -125,7 +125,10 @@ dropped_events=null 表示未知；0 必须有核对证据。这个数描述采�
 - 类型与运行时验证：contracts/platform.py。
 - 机器可读契约：contracts/platform-interface-v1.json；在线 GET /api/v1/interfaces。
 - 可直接阅读的样例：contracts/examples/strategy-request-v1.json、strategy-response-v1.json、ebpf-batch-v1.json、cache-batch-v1.json。
-- 交互式请求/响应文档：/docs。
+- /docs 离线显示接口参数、响应和数据模型，/openapi.json 提供机器可读定义。
+- 采集配置 ebpf.probe_set 可选 full、light、memory 或 sync。未开启的探针不提供观测值，不能按零次活动计算。
+- 跨层诊断中的 co_observed 表示内核停顿与缓存观测出现在同一窗口。每条发现的 coverage 为 kernel_cache_only 或 full_three_layer，后者还包含请求。aligned_windows 统计三层均有观测的窗口，不能用发现总数替代。
+- 对照配置未指定 model_path 时，默认使用 TRACEKV_MODEL_ROOT 下的 qwen2.5-0.5b-instruct 目录。其他模型请显式指定路径。
 - 样例包含 synthetic=true；不要把样例改名后当成实测证据。
 
 在线交接入口：/api/v1/interfaces/guide 提供本文；/api/v1/interfaces/examples/ebpf、cache、strategy-request、strategy-response 提供对应 JSON 样例，均无需外部 CDN。

@@ -9,24 +9,28 @@ import statistics
 import threading
 from uuid import uuid4
 from contracts.schema import utc_now
+from contracts.cache import CPU_POLICIES
 from app.runtime import identity, alive
-from app.collectors import capability
-from app.provenance import build_decision, read_json
-from tools.run_experiment import validate_config, write_json, load_jsonl, analyze
+from app.collectors import capability, require_profile
+from collector.quality import comparable
+from app.provenance import build_decision, read_json, output_digest
+from tools.run_experiment import validate_config, write_json, analyze
 
 
-def validate_request(data):
+def validate_request(data, *, preset=False):
     allowed = {"base_config","policies","trace_profiles","repetitions","cpu_kv_blocks","order_seed","effect_threshold_pct","optimization_id"}
     if not isinstance(data,dict) or set(data)-allowed:
         raise ValueError("Unknown comparison fields")
     task = data.get("optimization_id")
     if task is not None and (not isinstance(task, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", task)):
         raise ValueError("Invalid optimization_id")
-    base = validate_config(data.get("base_config",{}))
+    base = validate_config(data.get("base_config",{}), check_paths=not preset)
+    if base["backend"] == "llama_cpp":
+        raise ValueError("GGUF supports single experiments only")
     policies = data.get("policies",["gpu_only","cpu_lru"])
     traces = data.get("trace_profiles",["off","sampling"])
-    for values, valid, name in ((policies,{"gpu_only","cpu_lru"},"policies"),(traces,{"off","sampling","ebpf"},"trace_profiles")):
-        if not isinstance(values,list) or not values or len(set(values))!=len(values) or any(v not in valid for v in values):
+    for values, valid, name in ((policies,{"gpu_only", *CPU_POLICIES},"policies"),(traces,{"off","sampling","ebpf"},"trace_profiles")):
+        if not isinstance(values,list) or not values or any(not isinstance(v, str) or v not in valid for v in values) or len(set(values))!=len(values):
             raise ValueError("Invalid unique "+name)
     repetitions = data.get("repetitions",3)
     cpu = data.get("cpu_kv_blocks",72)
@@ -40,8 +44,11 @@ def validate_request(data):
         raise ValueError("order_seed must be a nonnegative 32-bit integer")
     if isinstance(threshold,bool) or not isinstance(threshold,(int,float)) or not math.isfinite(threshold) or not 0<=threshold<=100:
         raise ValueError("effect_threshold_pct must be finite in [0,100]")
-    if "ebpf" in traces and not capability()["can_attempt"]:
-        raise ValueError("Requested eBPF profile unavailable: "+str(capability()["reason"]))
+    if not preset and "ebpf" in traces:
+        try:
+            require_profile(capability(), base["ebpf"]["probe_set"])
+        except RuntimeError as exc:
+            raise ValueError("Requested eBPF profile unavailable: " + str(exc)) from exc
     return dict(optimization_id=task,base_config=base,policies=policies,trace_profiles=traces,repetitions=repetitions,
                 cpu_kv_blocks=cpu,order_seed=seed,effect_threshold_pct=threshold)
 
@@ -53,7 +60,8 @@ def schedule(config):
         cells = list(itertools.product(config["policies"],config["trace_profiles"]))
         rng.shuffle(cells)
         for policy,trace in cells:
-            result.append({"repeat":repeat+1,"policy":policy,"trace_profile":trace,"status":"pending","run_id":None})
+            result.append({"repeat":repeat+1,"policy":policy,"trace_profile":trace,"status":"pending","run_id":None,
+                           "gpu_policy":config.get("base_config", {}).get("gpu_policy", "gpu_lru")})
     return result
 
 
@@ -68,14 +76,18 @@ def summarize_comparison(folder, result_root):
             out = Path(result_root)/member["run_id"]
             try:
                 run_manifest = json.loads((out/"manifest.json").read_text())
+                if run_manifest["config"].get("gpu_policy", "gpu_lru") != member.get("gpu_policy", "gpu_lru"):
+                    raise ValueError("Comparison GPU policy mismatch")
                 item["status"] = run_manifest["status"]
                 item["summary"] = json.loads((out/"request_summary.json").read_text()) if (out/"request_summary.json").exists() else None
                 item["source_status"] = run_manifest.get("sources",{})
                 item["identities"] = {k:run_manifest.get(k) for k in ("workload_sha256","config.json_sha256","tokenizer_config.json_sha256","model_weights_digest","model_revision","git_commit","git_worktree_dirty")}
-                records = load_jsonl(out/"requests.jsonl")
-                outputs[(member["repeat"],key)] = {(r.get("request_id"),r.get("case_id")):r.get("output_text") for r in records if r.get("success")}
+                if item["status"] == "completed" and item["summary"]:
+                    digest = output_digest(out / "requests.jsonl")
+                    if digest and digest[1] == run_manifest["config"]["requests"] == item["summary"]["successful_requests"]:
+                        outputs[(member["repeat"], key)] = digest
                 run_info.append(item)
-            except (OSError,ValueError) as exc:
+            except (OSError, ValueError, KeyError) as exc:
                 item["error"]=str(exc)
                 item["status"]="failed"
         if item["status"]=="completed":
@@ -99,7 +111,7 @@ def summarize_comparison(folder, result_root):
         cell["recorded_requests_in_completed_rounds"]=sum(s["requests"] for s in completed)
         cell["comparison_result"]="baseline" if cell["policy"]=="gpu_only" else "insufficient_data"
     for key,cell in cells.items():
-        if cell["policy"]=="cpu_lru":
+        if cell["policy"] in CPU_POLICIES:
             baseline=cells.get("gpu_only/"+cell["trace_profile"])
             consistency=[]
             for m in cell["members"]:
@@ -107,19 +119,30 @@ def summarize_comparison(folder, result_root):
                 theirs=outputs.get((m["repeat"],"gpu_only/"+cell["trace_profile"]))
                 if ours is not None and theirs is not None:
                     consistency.append(bool(ours) and ours==theirs)
-            cell["output_consistency"]=all(consistency) if consistency else None
+            cell["output_consistency"] = (False if False in consistency else
+                                          True if consistency and len(consistency) == len(cell["members"]) else None)
             paired_complete=bool(baseline and cell["completed"]>=3 and baseline["completed"]>=3
                 and not cell["failed_or_interrupted"] and not baseline["failed_or_interrupted"]
                 and not cell["pending"] and not baseline["pending"])
-            enough=paired_complete and all(m.get("summary",{}).get("successful_requests",0)>=100 for m in cell["members"]+baseline["members"])
+            enough=paired_complete and all((m.get("summary") or {}).get("successful_requests",0)>=100 for m in cell["members"]+baseline["members"])
+            ebpf_degraded = False
+            if paired_complete and cell["trace_profile"] == "ebpf":
+                cell["telemetry_comparable"] = comparable(
+                    m.get("source_status", {}).get("sched", {}) for m in cell["members"] + baseline["members"])
+                if not cell["telemetry_comparable"]:
+                    cell["comparison_reason"] = "ebpf_quality_or_profile_mismatch"
+                    ebpf_degraded = True
             if enough and cell["output_consistency"]:
                 ours=cell["descriptive_statistics"]["client_e2e_ms_p95"]["mean"]
                 theirs=baseline["descriptive_statistics"]["client_e2e_ms_p95"]["mean"]
-                gain=(theirs-ours)/theirs*100 if theirs else None
+                gain=(theirs-ours)/theirs*100 if theirs and ours is not None else None
                 cell["e2e_p95_improvement_pct"]=gain
-                threshold=manifest["config"]["effect_threshold_pct"]
-                if gain is not None:
-                    cell["comparison_result"]="observed_improvement" if gain>threshold else "observed_regression" if gain<-threshold else "no_clear_gain"
+                if ebpf_degraded:
+                    cell["comparison_result"]="telemetry_degraded"
+                else:
+                    threshold=manifest["config"]["effect_threshold_pct"]
+                    if gain is not None:
+                        cell["comparison_result"]="observed_improvement" if gain>threshold else "observed_regression" if gain<-threshold else "no_clear_gain"
             elif consistency and not all(consistency):
                 cell["comparison_result"]="output_mismatch"
     source_sets={}
@@ -147,14 +170,14 @@ def summarize_comparison(folder, result_root):
              "limitations":["Results below the sample/round gate remain insufficient_data.",
                             "Per-round P95 values are compared descriptively, not averaged to claim a pooled request P95.",
                             "off disables platform sampling/eBPF; request logging and offload event hooks remain common instrumentation.",
-                            "CPU LRU uses additional CPU capacity; fixed GPU budget does not mean equal total memory resources.",
+                            "CPU cache policies use additional CPU capacity; fixed GPU budget does not mean equal total memory resources.",
                             "No significance test or causal attribution is implied.",
                             "SLO goodput and TTFT are reported separately; the decision label uses the declared E2E-P95 observation rule."]}
     from app.decisions import build_comparison_decision_record, write_decision_record
     source_sets["clean_worktree"]={"consistent":bool(run_info) and all(m["identities"].get("git_worktree_dirty") is False for m in run_info)}
     if any(not check["consistent"] for check in source_sets.values()):
         for cell in cells.values():
-            if cell["policy"]=="cpu_lru":
+            if cell["policy"] in CPU_POLICIES and cell["output_consistency"] is not False:
                 cell["comparison_result"]="incomparable_or_unverified_identity"
     decision_record=build_comparison_decision_record(manifest,summary)
     summary["decision_record"]=decision_record
@@ -183,9 +206,15 @@ class Comparisons:
         return folder
 
     def start(self,data):
+        if isinstance(data, dict) and isinstance(data.get("base_config"), dict):
+            pre_base = validate_config(data["base_config"], check_paths=False)
+            self.jobs.validate_paths(pre_base)
         config=validate_request(data)
         if str(Path(config["base_config"]["model_path"]).resolve()) not in self.jobs.models():
             raise ValueError("Select a configured model")
+        from tools.kv_capacity import check_capacity
+        self.jobs.validate_paths(config["base_config"])
+        check_capacity(config["base_config"])
         with self.lock,self.jobs.lock:
             if self.thread and self.thread.is_alive() or self.jobs.reservation is not None or any(r["status"]=="running" for r in self.jobs.list()):
                 raise RuntimeError("An experiment/comparison is already active")
@@ -210,7 +239,7 @@ class Comparisons:
                 if self.stop_event.is_set():
                     break
                 cfg=dict(manifest["config"]["base_config"],policy=member["policy"],trace_profile=member["trace_profile"],
-                         cpu_kv_blocks=manifest["config"]["cpu_kv_blocks"] if member["policy"]=="cpu_lru" else 0)
+                         cpu_kv_blocks=manifest["config"]["cpu_kv_blocks"] if member["policy"] in CPU_POLICIES else 0)
                 try:
                     run=self.jobs.start(cfg,comparison_id=manifest["comparison_id"],reservation=manifest["comparison_id"],
                                         optimization_id=manifest.get("optimization_id", manifest["comparison_id"]))
@@ -258,21 +287,34 @@ class Comparisons:
         self.stop_event.set()
         return {"comparison_id":name,"status":"stopping"}
 
-    def get(self,name):
-        folder=self.resolve(name)
-        manifest=json.loads((folder/"manifest.json").read_text())
-        if manifest["status"]=="running" and not (name==self.active_id and self.thread and self.thread.is_alive()):
-            manifest["status"]="external_running" if alive(manifest.get("owner_identity")) else "interrupted"
-            manifest["error"]="Controller ownership changed; member runs retain their individual process state."
-        result={"manifest":manifest, "decisions": {
+    def _read_manifest(self, folder, *, cached=False):
+        from app.monitor_data import metadata
+        name = folder.name
+        manifest = metadata(folder / "manifest.json") if cached else read_json(folder / "manifest.json")
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("status"), str):
+            raise ValueError(f"Invalid comparison manifest: {folder / 'manifest.json'}")
+        with self.lock:
+            is_owned = name == self.active_id and self.thread is not None and self.thread.is_alive()
+        if manifest["status"] == "running" and not is_owned:
+            manifest["status"] = "external_running" if alive(manifest.get("owner_identity")) else "interrupted"
+            manifest["error"] = "Controller ownership changed; member runs retain their individual process state."
+        return manifest
+
+    def get(self, name):
+        folder = self.resolve(name)
+        manifest = self._read_manifest(folder, cached=True)
+        result = {"manifest": manifest, "decisions": {
             profile: f"/api/v1/comparisons/{name}/decisions/{profile}"
             for profile in ("off", "sampling", "ebpf")
             if (folder / f"decision-{profile}.json").is_file()
         }}
-        if (folder/"summary.json").exists():
-            result["summary"]=json.loads((folder/"summary.json").read_text())
+        summary = None
+        summary_path = folder / "summary.json"
+        if summary_path.exists():
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            result["summary"] = summary
         from app.decisions import load_comparison_decision_record
-        decision = load_comparison_decision_record(folder)
+        decision = load_comparison_decision_record(folder, manifest=manifest, summary=summary)
         if decision is not None:
             result["decision_record"] = decision
         return result
@@ -285,6 +327,8 @@ class Comparisons:
         with self.lock:
             if path.exists():
                 saved = read_json(path)
+                if request and request.candidate_policy and request.candidate_policy != saved.get("candidate_policy", "cpu_lru"):
+                    raise ValueError("A decision already exists for a different policy")
                 if request and (saved["outcome"], saved["reason"]) != (request.outcome, request.reason):
                     raise ValueError("A different decision has already been recorded for this profile")
                 return saved
@@ -298,10 +342,17 @@ class Comparisons:
     def list(self, optimization_id=None):
         if not self.root.exists():
             return []
+        root_resolved = self.root.resolve()
         found = []
         for path in sorted(self.root.iterdir(), reverse=True):
             if path.is_dir() and not path.is_symlink():
-                manifest = self.get(path.name)["manifest"]
+                try:
+                    resolved = path.resolve()
+                    if not resolved.is_relative_to(root_resolved) or resolved == root_resolved:
+                        continue
+                    manifest = self._read_manifest(resolved, cached=True)
+                except (ValueError, OSError):
+                    continue
                 if optimization_id is None or manifest.get("optimization_id", path.name) == optimization_id:
                     found.append(manifest)
                     if len(found) == 100:

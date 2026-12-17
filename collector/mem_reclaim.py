@@ -276,6 +276,75 @@ def process_reclaim_stream(
 # bpftrace subprocess runner
 # ---------------------------------------------------------------------------
 
+_WAIT_TIMEOUT = 30.0
+_SIGINT_GRACE = 10.0
+_TERM_TIMEOUT = 3.0
+
+
+def _terminate_process_group(
+    proc: subprocess.Popen,
+    *,
+    term_timeout: float = _TERM_TIMEOUT,
+) -> None:
+    """Terminate and reap a subprocess started in its own session/process group."""
+    pid = getattr(proc, "pid", None)
+    use_pg = False
+    pgid = None
+    if isinstance(pid, int):
+        try:
+            pgid = os.getpgid(pid)
+            use_pg = pgid != os.getpgid(0)
+        except (ProcessLookupError, PermissionError, OSError):
+            use_pg = False
+
+    def _signal(sig: signal.Signals) -> None:
+        if use_pg and pgid is not None:
+            try:
+                os.killpg(pgid, sig)
+                return
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            if sig == signal.SIGKILL:
+                proc.kill()
+            else:
+                proc.send_signal(sig)
+        except (ProcessLookupError, OSError):
+            pass
+
+    def _group_alive() -> bool:
+        if proc.poll() is None:
+            return True
+        if use_pg and pgid is not None:
+            try:
+                os.killpg(pgid, 0)
+                return True
+            except (ProcessLookupError, PermissionError, OSError):
+                return False
+        return False
+
+    _signal(signal.SIGTERM)
+    deadline = time.monotonic() + max(0.0, term_timeout)
+    while _group_alive() and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    if _group_alive():
+        _signal(signal.SIGKILL)
+        kill_deadline = time.monotonic() + 5.0
+        while _group_alive() and time.monotonic() < kill_deadline:
+            time.sleep(0.05)
+
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+
+
 def run_mem_reclaim_collector(
     run_id: str,
     duration_s: float = DEFAULT_COLLECTION_DURATION,
@@ -310,15 +379,22 @@ def run_mem_reclaim_collector(
         empty.error = f"mem_reclaim.bt not found at {_SCRIPT_PATH}"
         return empty
 
-    cmd = [bt]
-    if target_tgid is not None:
-        cmd.extend(["-D", f"TARGET_TGID={target_tgid}"])
-    if target_tid is not None:
-        cmd.extend(["-D", f"TARGET_TID={target_tid}"])
-    cmd.append(str(_SCRIPT_PATH))
+    if target_tgid is not None or target_tid is not None:
+        defines = []
+        if target_tgid is not None:
+            defines.append(f"#define TARGET_TGID {int(target_tgid)}")
+        if target_tid is not None:
+            defines.append(f"#define TARGET_TID {int(target_tid)}")
+        script_src = "\n".join(defines) + "\n" + _SCRIPT_PATH.read_text(encoding="utf-8")
+        cmd = [bt, "-e", script_src]
+    else:
+        cmd = [bt, str(_SCRIPT_PATH)]
 
     out_file = open(out_path, "w", encoding="utf-8") if out_path else None
     result: MemReclaimResult | None = None
+    proc: subprocess.Popen | None = None
+    stderr_thread: threading.Thread | None = None
+    stop_timer = threading.Event()
 
     try:
         proc = subprocess.Popen(
@@ -327,23 +403,38 @@ def run_mem_reclaim_collector(
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
+            start_new_session=True,
         )
 
         stderr_lines: list[str] = []
 
         def _drain_stderr():
-            for line in proc.stderr:
-                stderr_lines.append(line)
+            if proc.stderr is not None:
+                try:
+                    for line in proc.stderr:
+                        stderr_lines.append(line)
+                except Exception:
+                    pass
 
         stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
         stderr_thread.start()
 
         def _send_sigint():
-            time.sleep(duration_s)
+            if stop_timer.wait(timeout=duration_s):
+                return
+            if proc.poll() is not None:
+                return
             try:
-                proc.send_signal(signal.SIGINT)
-            except ProcessLookupError:
-                pass
+                os.killpg(proc.pid, signal.SIGINT)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    proc.send_signal(signal.SIGINT)
+                except (ProcessLookupError, OSError):
+                    pass
+            if stop_timer.wait(timeout=_SIGINT_GRACE):
+                return
+            if proc.returncode is None:
+                _terminate_process_group(proc, term_timeout=_TERM_TIMEOUT)
 
         timer = threading.Thread(target=_send_sigint, daemon=True)
         timer.start()
@@ -355,24 +446,39 @@ def run_mem_reclaim_collector(
             target_tid=target_tid,
         )
 
-        proc.wait(timeout=30)
+        proc.wait(timeout=_WAIT_TIMEOUT)
         stderr_thread.join(timeout=5)
         result.bpftrace_exit_code = proc.returncode
 
         # Check stderr for "No probes to attach" if not already detected
-        stderr_text = "".join(stderr_lines)
+        stderr_text = "".join(stderr_lines).strip()
         if not result.unavailable and "No probes to attach" in stderr_text:
             result.unavailable = True
             result.error = (
                 "vmscan tracepoints not available in this kernel configuration. "
                 "Verify with: sudo bpftrace -l 'tracepoint:vmscan:*'"
             )
+        elif proc.returncode != 0 and not result.error:
+            result.error = (f"bpftrace exited {proc.returncode}: {stderr_text}"
+                            if stderr_text else f"bpftrace exited with code {proc.returncode}")
 
     except Exception as exc:
         if result is None:
             result = empty
         result.error = str(exc)
     finally:
+        stop_timer.set()
+        if proc is not None:
+            if proc.returncode is None:
+                _terminate_process_group(proc, term_timeout=_TERM_TIMEOUT)
+            if result is not None and result.bpftrace_exit_code is None:
+                result.bpftrace_exit_code = proc.returncode
+            if proc.stdout and not proc.stdout.closed:
+                proc.stdout.close()
+            if proc.stderr and not proc.stderr.closed:
+                proc.stderr.close()
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=2)
         if out_file:
             out_file.close()
 

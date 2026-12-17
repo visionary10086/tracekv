@@ -34,7 +34,7 @@ class Monitor:
             "gpu": {"status": "ok" if gpu["source"] != "unavailable" else "unavailable",
                     "error": None if gpu["source"] != "unavailable" else "GPU telemetry unavailable or unsupported"},
             "kv": {"status": "unavailable", "error": "vLLM metrics URL not configured"},
-            "sched": {"status": "unavailable", "error": "eBPF live collection not connected in this milestone"},
+            "sched": {"status": "disabled", "error": "No managed inference session in this host sample"},
         }
         if self.adapter:
             try:
@@ -60,7 +60,7 @@ class Monitor:
             "system": {key: value for key, value in system.items() if key not in ("run_id", "timestamp", "source")},
             "gpu": gpu, "kv": kv,
             "sources": {"system": system["source"], "gpu": gpu["source"],
-                        "kv": "vllm" if statuses["kv"]["status"] == "ok" else "unavailable"},
+                        "kv": getattr(self.adapter, "name", "vllm") if statuses["kv"]["status"] == "ok" else "unavailable"},
             "source_status": statuses,
             "scope": {"gpu": "device_index_0", "system": "whole_host"},
         }
@@ -91,6 +91,13 @@ class Monitor:
         if self.thread:
             self.thread.join(timeout=8)
 
-    def get_history(self):
+    def latest(self):
         with self.lock:
-            return copy.deepcopy(list(self.history))
+            n = len(self.history)
+            item = self.history[-1] if n else None
+        return n, copy.deepcopy(item) if item is not None else None
+
+    def get_history(self, *, compact=False):
+        with self.lock:
+            items = list(self.history)[-80:] if compact else list(self.history)
+        return copy.deepcopy(items)

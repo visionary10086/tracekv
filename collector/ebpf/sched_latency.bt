@@ -28,6 +28,10 @@
 #define TARGET_TGID 0
 #endif
 
+#ifndef EXCLUDE_TGID
+#define EXCLUDE_TGID 0
+#endif
+
 BEGIN
 {
     /* E0: emit clock anchor so userspace can convert mono→wall */
@@ -49,12 +53,12 @@ BEGIN
  * args->pid is the TID of the TARGET task being woken.
  * args->comm is the target task's name.
  *
- * Defensive filtering: exclude tracer itself (bpftrace/python3) from being
- * tracked to break the recursive self-triggering feedback loop.
+ * Defensive filtering: exclude tracer itself (bpftrace / optional EXCLUDE_TGID)
+ * from being tracked without dropping target Python/vLLM workloads.
  */
 tracepoint:sched:sched_wakeup
 {
-    if (args.comm == "bpftrace" || args.comm == "python3" || args.comm == "python") {
+    if (args.comm == "bpftrace" || (EXCLUDE_TGID != 0 && args.pid == EXCLUDE_TGID)) {
         return;
     }
     if (@enqueue_ts[args.pid] == 0) {
@@ -66,7 +70,7 @@ tracepoint:sched:sched_wakeup
 
 tracepoint:sched:sched_wakeup_new
 {
-    if (args.comm == "bpftrace" || args.comm == "python3" || args.comm == "python") {
+    if (args.comm == "bpftrace" || (EXCLUDE_TGID != 0 && args.pid == EXCLUDE_TGID)) {
         return;
     }
     if (@enqueue_ts[args.pid] == 0) {
@@ -90,11 +94,11 @@ tracepoint:sched:sched_wakeup_new
  */
 tracepoint:sched:sched_switch
 {
-    /* Cut off tracer self-interference */
-    if (args.next_comm == "bpftrace" || args.next_comm == "python3" || args.next_comm == "python") {
+    /* Cut off tracer self-interference (never globally block python/vLLM) */
+    if (args.next_comm == "bpftrace" || args.prev_comm == "bpftrace") {
         return;
     }
-    if (args.prev_comm == "bpftrace" || args.prev_comm == "python3" || args.prev_comm == "python") {
+    if (EXCLUDE_TGID != 0 && (curtask->tgid == EXCLUDE_TGID || args.prev_pid == EXCLUDE_TGID || args.next_pid == EXCLUDE_TGID)) {
         return;
     }
 

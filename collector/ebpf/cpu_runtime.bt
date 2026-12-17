@@ -39,6 +39,10 @@
 #define TARGET_TID 0
 #endif
 
+#ifndef EXCLUDE_TGID
+#define EXCLUDE_TGID 0
+#endif
+
 BEGIN
 {
     /* E0: emit clock anchor for monotonic→wall conversion in userspace */
@@ -64,16 +68,16 @@ BEGIN
  */
 tracepoint:sched:sched_switch
 {
-    /* Cut off tracer self-interference */
-    if (args.next_comm == "bpftrace" || args.next_comm == "python3" || args.next_comm == "python") {
+    /* Cut off tracer self-interference (never globally block python/vLLM) */
+    if (args.next_comm == "bpftrace" || args.prev_comm == "bpftrace") {
         return;
     }
-    if (args.prev_comm == "bpftrace" || args.prev_comm == "python3" || args.prev_comm == "python") {
+    if (EXCLUDE_TGID != 0 && (curtask->tgid == EXCLUDE_TGID || args.prev_pid == EXCLUDE_TGID || args.next_pid == EXCLUDE_TGID)) {
         return;
     }
 
-    /* --- Record switch-in for target thread --- */
-    if ((TARGET_TGID == 0 && TARGET_TID == 0) || args.next_pid == TARGET_TID) {
+    /* --- Record switch-in for target thread (when filtering by TGID, track all threads and filter on switch-out) --- */
+    if (TARGET_TID == 0 || args.next_pid == TARGET_TID) {
         if (args.next_pid != 0) {
             @on_cpu_start[args.next_pid] = nsecs(monotonic);
         }

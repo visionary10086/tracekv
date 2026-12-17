@@ -1,0 +1,16 @@
+{
+  "policy": "gpu_only",
+  "gpu_policy": "gpu_lru",
+  "gpu_kv_blocks": 33,
+  "cpu_kv_blocks": 0,
+  "workload_path": "workloads/kv-reuse-pressure.jsonl",
+  "max_model_len": 512,
+  "max_num_seqs": 1,
+  "requests": 100,
+  "warmup": 1,
+  "concurrency": 1,
+  "max_tokens": 24,
+  "sample_interval_ms": 250,
+  "batch_invariant": true,
+  "seed": 42
+}

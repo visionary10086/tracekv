@@ -12,7 +12,10 @@ import subprocess
 import sys
 import time
 
-from benchmark import get_resource, percentile, request_one
+if __package__:
+    from .benchmark import get_resource, percentile, request_one
+else:
+    from benchmark import get_resource, percentile, request_one
 
 
 VERSION = "0.11.2"
@@ -66,7 +69,7 @@ def write_json(path, value):
 def read_jsonl(path):
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
 def append_jsonl(path, value):
