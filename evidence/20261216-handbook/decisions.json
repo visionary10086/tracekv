@@ -1,0 +1,89 @@
+{
+  "E1": {
+    "optimization_id": "opt-47a723a899e54c748deeb1d0f0d3d3d4",
+    "status": "completed",
+    "created_at_utc": "2026-12-16T07:37:26.813215Z",
+    "source_run_id": "20261216T073726Z-gpu-only-0be1b42654",
+    "candidate_reason": "SCAN_AND_REUSE",
+    "config_diff": {
+      "gpu_policy": {
+        "baseline": "gpu_lru",
+        "candidate": "gpu_slru"
+      }
+    },
+    "telemetry_confidence": "ok",
+    "outcome": "accept",
+    "reason": "paired_ttft_gain_above_threshold",
+    "paired_ttft_p95_gain_pct": [
+      71.56318194081068,
+      71.8127781934912,
+      73.58907099042808
+    ],
+    "case_reuse": {
+      "requests": 100,
+      "distinct_cases": 80,
+      "stable_hot_share": 0.0,
+      "single_share": 0.75,
+      "repeats": 20,
+      "short_repeats": 0
+    }
+  },
+  "E2": {
+    "optimization_id": "opt-5ecece5b0fb447d38115211f6235d0c9",
+    "status": "completed",
+    "created_at_utc": "2026-12-16T07:45:01.731541Z",
+    "source_run_id": "20261216T074501Z-gpu-only-74242b4382",
+    "candidate_reason": "SCAN_AND_REUSE",
+    "config_diff": {
+      "gpu_policy": {
+        "baseline": "gpu_lru",
+        "candidate": "gpu_slru"
+      }
+    },
+    "telemetry_confidence": "ok",
+    "outcome": "accept",
+    "reason": "paired_ttft_gain_above_threshold",
+    "paired_ttft_p95_gain_pct": [
+      70.8853906554445,
+      72.06750138229154,
+      73.5189906797616
+    ],
+    "case_reuse": {
+      "requests": 100,
+      "distinct_cases": 80,
+      "stable_hot_share": 0.0,
+      "single_share": 0.75,
+      "repeats": 20,
+      "short_repeats": 0
+    }
+  },
+  "E3": {
+    "optimization_id": "opt-79cb4056ad184075a741b6ba4b608e95",
+    "status": "completed",
+    "created_at_utc": "2026-12-16T07:52:26.469497Z",
+    "source_run_id": "20261216T075226Z-gpu-only-b572ea94e9",
+    "candidate_reason": "SCAN_AND_REUSE",
+    "config_diff": {
+      "gpu_policy": {
+        "baseline": "gpu_lru",
+        "candidate": "gpu_slru"
+      }
+    },
+    "telemetry_confidence": "ok",
+    "outcome": "accept",
+    "reason": "paired_ttft_gain_above_threshold",
+    "paired_ttft_p95_gain_pct": [
+      70.59738305745478,
+      75.39667699428418,
+      80.80140705047451
+    ],
+    "case_reuse": {
+      "requests": 100,
+      "distinct_cases": 80,
+      "stable_hot_share": 0.0,
+      "single_share": 0.75,
+      "repeats": 20,
+      "short_repeats": 0
+    }
+  }
+}

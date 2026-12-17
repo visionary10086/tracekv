@@ -1,0 +1,40 @@
+{
+  "config": {
+    "model_path": "/opt/tracekv/models/Qwen3-8B-AWQ",
+    "workload_path": "workloads/kv-handbook-wide.jsonl",
+    "policy": "gpu_only",
+    "gpu_policy": "gpu_lru",
+    "gpu_kv_blocks": 65,
+    "cpu_kv_blocks": 0,
+    "requests": 100,
+    "concurrency": 1,
+    "max_tokens": 16,
+    "max_model_len": 1024,
+    "max_num_seqs": 1,
+    "disable_thinking": true,
+    "warmup": 1,
+    "seed": 42,
+    "trace_profile": "sampling",
+    "sample_interval_ms": 250,
+    "batch_invariant": false,
+    "port": 18197
+  },
+  "options": {
+    "strategy": "adaptive_multi",
+    "repetitions": 3,
+    "gpu_policies": [
+      "gpu_lru",
+      "gpu_lfu",
+      "gpu_clock",
+      "gpu_slru"
+    ],
+    "policies": [],
+    "max_rounds": 1,
+    "threshold": 5,
+    "budgets": [
+      72
+    ],
+    "window_seconds": 180,
+    "quick_explore": false
+  }
+}
