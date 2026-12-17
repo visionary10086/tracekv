@@ -1,4 +1,5 @@
 """Regression tests for bugs fixed in the core hot-path audit."""
+import importlib.util
 import io
 import json
 import math
@@ -379,6 +380,7 @@ class TestOptimizerOffloadAndLifecycleRegressions(unittest.TestCase):
             with self.assertRaises(ValueError):
                 analyze_window(jobs, None, req)
 
+    @unittest.skipUnless(importlib.util.find_spec("vllm"), "Native manager tests require the pinned vLLM environment")
     def test_offload_manager_rollback_without_deepcopy_for_clock_sieve_random(self):
         from tools.tracekv_offload import PolicyOffloadingManager
         from vllm.v1.kv_offload.backends.cpu import CPUBackend
