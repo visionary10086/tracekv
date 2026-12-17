@@ -10,12 +10,12 @@
 
 | 编号 | 解决的问题 | 关键代码改动 | 验证状态 |
 | --- | --- | --- | --- |
-| **M0** | WSL2 6.18.58.1 只读 `/usr/src` 缺 `kconfig.h` 导致 bpftrace 失败；`memory` 探针因 `offsetof(struct pid, numbers)` 在 bpftrace v0.20.2 BTF 解析报错 | [ebpf_service.py](file:///home/dager/操作系统比赛/collector/ebpf/ebpf_service.py) 增加 `/usr/local/lib/tracekv/kheaders` 自动回退；[telemetry_full.bt](file:///home/dager/操作系统比赛/collector/ebpf/telemetry_full.bt) 与 `SCOPE` 改用 `sizeof(struct pid)`；[test_collector.py](file:///home/dager/操作系统比赛/tests/test_collector.py) 隔离本机内核头文件目录 | 四组探针实测通过；303/303 单元测试全绿 |
-| **M1-1** | 后台线程空闲等待与 `ETIMEDOUT (-110)` 定时轮询导致 `FUTEX_LOCK_CONTENTION` 严重误报（peak 20,651 ms） | [cpu_scheduler.py](file:///home/dager/操作系统比赛/collector/cpu_scheduler.py) 保留内核 `FUTEX` 返回值 `ret`；[correlator.py](file:///home/dager/操作系统比赛/collector/correlator.py) 与 [cross_layer.py](file:///home/dager/操作系统比赛/app/cross_layer.py) 将 `ret == -110` 和 `>= 500 ms` 空闲等待分离到 `idle_wait_count/ms` | 实测 `peak_futex_ms` 下降 23×，不再误杀自动优化 |
-| **M1-2** | 跨层诊断未区分优化方向、`GPU-only` 下 `offload_cost` 误报“证据不足”、多核非原子计数竞态误判 `degraded` | [cross_layer.py](file:///home/dager/操作系统比赛/app/cross_layer.py) 与 [interface.py](file:///home/dager/操作系统比赛/policy/interface.py) 细分 `memory_reclaim` / `scheduling_contention` / `sync_contention`；[monitoring.py](file:///home/dager/操作系统比赛/policy/monitoring.py) 与 [decisions.py](file:///home/dager/操作系统比赛/app/decisions.py) 对 `GPU-only` 标记 `applicable=False`；[quality.py](file:///home/dager/操作系统比赛/collector/quality.py) 对 <=1%（<=5条）多核自增竞态容差判 `ok` | 单测与实测全部验证 |
-| **M2** | **自动优化 0 轮终止**：eBPF 质量偏差或非致命告警直接结束任务，候选算法未运行 | [app/optimization.py](file:///home/dager/操作系统比赛/app/optimization.py) 在 eBPF 降级时记录 `telemetry_confidence="degraded"`、保留配对收益、限制自动采纳但**继续探索**；[policy/optimization.py](file:///home/dager/操作系统比赛/policy/optimization.py) 新增 `explore_candidates` 基础探索阶段 | 真实 3 轮 19 次实验全部跑通，彻底打破 0 轮死局 |
-| **M3** | **历史最佳排名跨配置混排不公平** | [app/decisions.py](file:///home/dager/操作系统比赛/app/decisions.py)（`build_recent_trend`）、[app/main.py](file:///home/dager/操作系统比赛/app/main.py)、[report.html](file:///home/dager/操作系统比赛/app/static/report.html)、[app.js](file:///home/dager/操作系统比赛/app/static/app.js) 按 `(model, workload, requests, concurrency, max_tokens, max_model_len, gpu_kv_blocks)` 严格分组计分与排名 | 实测 57 条历史记录自动隔离为 5 个同条件组 |
-| **M4** | Web 端缺少 `max_model_len` 和压力预设 | [experiments.html](file:///home/dager/操作系统比赛/app/static/experiments.html) 与 [app.js](file:///home/dager/操作系统比赛/app/static/app.js) 补齐 `max_model_len`、`max_num_seqs` 输入框，新增“一键 GPU 淘汰压力预设”与“最小 eBPF 冒烟预设” | 单测与表单透传验证通过 |
+| **M0** | WSL2 6.18.58.1 只读 `/usr/src` 缺 `kconfig.h` 导致 bpftrace 失败；`memory` 探针因 `offsetof(struct pid, numbers)` 在 bpftrace v0.20.2 BTF 解析报错 | [ebpf_service.py](../collector/ebpf/ebpf_service.py) 增加 `/usr/local/lib/tracekv/kheaders` 自动回退；[telemetry_full.bt](../collector/ebpf/telemetry_full.bt) 与 `SCOPE` 改用 `sizeof(struct pid)`；[test_collector.py](../tests/test_collector.py) 隔离本机内核头文件目录 | 四组探针实测通过；303/303 单元测试全绿 |
+| **M1-1** | 后台线程空闲等待与 `ETIMEDOUT (-110)` 定时轮询导致 `FUTEX_LOCK_CONTENTION` 严重误报（peak 20,651 ms） | [cpu_scheduler.py](../collector/cpu_scheduler.py) 保留内核 `FUTEX` 返回值 `ret`；[correlator.py](../collector/correlator.py) 与 [cross_layer.py](../app/cross_layer.py) 将 `ret == -110` 和 `>= 500 ms` 空闲等待分离到 `idle_wait_count/ms` | 实测 `peak_futex_ms` 下降 23×，不再误杀自动优化 |
+| **M1-2** | 跨层诊断未区分优化方向、`GPU-only` 下 `offload_cost` 误报“证据不足”、多核非原子计数竞态误判 `degraded` | [cross_layer.py](../app/cross_layer.py) 与 [interface.py](../policy/interface.py) 细分 `memory_reclaim` / `scheduling_contention` / `sync_contention`；[monitoring.py](../policy/monitoring.py) 与 [decisions.py](../app/decisions.py) 对 `GPU-only` 标记 `applicable=False`；[quality.py](../collector/quality.py) 对 <=1%（<=5条）多核自增竞态容差判 `ok` | 单测与实测全部验证 |
+| **M2** | **自动优化 0 轮终止**：eBPF 质量偏差或非致命告警直接结束任务，候选算法未运行 | [app/optimization.py](../app/optimization.py) 在 eBPF 降级时记录 `telemetry_confidence="degraded"`、保留配对收益、限制自动采纳但**继续探索**；[policy/optimization.py](../policy/optimization.py) 新增 `explore_candidates` 基础探索阶段 | 真实 3 轮 19 次实验全部跑通，彻底打破 0 轮死局 |
+| **M3** | **历史最佳排名跨配置混排不公平** | [app/decisions.py](../app/decisions.py)（`build_recent_trend`）、[app/main.py](../app/main.py)、[report.html](../app/static/report.html)、[app.js](../app/static/app.js) 按 `(model, workload, requests, concurrency, max_tokens, max_model_len, gpu_kv_blocks)` 严格分组计分与排名 | 实测 57 条历史记录自动隔离为 5 个同条件组 |
+| **M4** | Web 端缺少 `max_model_len` 和压力预设 | [experiments.html](../app/static/experiments.html) 与 [app.js](../app/static/app.js) 补齐 `max_model_len`、`max_num_seqs` 输入框，新增“一键 GPU 淘汰压力预设”与“最小 eBPF 冒烟预设” | 单测与表单透传验证通过 |
 
 ---
 
@@ -87,14 +87,14 @@
 
 ## 三、Round 2 自我审计修复与复验结果（基线 `ccd9a40`）
 
-1. **残余 `FUTEX_LOCK_CONTENTION` 彻底清零**：将 [correlator.py](file:///home/dager/操作系统比赛/collector/correlator.py) 的 Futex 判定从多线程求和升级为单次阻塞尾部延迟 `blocked_p95_ms >= 25.0 ms` 后，重跑实测：
+1. **残余 `FUTEX_LOCK_CONTENTION` 彻底清零**：将 [correlator.py](../collector/correlator.py) 的 Futex 判定从多线程求和升级为单次阻塞尾部延迟 `blocked_p95_ms >= 25.0 ms` 后，重跑实测：
    - `ebpf/full`（`20261213T215859Z-gpu-only-d0fb8119b4`）：`quality=ok`（10,538 事件），`primary_bottleneck=NO_RULE_TRIGGERED`（`peak_futex_p95_ms=9.91 ms`），8 个对齐窗口。
    - `ebpf/sync`（`20261213T215922Z-gpu-only-1ed3692f5c`）：`quality=ok`（10,582 事件），`primary_bottleneck=NO_RULE_TRIGGERED`（`peak_futex_p95_ms=11.06 ms`），9 个对齐窗口。
 2. **2048 页环缓消除高压丢包，固定对照正式产出 `OBSERVED_REGRESSION` 决策**：将 `BPFTRACE_PERF_RB_PAGES` 提升至 `2048` 后，重跑 `gpu_only` vs `cpu_lru`（`cmp-20261213T215948-5a0fd0c9`，`ebpf/full`，3 轮 6 次 × 100 请求）：
    - **6/6 全部 `quality=ok`（零丢包）**、**6/6 输出完全一致**；
    - 正式结论：**`OBSERVED_REGRESSION`（保留基线 `gpu_only`）**，TTFT P95 `16.75 → 42.09 ms (+151.3%)`，E2E P95 `230.9 → 261.6 ms (+13.3%)`，吞吐 `111.8 → 102.6 tok/s (-8.2%)`。
-   - 同时修复了降级场景的对照决策文案（`telemetry_degraded`），并在 [install.sh](file:///home/dager/操作系统比赛/collector/ebpf/install.sh) 自动化 WSL2 缺失 `kheaders` 的同步。
-3. **安全边界测试与 Web 8010 活体巡检**：新增 [test_ebpf_security_lifecycle.py](file:///home/dager/操作系统比赛/tests/test_ebpf_security_lifecycle.py) 验证 `BUSY` 并发互斥、非 `launch_vllm.py` 目标拒绝、未注册探针拒绝与断连/退出回收（全量 **308/308 单元测试通过**）；实启 8010 Web 服务对 `/monitor`、`/experiments`、`/runs`、`/report` 及全部 `/api/v1/*` 接口活体巡检 200 OK 通过。
+   - 同时修复了降级场景的对照决策文案（`telemetry_degraded`），并在 [install.sh](../collector/ebpf/install.sh) 自动化 WSL2 缺失 `kheaders` 的同步。
+3. **安全边界测试与 Web 8010 活体巡检**：新增 [test_ebpf_security_lifecycle.py](../tests/test_ebpf_security_lifecycle.py) 验证 `BUSY` 并发互斥、非 `launch_vllm.py` 目标拒绝、未注册探针拒绝与断连/退出回收（全量 **308/308 单元测试通过**）；实启 8010 Web 服务对 `/monitor`、`/experiments`、`/runs`、`/report` 及全部 `/api/v1/*` 接口活体巡检 200 OK 通过。
 
 ---
 
@@ -102,4 +102,4 @@
 
 
 1. **小模型延迟天花板**：`Qwen2.5-0.5B-Instruct` 在 RTX 4080 上的 prefill 耗时极短（TTFT ~17 ms），因此虽然 `gpu_lfu`/`gpu_slru` 带来了 52%–55% 的真实前缀块命中提升，但在端到端 TTFT 上容易被 HTTP/调度抖动掩盖；后续答辩演示建议在更大模型（如 3B/7B）或更长共享前缀负载上复测，以放大缓存命中带来的 TTFT 收益。
-2. **`ebpf/full` 高频事件偶发丢包**：在 100 请求压测中偶发 `cpu_runtime.loss` / `futex.loss`，当前控制器已支持“降级不中断探索、限制自动采纳”，后续可按 [ebpf-collector-plan.md](file:///home/dager/操作系统比赛/docs/ebpf-collector-plan.md) 推进内核侧窗口聚合模式（`aggregate`）以进一步降低高并发下的用户态传输压力。
+2. **`ebpf/full` 高频事件偶发丢包**：在 100 请求压测中偶发 `cpu_runtime.loss` / `futex.loss`，当前控制器已支持“降级不中断探索、限制自动采纳”，后续可按 [ebpf-collector-plan.md](../docs/ebpf-collector-plan.md) 推进内核侧窗口聚合模式（`aggregate`）以进一步降低高并发下的用户态传输压力。
