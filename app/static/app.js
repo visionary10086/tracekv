@@ -588,6 +588,7 @@
 
       const basic = rv.basic || {};
       const decision = basic.final_decision || {};
+      const opt = extraTrendItem?.optimization;
       const issues = Array.isArray(rv.issues) ? rv.issues.map(formatIssue) : [];
       const diffs = (Array.isArray(rv.config_diff) ? rv.config_diff : []).filter((d) => d.changed);
       const changes = Array.isArray(rv.metric_changes) ? rv.metric_changes : [];
@@ -602,7 +603,8 @@
           }),
         ]),
         el("div", { class: "topbar-actions" }, [
-          el("span", { class: `pill ${toneForDecision(decision.decision)}`.trim(), text: decision.label || decision.decision || basic.status || "已完成" }),
+          el("span", { class: `pill ${toneForDecision(opt?.code || decision.decision)}`.trim(), text: opt?.label || decision.label || decision.decision || basic.status || "已完成" }),
+          opt ? el("a", { class: "btn btn-sm", href: `/report?optimization_id=${encodeURIComponent(opt.id)}#rpt-window-selection`, text: "查看所属闭环" }) : null,
           el("a", { class: "btn btn-sm", href: `/report?run_id=${encodeURIComponent(runId)}`, text: "设为当前报告" }),
           el("button", {
             class: "btn btn-sm",
@@ -648,7 +650,8 @@
       ]);
 
       const conclusionBox = el("div", { class: "glass-inset mb-3 text-sm" }, [
-        el("strong", { text: "结论摘要：" }),
+        opt ? el("div", { class: "text-strong mb-2", text: optimizationCaption(extraTrendItem) }) : null,
+        el("strong", { text: opt ? "单次观测建议：" : "结论摘要：" }),
         el("span", { text: decision.summary || "暂无" }),
         decision.next_action ? el("div", { class: "section-sub mt-1", text: `建议动作：${decision.next_action}` }) : null,
       ]);
@@ -701,6 +704,13 @@
     }
   }
 
+  function optimizationCaption(item) {
+    const opt = item.optimization;
+    const round = opt.round ? `第 ${opt.round} 轮 · 第 ${opt.repeat} 组 · ` : "";
+    const delta = Number.isFinite(opt.gain_pct) ? ` · 本组首 Token P95 改善率 ${fmtSignedPct(opt.gain_pct)}` : "";
+    return `${round}${cacheLabel(item)} · ${opt.label}${delta}`;
+  }
+
   function renderCollapsedHistoryRows(container, drawerEl, items, selectedId = "") {
     if (!container) return;
     if (!items || !items.length) {
@@ -733,7 +743,11 @@
           el("span", { class: deltaCls, text: `较上次 ${fmtSignedPct(deltaPrev)}` }),
           el("span", { class: "mono", text: `E2E ${fmtNum(item.e2e_p95_ms, 0, "ms")}` }),
           el("span", { class: "truncate section-sub", text: `${item.trace_profile || "-"} · KV ${item.gpu_kv_blocks ?? "-"}/${item.cpu_kv_blocks ?? "-"}` }),
-          el("span", { class: `pill ${toneForDecision(item.decision_code)}`.trim(), text: item.decision_label || "查看" }),
+          el("span", {
+            class: `pill ${toneForDecision(item.optimization?.code || item.decision_code)}`.trim(),
+            text: item.optimization?.label || item.decision_label || "查看",
+            title: item.optimization ? optimizationCaption(item) : item.decision_label || "",
+          }),
         ]
       );
     });
@@ -3008,9 +3022,11 @@
     const compGroup = compSelect?.value || "";
     const qsGroup = groupBy ? `&group_by=${encodeURIComponent(groupBy)}` : "";
     const qsComp = compGroup ? `&comparability_group=${encodeURIComponent(compGroup)}` : "";
+    const task = state.reportKind === "optimization" ? state.selectedOptimizationId : "";
+    const qsTask = task ? `&optimization_id=${encodeURIComponent(task)}` : "";
     let trend;
     try {
-      trend = await apiJson(`/api/v1/reports/trend?limit=${limit}${qsGroup}${qsComp}`, { signal: req.signal });
+      trend = await apiJson(`/api/v1/reports/trend?limit=${limit}${qsGroup}${qsComp}${qsTask}`, { signal: req.signal });
     } catch (err) {
       if (isAbortError(err) || req.isStale()) return;
       throw err;
@@ -3334,7 +3350,9 @@
 
     const safeLoadReportView = async (kind, id) => {
       try {
-        await loadSelectedReportView(kind, id);
+        const drawer = qs("#rpt-row-drawer");
+        if (drawer) drawer.hidden = true;
+        await Promise.all([loadSelectedReportView(kind, id), loadTrendSection()]);
       } catch (err) {
         if (isAbortError(err)) return;
         setText("#rpt-context-sub", `加载报告失败：${err.message || err}`);
@@ -3429,7 +3447,7 @@
       }
     }
 
-    await loadTrendSection();
+    if (!state.trendData) await loadTrendSection();
   }
 
   // ---------- Runs Archive Page ----------

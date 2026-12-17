@@ -1888,11 +1888,64 @@ def _comparability_group(cfg: dict[str, Any]) -> tuple[str, str]:
     return key, label
 
 
+def _trend_task(root, task):
+    """Index one controller checkpoint per visible task. Do not trust a manifest path."""
+    from tools.results import history_path
+
+    if not isinstance(task, str) or not task.startswith("opt-"):
+        return {}, {}
+    try:
+        state = _read_json(history_path(root, task), cached=True) or {}
+    except (OSError, ValueError):
+        return {}, {}
+    if state.get("optimization_id") != task:
+        return {}, {}
+    runs, rounds = state.get("runs"), state.get("rounds")
+    if not isinstance(runs, list) or not isinstance(rounds, list):
+        return {}, {}
+    members = {r["run_id"]: r for r in runs if isinstance(r, dict) and isinstance(r.get("run_id"), str)}
+    steps = {s["round"]: s for s in rounds if isinstance(s, dict) and type(s.get("round")) is int}
+    return members, steps
+
+
+def _trend_role(task, member, steps):
+    role = member.get("role")
+    n = member.get("round")
+    info = {"id": task, "role": role, "round": n, "repeat": member.get("repeat")}
+    labels = {"initial": "初始基线", "initial_rebuilt": "重建基线",
+              "diagnostic_pressure": "压力诊断", "baseline": "基线对照"}
+    if role in ("initial", "initial_rebuilt", "diagnostic_pressure", "baseline"):
+        return dict(info, label=labels[role], code="baseline")
+    if role != "candidate" or type(n) is not int:
+        return None
+    step = steps.get(n, {})
+    outcome = step.get("outcome")
+    # A finished child can precede the controller's next checkpoint.
+    labels = {"running": ("候选验证中", "running"), "paused": ("验证暂停", "insufficient_data"),
+              "provisional_accept": ("探索通过，待复验", "insufficient_data"),
+              "inconclusive": ("证据不足", "insufficient_data"),
+              "stop": ("停止验证", "insufficient_data")}
+    label, code = labels.get(outcome, ("待判定", "insufficient_data")) if isinstance(outcome, str) else ("待判定", "insufficient_data")
+    pairs = step.get("pairs")
+    if outcome in ("accept", "rollback") and isinstance(pairs, list):
+        for i, pair in enumerate(pairs):
+            candidate = pair.get("candidate") if isinstance(pair, dict) else None
+            if not isinstance(candidate, dict) or candidate.get("run_id") != member["run_id"]:
+                continue
+            label, code = ("已采纳", "accept") if outcome == "accept" else ("已回退", "reject_candidate")
+            gains = step.get("paired_ttft_p95_gain_pct")
+            if isinstance(gains, list) and i < len(gains):
+                info["gain_pct"] = _finite_number(gains[i])
+            break
+    return dict(info, label=label, code=code)
+
+
 def build_recent_trend(
     results_root: Path | str,
     limit: int = 10,
     group_by: str | None = None,
     comparability_group: str | None = None,
+    optimization_id: str | None = None,
 ) -> dict[str, Any]:
     """Build a baseline-indexed quantitative score trend within a comparable experiment group."""
     root = Path(results_root)
@@ -1908,6 +1961,8 @@ def build_recent_trend(
                 continue
             manifest = _read_json(folder / "manifest.json", cached=True)
             if not manifest or not isinstance(manifest.get("config"), dict):
+                continue
+            if optimization_id and manifest.get("optimization_id") != optimization_id:
                 continue
             st = manifest.get("status") or "unknown"
             if st != "completed":
@@ -1929,6 +1984,7 @@ def build_recent_trend(
             success_rate = (succ_rec / total_rec) if total_rec > 0 else 1.0
             candidates.append({
                 "_folder": folder,
+                "_task": manifest.get("optimization_id"),
                 "run_id": manifest.get("run_id") or folder.name,
                 "created_at_utc": manifest.get("created_at_utc") or "",
                 "policy": cfg.get("policy") or "gpu_only",
@@ -1992,11 +2048,23 @@ def build_recent_trend(
     active_comp_label = group_rows[-1]["comparability_label"]
     other_groups_count = len(candidates) - len(group_rows)
     recent = group_rows[-capped:]
+    tasks = {}
     for row in recent:
         record = _read_json(row["_folder"] / "decision_record.json", cached=True) or {}
         dec = record.get("final_decision") or {}
         row["decision_label"] = dec.get("label") or "已完成"
         row["decision_code"] = dec.get("decision") or "keep_baseline"
+        task = row["_task"]
+        if isinstance(task, str) and task and row["_folder"].name == row["run_id"]:
+            if task not in tasks:
+                tasks[task] = _trend_task(root, task)
+            members, steps = tasks[task]
+            member = members.get(row["run_id"])
+            if member:
+                row["optimization"] = _trend_role(task, member, steps)
+                if row["optimization"]:
+                    row["decision_label"] = row["optimization"]["label"]
+                    row["decision_code"] = row["optimization"]["code"]
 
     ref = recent[0]
     ref_e2e = next((r["e2e_p95_ms"] for r in recent if r["e2e_p95_ms"] not in (None, 0.0)), None)
@@ -2043,6 +2111,7 @@ def build_recent_trend(
             "delta_vs_prev_pct": vs_prev,
             "decision_label": row["decision_label"],
             "decision_code": row["decision_code"],
+            **({"optimization": row["optimization"]} if row.get("optimization") else {}),
         })
 
     grouped_summary: list[dict[str, Any]] = []

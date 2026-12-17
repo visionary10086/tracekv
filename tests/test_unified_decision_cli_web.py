@@ -626,7 +626,7 @@ class UnifiedDecisionCliWebTests(unittest.TestCase):
         # Item 4: /report contains offline HTML report entry
         rpt_html = self.client.get("/report").text
         self.assertIn('id="rpt-open-html"', rpt_html)
-        self.assertIn("app.js?v=28", rpt_html)
+        self.assertIn("app.js?v=29", rpt_html)
 
         # Item 3a: early-stop optimization (rounds=[]) falls back to baseline run metrics
         self._make_run("20261206T000400Z-baseline-only", policy="gpu_only", cpu_blocks=0, e2e_ms=112.5, ttft_ms=24.0, tok_s=42.5)

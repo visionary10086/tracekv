@@ -282,6 +282,25 @@ test("openRunDetailDrawer aborts stale request so slower response does not overw
   assert.doesNotMatch(rendered, /STALE_SLOW/);
 });
 
+test("optimization drawer separates adoption from the individual run advice", async () => {
+  const drawer = {replaceChildren(...children) { this.children = children; }};
+  const { openRunDetailDrawer } = renderers([], {
+    fetch: async () => ({ ok: true, text: async () => JSON.stringify({
+      basic: { status: "completed", final_decision: {label: "维持当前基线配置", summary: "建议观察"} },
+    }) }),
+  });
+  await openRunDetailDrawer(drawer, "candidate", {
+    policy: "gpu_only", gpu_policy: "gpu_slru",
+    optimization: {id: "opt-demo", label: "已采纳", code: "accept", round: 1, repeat: 2, gain_pct: 72.1},
+  });
+  const content = JSON.stringify(drawer.children);
+  assert.match(content, /已采纳/);
+  assert.match(content, /第 2 组/);
+  assert.match(content, /\+72.1%/);
+  assert.match(content, /单次观测建议/);
+  assert.doesNotMatch(content, /维持当前基线配置/);
+});
+
 test("openRunDetailDrawer renders up to 4 issues without ReferenceError", async () => {
   const drawer = {
     hidden: true,

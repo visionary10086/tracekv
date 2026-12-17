@@ -161,9 +161,11 @@ def recent_reports_trend(
     limit: int = Query(10, ge=1, le=30),
     group_by: str | None = Query(None),
     comparability_group: str | None = Query(None),
+    optimization_id: str | None = None,
 ):
     from app.decisions import build_recent_trend
-    return build_recent_trend(jobs.root, limit=limit, group_by=group_by, comparability_group=comparability_group)
+    return build_recent_trend(jobs.root, limit=limit, group_by=group_by,
+                              comparability_group=comparability_group, optimization_id=optimization_id)
 
 
 @app.get("/api/v1/launch-preset")
