@@ -4567,7 +4567,7 @@
       ["总前缀命中率", fmtRatioPct(metric("total_hit_ratio"))],
       ["回载 P95", fmtNum(metric("reload_ms_p95"), 1, "ms")],
     ];
-    if (e.case_reuse?.requests) facts.push(["重复用例请求", e.case_reuse.repeats + " / " + e.case_reuse.requests]);
+    if (e.case_reuse?.requests) facts.push(["重复输入前缀", e.case_reuse.repeats + " / " + e.case_reuse.requests]);
     if (blocks.loads != null) facts.push(["块加载次数", blocks.loads], ["淘汰前未加载", fmtRatioPct(blocks.unused_eviction_fraction)],
       ["稳定热点加载占比", fmtRatioPct(blocks.stable_hot_load_fraction)], ["短间隔复用占比", fmtRatioPct(blocks.recent_repeat_fraction)]);
     const matches = (e.ranked || []).slice(1);

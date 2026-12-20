@@ -6,6 +6,7 @@ import math
 import subprocess
 import tempfile
 import unittest
+from evidence_fixtures import repeated_waits
 from pathlib import Path
 from unittest import mock
 
@@ -185,12 +186,14 @@ class TestMonitorDecisionsAndReportRegressions(unittest.TestCase):
             run_dir = Path(tmp)
             analysis_cross = {"diagnosis": {"cross_layer": {"findings": [{"category": "scheduling_contention"}]}}}
             act = extract_diagnostic_next_action(run_dir, analysis_cross)
-            self.assertEqual(act["decision"], "defer_for_cpu_contention")
-            self.assertEqual(act["next_action"], "compare_cpu_contention")
+            self.assertIsNone(act["decision"])
+            self.assertIsNone(act["next_action"])
 
             analysis_bn = {"diagnosis": {"primary_bottleneck": "FUTEX_LOCK_CONTENTION"}}
             act2 = extract_diagnostic_next_action(run_dir, analysis_bn)
-            self.assertEqual(act2["decision"], "defer_for_cpu_contention")
+            self.assertIsNone(act2["decision"])
+            self.assertIsNone(diagnostic_action({"concurrency": 4, "policy": "gpu_only"}, analysis_cross)[0])
+            analysis_cross["diagnosis"] = repeated_waits()
 
             cand, reason, _ = diagnostic_action({"concurrency": 4, "policy": "gpu_only"}, analysis_cross)
             self.assertEqual(cand["concurrency"], 2)
@@ -286,6 +289,7 @@ class TestOptimizerOffloadAndLifecycleRegressions(unittest.TestCase):
                 "config": {"policy": "cpu_lru", "gpu_policy": "gpu_lru", "requests": 100,
                            "model_path": "m", "workload_path": "w"},
                 "output_digest": "abc", "output_count": 100,
+                "output_completeness": {"total":100, "successful":100, "all_complete":True},
                 "host_available_mb_min": 8000.0,
                 "request_summary": {
                     "successful_requests": 100, "failed_requests": 0,
@@ -344,6 +348,15 @@ class TestOptimizerOffloadAndLifecycleRegressions(unittest.TestCase):
                     ctrl._check_baseline_output()
             self.assertEqual(ctrl.state["diagnostics"], [])
             self.assertNotIn("discarded_initial", ctrl.state)
+            self.assertFalse(ctrl.state["best_config"].get("disable_thinking"))
+
+            with mock.patch("app.optimization._can_disable_thinking", return_value=True), \
+                 mock.patch("app.optimization.validate_config", side_effect=lambda c: c), \
+                 mock.patch.object(ctrl, "measure", return_value=dict(ctrl.state["initial"], run_id="r1")), \
+                 mock.patch.object(ctrl, "save"):
+                with self.assertRaises(StopTask):
+                    ctrl._check_baseline_output()
+            self.assertEqual(ctrl.state["initial"]["run_id"], "r0")
             self.assertFalse(ctrl.state["best_config"].get("disable_thinking"))
 
             # _terminate_run_proc must still kill proc even if manifest.json is non-dict JSON

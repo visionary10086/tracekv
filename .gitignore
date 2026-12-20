@@ -17,3 +17,8 @@ work/
 results/*/
 results/.launch_preset.json
 !results/20261101-wsl-02/
+# Deterministic controls from python -m tools.validation_workloads
+/workloads/verify-distinct.jsonl
+/workloads/verify-hot.jsonl
+/workloads/verify-shift.jsonl
+/workloads/verify-decode.jsonl

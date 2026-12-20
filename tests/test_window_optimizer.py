@@ -2,6 +2,7 @@
 from pathlib import Path
 import tempfile
 import unittest
+from evidence_fixtures import repeated_waits
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -57,8 +58,10 @@ class WindowOptimizerTests(unittest.TestCase):
                 case = str(i % 5)
             text = "changed" if self.mismatch and cfg["gpu_policy"] == "gpu_lfu" else "ok"
             append_json(out / "requests.jsonl", dict(run_id=out.name, request_id=i, case_id=case,
-                        started_at_utc=stamp(1000 + i/10), output_text=text, success=True))
+                        started_at_utc=stamp(1000 + i/10), output_text=text, success=True,
+                        input_prefix_sha256=case, finish_reason="stop"))
         write_json(out / "request_summary.json", dict(successful_requests=100, failed_requests=0,
+                   client_e2e_ms_p95=200, successful_requests_per_second=5, successful_output_tokens_per_second=10,
                    client_ttft_ms_p95=100 if cfg["gpu_policy"] == "gpu_lru" else 80, slo={"configured": False}))
         write_json(out / "analysis.json", dict(diagnosis={}, kv_monitoring=evaluate(manifest, samples, [], [], []),
                    gpu_cache=dict(gpu_policy=cfg["gpu_policy"], evicted_blocks=8)))
@@ -175,7 +178,8 @@ class WindowOptimizerTests(unittest.TestCase):
             for i in range(cfg["requests"]):
                 case = "hot" if i % 5 else str(i)
                 append_json(out / "requests.jsonl", dict(run_id=out.name, request_id=i, case_id=case,
-                            started_at_utc=stamp(1000 + i / 2.0), output_text="ok", finish_reason="stop", success=True))
+                            started_at_utc=stamp(1000 + i / 2.0), output_text="ok", finish_reason="stop", success=True,
+                            input_prefix_sha256=case))
             ttft = 1000.0 if cfg["concurrency"] > 1 else (750.0 if cfg["policy"] == "cpu_lru" else 850.0)
             tok_s = 40.0 if cfg["concurrency"] > 1 else (42.0 if cfg["policy"] == "cpu_lru" else 39.0)
             write_json(out / "request_summary.json", dict(
@@ -188,7 +192,7 @@ class WindowOptimizerTests(unittest.TestCase):
                     "final_decision": {"decision": "defer_for_cpu_contention", "next_action": "compare_cpu_contention"},
                 })
             write_json(out / "analysis.json", dict(
-                diagnosis={}, kv_monitoring=evaluate(manifest, samples, [], [], []),
+                diagnosis=repeated_waits() if cfg["concurrency"] > 1 else {}, kv_monitoring=evaluate(manifest, samples, [], [], []),
                 gpu_cache=dict(gpu_policy=cfg["gpu_policy"], evicted_blocks=8),
             ))
 

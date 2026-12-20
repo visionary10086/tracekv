@@ -6,6 +6,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import tempfile
 import unittest
+from evidence_fixtures import repeated_waits
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -37,8 +38,9 @@ class OptimizerTests(unittest.TestCase):
                                                 "config.json_sha256", "tokenizer_config.json_sha256")})
         write_json(out / "manifest.json", manifest)
         for i in range(manifest["config"]["requests"]):
-            append_json(out / "requests.jsonl", {"request_id": i, "case_id": "c", "success": True, "output_text": "ok"})
-        summary = {"client_ttft_ms_p95": {0: 100, 72: 70, 96: 90}[blocks], "failed_requests": 0,
+            append_json(out / "requests.jsonl", {"request_id": i, "case_id": "c", "success": True, "output_text": "ok", "finish_reason": "stop"})
+        summary = {"client_e2e_ms_p95": 200, "successful_requests_per_second": 5, "successful_output_tokens_per_second": 10,
+                   "client_ttft_ms_p95": {0: 100, 72: 70, 96: 90}[blocks], "failed_requests": 0,
                    "successful_requests": manifest["config"]["requests"], "slo": {"configured": False}}
         write_json(out / "request_summary.json", summary)
         patch = {} if blocks else {"policy": "cpu_lru", "cpu_kv_blocks": 72}
@@ -235,7 +237,7 @@ class OptimizerTests(unittest.TestCase):
             self.assertEqual(read_json(path)["stop_reason"], "custom_stop")
 
     def test_unified_cpu_decision_blocks_tuning(self):
-        result = propose({}, {"decision_record": {"final_decision": {"decision": "defer_for_cpu_contention"}},
+        result = propose({}, {"diagnosis": repeated_waits(), "decision_record": {"final_decision": {"decision": "defer_for_cpu_contention"}},
                               "kv_monitoring": {"next_detection": {"cache_config_patch": {}}}}, [72])
         self.assertEqual(result, (None, "repeat_with_host_contention_controlled"))
 
@@ -329,7 +331,7 @@ class OptimizerTests(unittest.TestCase):
             "search": {"live": False, "policies": [], "gpu_policies": ["gpu_lru", "gpu_lfu"],
                        "tested_gpu": {"gpu_lru"}, "tested": set(), "mismatched": set(),
                        "explore_candidates": True},
-            "diagnosis": {"severity": "WARNING", "cross_layer": {"findings": [{"category": "sync_contention"}]}},
+            "diagnosis": dict(repeated_waits(), severity="WARNING"),
             "decision_record": {"final_decision": {"decision": "defer_for_cpu_contention"}},
             "kv_monitoring": {"next_detection": {"cache_config_patch": {}},
                               "metrics": {"host_available_mb_min": {"value": 8000}},

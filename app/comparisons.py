@@ -13,7 +13,8 @@ from contracts.cache import CPU_POLICIES
 from app.runtime import identity, alive
 from app.collectors import capability, require_profile
 from collector.quality import comparable
-from app.provenance import build_decision, read_json, output_digest
+from app.provenance import build_decision, read_json, output_digest, output_completeness
+from policy.acceptance import output_problem, performance_problem
 from tools.run_experiment import validate_config, write_json, analyze
 
 
@@ -79,11 +80,14 @@ def summarize_comparison(folder, result_root):
                 if run_manifest["config"].get("gpu_policy", "gpu_lru") != member.get("gpu_policy", "gpu_lru"):
                     raise ValueError("Comparison GPU policy mismatch")
                 item["status"] = run_manifest["status"]
+                item["concurrency"] = run_manifest["config"].get("concurrency", 1)
                 item["summary"] = json.loads((out/"request_summary.json").read_text()) if (out/"request_summary.json").exists() else None
                 item["source_status"] = run_manifest.get("sources",{})
                 item["identities"] = {k:run_manifest.get(k) for k in ("workload_sha256","config.json_sha256","tokenizer_config.json_sha256","model_weights_digest","model_revision","git_commit","git_worktree_dirty")}
                 if item["status"] == "completed" and item["summary"]:
                     digest = output_digest(out / "requests.jsonl")
+                    item["output_completeness"] = output_completeness(out / "requests.jsonl")
+                    item["output_problem"] = output_problem(item["output_completeness"], run_manifest["config"]["requests"])
                     if digest and digest[1] == run_manifest["config"]["requests"] == item["summary"]["successful_requests"]:
                         outputs[(member["repeat"], key)] = digest
                 run_info.append(item)
@@ -143,6 +147,20 @@ def summarize_comparison(folder, result_root):
                     threshold=manifest["config"]["effect_threshold_pct"]
                     if gain is not None:
                         cell["comparison_result"]="observed_improvement" if gain>threshold else "observed_regression" if gain<-threshold else "no_clear_gain"
+                if ebpf_degraded:
+                    continue
+                by_repeat = {m["repeat"]: m for m in baseline["members"]}
+                for candidate in cell["members"]:
+                    reference = by_repeat[candidate["repeat"]]
+                    problem = (reference.get("output_problem") or candidate.get("output_problem")
+                               or ("load_change_diagnostic_only" if reference["concurrency"] != candidate["concurrency"] else None)
+                               or performance_problem(reference["summary"], candidate["summary"], fixed=True))
+                    if problem:
+                        cell["comparison_result"] = "insufficient_data" if problem in (
+                            "output_evidence_missing", "performance_evidence_missing", "load_change_diagnostic_only",
+                            "incorrect_output", "output_incomplete_or_truncated") else "observed_regression"
+                        cell["comparison_reason"] = problem
+                        break
             elif consistency and not all(consistency):
                 cell["comparison_result"]="output_mismatch"
     source_sets={}
@@ -172,7 +190,7 @@ def summarize_comparison(folder, result_root):
                             "off disables platform sampling/eBPF; request logging and offload event hooks remain common instrumentation.",
                             "CPU cache policies use additional CPU capacity; fixed GPU budget does not mean equal total memory resources.",
                             "No significance test or causal attribution is implied.",
-                            "SLO goodput and TTFT are reported separately; the decision label uses the declared E2E-P95 observation rule."]}
+                             "E2E P95 is primary. Each pair must also pass output, SLO, TTFT and throughput guards."]}
     from app.decisions import build_comparison_decision_record, write_decision_record
     source_sets["clean_worktree"]={"consistent":bool(run_info) and all(m["identities"].get("git_worktree_dirty") is False for m in run_info)}
     if any(not check["consistent"] for check in source_sets.values()):

@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from evidence_fixtures import repeated_waits
 
 from policy.block_reuse import summarize
 from policy.optimization import propose_multi
@@ -77,7 +78,7 @@ class BlockReuseTests(unittest.TestCase):
         self.assertEqual(choice()[0], {"policy": "gpu_only", "cpu_kv_blocks": 0})
         search["live"] = True
         self.assertEqual(choice(), (None, "gpu_only_comparison_requires_restart"))
-        analysis["diagnosis"] = {"cross_layer": {"findings": ["CPU contention"]}}
+        analysis["diagnosis"] = repeated_waits()
         self.assertEqual(choice(), (None, "repeat_with_host_contention_controlled"))
 
     def test_summarize_skips_truncated_lines_and_accepts_zero_start(self):

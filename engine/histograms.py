@@ -92,17 +92,23 @@ def summarize_samples(samples):
         group["mean_ms"]=group["sum_seconds"]/group["count"]*1000 if group["count"]>0 and group["sum_complete"] else None
         group["p95_estimate_ms"]=None
         group["p95_lower_bound_ms"]=None
+        group["p95_upper_bound_ms"]=None
+        group["quantile_method"]="Nearest-rank P95 bounds from cumulative buckets and nonnegative total; no within-bucket distribution assumed."
         if group["count"]>0:
-            rank=.95*group["count"]
-            previous_bound,previous_count=0.0,0
+            rank=math.ceil(.95*group["count"])
+            previous_bound=0.0
             for boundary,count in sorted(group["buckets"].items(),key=lambda pair:float(pair[0])):
                 bound=float(boundary)
                 if count>=rank:
-                    if math.isfinite(bound) and count>previous_count:
-                        group["p95_estimate_ms"]=(previous_bound+(bound-previous_bound)*(rank-previous_count)/(count-previous_count))*1000
-                    else:
+                    # At least N-rank+1 durations are >= this order statistic.
+                    if group["sum_complete"]:
+                        bound=min(bound, group["sum_seconds"]/(group["count"]-rank+1))
+                    if bound >= previous_bound:
                         group["p95_lower_bound_ms"]=previous_bound*1000
+                        if math.isfinite(bound):
+                            group["p95_upper_bound_ms"]=bound*1000
+                        if previous_bound == bound:
+                            group["p95_estimate_ms"]=bound*1000
                     break
-                previous_bound,previous_count=bound,count
-        group["quantile_method"]="Linear estimate within cumulative histogram bucket; model/engine labels preserved."
+                previous_bound=bound
     return list(groups.values())

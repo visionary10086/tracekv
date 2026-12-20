@@ -27,6 +27,7 @@ from contracts.cache import CPU_POLICIES, GPU_POLICIES, GpuPolicy
 from contracts.platform import Contract, WindowStrategyRequest
 from contracts.schema import utc_now
 from policy.optimization import diagnostic_action, evaluate_quick_pair, monitors, strategies
+from policy.acceptance import output_problem
 from tools.report import optimization_report
 from tools.results import histories, history_path
 from tools.run_experiment import ROOT, create_run, validate_config, write_json
@@ -591,7 +592,7 @@ class Controller:
         if not expected or summary.get("successful_requests") != expected or summary.get("failed_requests", 0) != 0:
             return False
         comp = snap.get("output_completeness")
-        if isinstance(comp, dict) and not comp.get("all_complete", True):
+        if output_problem(comp, expected):
             return False
         ttft = summary.get("client_ttft_ms_p95")
         tok = summary.get("successful_output_tokens_per_second")
@@ -646,17 +647,32 @@ class Controller:
         state = self.state
         initial = state["initial"]
         comp = initial.get("output_completeness")
-        if not isinstance(comp, dict) or comp.get("all_complete", True):
+        problem = output_problem(comp, initial["config"]["requests"])
+        if not problem:
             return
+        if not isinstance(comp, dict):
+            raise StopTask("completed", problem)
         cfg = initial["config"]
         if not (comp.get("all_truncated") or (comp.get("total", 0) > 0 and comp.get("unclosed_think") == comp.get("total"))):
-            return
+            raise StopTask("completed", problem)
         diagnostics = state.setdefault("diagnostics", [])
         if (_can_disable_thinking(cfg) and not cfg.get("disable_thinking")
                 and not self.options.live
                 and not any(d.get("kind") == "rebuild_baseline_disable_thinking" for d in diagnostics)):
             new_cfg = validate_config(dict(cfg, disable_thinking=True))
             rebuilt = self.measure(new_cfg, "initial_rebuilt", 0, 0)
+            rebuilt_comp = rebuilt.get("output_completeness")
+            failure = output_problem(rebuilt_comp, new_cfg["requests"])
+            if failure:
+                diagnostics.append({
+                    "kind": "output_incomplete_after_rebuild",
+                    "source_run_id": rebuilt["run_id"],
+                    "trigger": failure,
+                    "output_completeness": rebuilt_comp,
+                    "note": "关闭思考后仍未通过回答校验，保留原配置。",
+                })
+                self.save()
+                raise StopTask("completed", failure)
             diagnostics.append({
                 "kind": "rebuild_baseline_disable_thinking",
                 "source_run_id": initial["run_id"],
@@ -675,16 +691,6 @@ class Controller:
                 state["best_config"] = deepcopy(new_cfg)
             state["initial"] = rebuilt
             self.save()
-            rebuilt_comp = rebuilt.get("output_completeness")
-            if isinstance(rebuilt_comp, dict) and not rebuilt_comp.get("all_complete", True):
-                diagnostics.append({
-                    "kind": "output_incomplete_after_rebuild",
-                    "source_run_id": rebuilt["run_id"],
-                    "trigger": "output_truncated_after_disable_thinking",
-                    "output_completeness": rebuilt_comp,
-                    "note": "关闭思考后输出仍不完整，请提高 max_tokens 后重试。",
-                })
-                raise StopTask("completed", "output_truncated_incomplete")
             return
         diagnostics.append({
             "kind": "output_truncated_warning",
@@ -693,8 +699,7 @@ class Controller:
             "output_completeness": comp,
             "note": "基线输出全部被 max_tokens 截断，无法作为有效回答基线，请调整生成上限。",
         })
-        if self.options.quick_explore:
-            raise StopTask("completed", "output_truncated_incomplete")
+        raise StopTask("completed", "output_truncated_incomplete")
 
     def _build_round_step(self, source, best, candidate, reason, ebpf_degraded, *,
                           selection=None, block_reuse=None, diagnostic_trigger=None,
@@ -906,6 +911,7 @@ class Controller:
             self.save()
         if not state["initial"]["request_summary"].get("successful_requests"):
             raise ValueError("Baseline has no successful requests")
+        self.check()
         self._check_baseline_output()
         if self.options.quick_explore and not state.get("exploration_source_run_id"):
             state["exploration_source_run_id"] = state["initial"]["run_id"]

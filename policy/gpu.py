@@ -5,6 +5,27 @@ from struct import Struct
 
 
 COUNTERS = Struct("<QQQ")
+PEAK = Struct("<Q")
+
+
+def record_active_peak(buffer, capacity, free):
+    """Count in-use pages only, excluding vLLM's reserved null page and free cached pages."""
+    used = capacity - free
+    if 0 <= used <= capacity and used > PEAK.unpack_from(buffer)[0]:
+        PEAK.pack_into(buffer, 0, used)
+
+
+def reset_peak(folder):
+    # The runner and scheduler share this page. Reset only between requests after warmup.
+    path = folder / "gpu_peak.bin"
+    if path.is_file():
+        with path.open("r+b") as stream:
+            stream.write(PEAK.pack(0))
+
+
+def read_peak(folder):
+    path = folder / "gpu_peak.bin"
+    return PEAK.unpack(path.read_bytes())[0] if path.is_file() else None
 
 
 def read_counters(folder):

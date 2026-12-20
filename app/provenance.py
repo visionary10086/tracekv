@@ -11,15 +11,21 @@ from collector.quality import comparable
 from contracts.platform import Contract
 from contracts.schema import utc_now
 from policy.monitoring import epoch
+from policy.acceptance import output_problem, performance_problem
 
 
 def output_completeness(path):
+    return output_stats(records(path))
+
+
+def output_stats(rows):
     total = 0
     successful = 0
     truncated = 0
     unclosed_think = 0
     incomplete = 0
-    for row in records(path):
+    checked = incorrect = unknown = 0
+    for row in rows:
         if not isinstance(row, dict):
             continue
         total += 1
@@ -33,7 +39,12 @@ def output_completeness(path):
             truncated += 1
         if is_unclosed:
             unclosed_think += 1
-        if is_trunc or is_unclosed:
+        if finish not in ("stop", "length"):
+            unknown += 1
+        if "expected_match" in row:
+            checked += 1
+            incorrect += row["expected_match"] is not True
+        if finish != "stop" or is_unclosed or not isinstance(text, str) or not text.strip():
             incomplete += 1
     return {
         "total": total,
@@ -41,6 +52,9 @@ def output_completeness(path):
         "truncated": truncated,
         "unclosed_think": unclosed_think,
         "incomplete": incomplete,
+        "unknown_finish": unknown,
+        "checked": checked,
+        "incorrect": incorrect,
         "all_complete": total > 0 and successful == total and incomplete == 0,
         "all_truncated": total > 0 and truncated == total,
     }
@@ -222,6 +236,16 @@ def build_decision(jobs, folder, profile, decision):
                    for key in sorted(before.keys() | after.keys())
                    if key not in before or key not in after or before[key] != after[key]}
         if decision.outcome == "accept":
+            if before.get("concurrency", 1) != after.get("concurrency", 1):
+                raise ValueError("load_change_diagnostic_only")
+            for run in pair.values():
+                problem = output_problem(run["output_completeness"], run["config"]["requests"])
+                if problem:
+                    raise ValueError(problem)
+            problem = performance_problem(pair["baseline"]["request_summary"],
+                                          pair["candidate"]["request_summary"], fixed=True)
+            if problem:
+                raise ValueError(problem)
             digests = [output_digest(jobs.resolve(run["run_id"]) / "requests.jsonl") for run in pair.values()]
             if not digests[0] or digests[0] != digests[1] or digests[0][1] != before["requests"]:
                 raise ValueError("Missing or changed paired outputs")

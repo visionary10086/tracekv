@@ -35,7 +35,7 @@ class DemoTests(unittest.TestCase):
             (model / "tokenizer_config.json").write_text("{}")
             cfg = dict(model_path=tmp, workload_path=tmp, requests=100, warmup=1, max_tokens=4,
                        max_model_len=512, gpu_kv_blocks=33)
-            with patch("tools.kv_capacity._longest", return_value=(374, "pressure-2")):
+            with patch("tools.kv_capacity._longest", return_value=((374, "pressure-2"), [])):
                 check_capacity(cfg)
                 with self.assertRaisesRegex(ValueError, "至少 57 块"):
                     check_capacity(dict(cfg, max_tokens=512, gpu_kv_blocks=12))

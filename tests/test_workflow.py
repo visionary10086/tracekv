@@ -182,9 +182,10 @@ class WorkflowTests(unittest.TestCase):
                 m.update({k:"same" for k in ("git_commit","workload_sha256","config.json_sha256","tokenizer_config.json_sha256","model_weights_digest")})
                 write_json(out/"manifest.json",m)
                 write_json(out/"request_summary.json",{"successful_requests":requests,"requests":requests,
+                    "client_ttft_ms_p95":40,"successful_output_tokens_per_second":50,"successful_requests_per_second":3,
                     "client_e2e_ms_p95":80 if policy=="cpu_lru" else 100})
                 for j in range(requests):
-                    append_json(out/"requests.jsonl",{"request_id":j,"case_id":"c","success":True,"output_text":"same"})
+                    append_json(out/"requests.jsonl",{"request_id":j,"case_id":"c","success":True,"output_text":"same","finish_reason":"stop"})
                 members.append({"policy":policy,"trace_profile":"sampling","repeat":i,"run_id":name,"status":"completed"})
         write_json(folder/"manifest.json",{"comparison_id":"cmp-test","status":"completed",
             "config":{"effect_threshold_pct":5},"members":members})
@@ -231,6 +232,26 @@ class WorkflowTests(unittest.TestCase):
         result=summarize_comparison(folder,self.root)
         self.assertEqual(result["cells"]["cpu_lru/sampling"]["comparison_result"],"observed_improvement")
         self.assertFalse(result["evaluation_rule"]["causality_established"])
+
+    def test_same_truncated_text_fails_both_manual_acceptance_and_fixed_summary(self):
+        from app.provenance import DecisionInput, build_decision
+        folder = self.comparison_fixture(requests=100)
+        members = json.loads((folder/"manifest.json").read_text())["members"]
+        for member in members:
+            run = self.root / member["run_id"]
+            path = run / "manifest.json"
+            data = json.loads(path.read_text())
+            data.update(run_id=run.name, comparison_id=folder.name)
+            write_json(path, data)
+        summarize_comparison(folder, self.root)
+        for member in members:
+            path = self.root / member["run_id"] / "requests.jsonl"
+            path.write_text(path.read_text().replace('"stop"', '"length"', 1))
+        with self.assertRaisesRegex(ValueError, "output_incomplete_or_truncated"):
+            build_decision(Jobs(self.root), folder, "sampling", DecisionInput(outcome="accept", reason="stale"))
+        cell = summarize_comparison(folder, self.root)["cells"]["cpu_lru/sampling"]
+        self.assertEqual(cell["comparison_result"], "insufficient_data")
+        self.assertEqual(cell["comparison_reason"], "output_incomplete_or_truncated")
 
     def test_failed_member_is_retained_and_blocks_benefit(self):
         folder=self.comparison_fixture(requests=100)

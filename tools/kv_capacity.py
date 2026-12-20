@@ -1,5 +1,6 @@
 """Preflight the local Qwen chat workload before reserving the GPU."""
 from functools import lru_cache
+import hashlib
 import json
 from pathlib import Path
 
@@ -16,12 +17,18 @@ def _longest(model, workload, case_count, versions, disable_thinking=False):
             raise ValueError("当前聊天模板不支持 enable_thinking。")
         kwargs["enable_thinking"] = False
     cases = load_cases(workload)[:case_count]
-    return max((len(tokenizer.apply_chat_template(case["messages"], tokenize=True,
-                                                   add_generation_prompt=True, **kwargs)), case["id"])
-               for case in cases)
+    profiles = []
+    for case in cases:
+        ids = tokenizer.apply_chat_template(case["messages"], tokenize=True,
+                                            add_generation_prompt=True, **kwargs)
+        # Eight 16-token blocks for long prompts. Short prompts use their entire input.
+        # The preflight runs outside the timed path and never exports raw token IDs.
+        key = hashlib.sha256(json.dumps(ids[:128]).encode()).hexdigest()
+        profiles.append((len(ids), case["id"], key))
+    return max((n, name) for n, name, _ in profiles), [key for _, _, key in profiles]
 
 
-def check_capacity(cfg):
+def check_capacity(cfg, *, prefixes=None):
     if cfg.get("backend") == "llama_cpp":
         return
     model = Path(cfg["model_path"])
@@ -50,7 +57,9 @@ def check_capacity(cfg):
     files = [meta, workload, model / "tokenizer_config.json", model / "tokenizer.json", model / "chat_template.jinja"]
     versions = tuple(p.stat().st_mtime_ns if p.exists() else None for p in files)
     try:
-        tokens, case = _longest(model, workload, max(cfg["warmup"], cfg["requests"]), versions, disable)
+        (tokens, case), keys = _longest(model, workload, max(cfg["warmup"], cfg["requests"]), versions, disable)
+        if prefixes is not None:
+            prefixes.extend(keys)
     except (ImportError, OSError, ValueError, TypeError) as exc:
         raise ValueError(f"无法用本地分词器检查工作负载，请检查模型与聊天模板。{exc}") from exc
     total = tokens + cfg["max_tokens"]

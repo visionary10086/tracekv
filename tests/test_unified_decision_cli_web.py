@@ -100,6 +100,7 @@ class UnifiedDecisionCliWebTests(unittest.TestCase):
                 "e2e_ms": e2e_ms,
                 "completion_tokens": 16,
                 "output_text": "same",
+                "finish_reason": "stop",
             })
         analyze(out)
         # Ensure output throughput is deterministic for delta tests
@@ -173,15 +174,14 @@ class UnifiedDecisionCliWebTests(unittest.TestCase):
         self.assertIn("decision_record.json", report_md)
         self.assertIn("-20.00%", report_md)
 
-    def test_cpu_contention_diagnosis_defers_cache_tuning(self):
+    def test_cpu_pressure_is_an_advisory_without_request_overlap(self):
         run_dir = self._make_run("run-cpu-cont", policy="gpu_only", cpu_blocks=0, cpu_psi=40.0)
         snap = json.loads((run_dir / "snapshots.jsonl").read_text(encoding="utf-8").splitlines()[0])
         diag = json.loads((run_dir / "bottleneck_diagnosis.json").read_text(encoding="utf-8"))
         self.assertEqual(diag["primary_bottleneck"], "HOST_SCHEDULING_CONTENTION")
 
         disk_record = json.loads((run_dir / "decision_record.json").read_text(encoding="utf-8"))
-        self.assertEqual(disk_record["final_decision"]["decision"], "defer_for_cpu_contention")
-        self.assertIn("暂缓调整缓存", disk_record["final_decision"]["label"])
+        self.assertNotEqual(disk_record["final_decision"]["decision"], "defer_for_cpu_contention")
 
         resp = self.client.post("/api/v1/strategies/evaluate", json={
             "interface_version": "1.0",
@@ -192,8 +192,8 @@ class UnifiedDecisionCliWebTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         advice = resp.json()
         self.assertEqual(advice["strategy_id"], "gpu_only")
-        self.assertIn("DEFER_CACHE_TUNING", advice["reason_codes"])
-        self.assertIn("暂缓调整缓存", advice["reason"])
+        self.assertIn("OBSERVE_CPU_WAIT", advice["reason_codes"])
+        self.assertNotIn("DEFER_CACHE_TUNING", advice["reason_codes"])
 
     def test_comparison_decision_record_and_cli_commands(self):
         cmp_dir = self.root / ".comparisons" / "cmp-unified"
@@ -589,7 +589,7 @@ class UnifiedDecisionCliWebTests(unittest.TestCase):
         )
         analysis = analyze(out)
         self.assertEqual(analysis["diagnosis"]["primary_bottleneck"], "FUTEX_LOCK_CONTENTION")
-        self.assertEqual(analysis["decision_record"]["final_decision"]["decision"], "defer_for_cpu_contention")
+        self.assertNotEqual(analysis["decision_record"]["final_decision"]["decision"], "defer_for_cpu_contention")
         aligned_rows = [json.loads(line) for line in (out / "aligned_snapshots.jsonl").read_text().splitlines()]
         self.assertTrue(any(r.get("synchronization", {}).get("blocked_stall_ms", 0) >= 40.0 for r in aligned_rows))
 

@@ -29,7 +29,7 @@ from contracts.schema import utc_now
 from tools.results import results_root
 from contracts.monitoring import MonitoringProfile
 from contracts.cache import CPU_POLICIES, GPU_POLICIES
-from policy.gpu import read_counters
+from policy.gpu import read_counters, read_peak, reset_peak
 from policy.block_reuse import summarize as summarize_block_reuse
 from tools.benchmark import get_resource, load_cases, request_one, summarize
 
@@ -201,7 +201,8 @@ def create_run(config, result_root, origin="cli", comparison_id=None, recommenda
     """Create one validated, isolated experiment, shared by CLI and web API."""
     cfg = validate_config(config)
     from tools.kv_capacity import check_capacity
-    capacity = check_capacity(cfg)
+    prefixes = []
+    capacity = check_capacity(cfg, prefixes=prefixes)
     root = Path(result_root).resolve()
     root.mkdir(parents=True, exist_ok=True)
     name = run_id(cfg["policy"])
@@ -219,6 +220,11 @@ def create_run(config, result_root, origin="cli", comparison_id=None, recommenda
     }
     if capacity:
         manifest["kv_capacity"] = capacity
+    if prefixes:
+        write_json(out / "input_prefixes.json", {
+            "workload_sha256": hashlib.sha256(Path(cfg["workload_path"]).read_bytes()).hexdigest(),
+            "keys": prefixes,
+        })
     write_json(out / "manifest.json", manifest)
     return out, manifest
 
@@ -261,6 +267,8 @@ def analyze(out, monitoring_profile=None, *, manifest=None):
     ended = manifest.get("measurement_finished_at_utc")
     duration = manifest.get("measurement_seconds", 0)
     summary = summarize(records, duration)
+    from app.provenance import output_stats
+    summary["output_completeness"] = output_stats(records)
     slo = evaluate_slo(records, duration, manifest["config"])
     summary["slo"] = slo
     write_json(out / "request_summary.json", summary)
@@ -628,6 +636,15 @@ def execute(out, cfg, live=None):
                 raise RuntimeError("Inference port occupied; this runner will not stop an existing server")
         cases = load_cases(Path(cfg["workload_path"]))
         manifest["workload_sha256"] = hashlib.sha256(Path(cfg["workload_path"]).read_bytes()).hexdigest()
+        prefixes = []
+        prefix_file = out / "input_prefixes.json"
+        if prefix_file.is_symlink():
+            raise ValueError("Invalid input prefix artifact")
+        if prefix_file.is_file():
+            preflight = json.loads(prefix_file.read_text(encoding="utf-8"))
+            if preflight["workload_sha256"] != manifest["workload_sha256"]:
+                raise ValueError("Workload changed after tokenizer preflight")
+            prefixes = preflight["keys"]
         manifest["cache_preparation"] = "fresh server, deterministic cyclic warmup; no per-request reset"
         manifest["python"] = sys.version
         manifest["kernel"] = platform.release()
@@ -727,8 +744,15 @@ def execute(out, cfg, live=None):
         manifest["phase"] = "warmup"
         write_json(out / "manifest.json", manifest)
         def send_request(i):
-            return request_one(base, cfg["served_name"], cases[i % len(cases)], i, cfg["max_tokens"],
-                               cfg["timeout"], seed=cfg["seed"], disable_thinking=cfg.get("disable_thinking", False))
+            index = i % len(cases)
+            case = cases[index]
+            row = request_one(base, cfg["served_name"], case, i, cfg["max_tokens"],
+                              cfg["timeout"], seed=cfg["seed"], disable_thinking=cfg.get("disable_thinking", False))
+            if prefixes:
+                row["input_prefix_sha256"] = prefixes[index]
+            if "expected_output" in case:
+                row["expected_match"] = row.get("output_text") == case["expected_output"]
+            return row
 
         for i in range(cfg["warmup"]):
             if stop.is_set():
@@ -778,6 +802,8 @@ def execute(out, cfg, live=None):
         if sampling_enabled:
             sample()  # counter baseline before the formal measurement
         gpu_start = None if gguf else read_counters(trace_dir)
+        if not gguf:
+            reset_peak(trace_dir)
         with manifest_lock:
             manifest["measurement_started_at_utc"] = utc_now()
             measurement_start = time.monotonic()
@@ -853,6 +879,7 @@ def execute(out, cfg, live=None):
         manifest["measurement_seconds"] = time.monotonic() - measurement_start
         if not gguf:
             gpu_end = read_counters(trace_dir)
+            manifest["gpu_cache"]["peak_active_blocks"] = read_peak(trace_dir)
             manifest["gpu_cache"].update({key: value - gpu_start[key] for key, value in gpu_end.items()})
         manifest["status"] = "completed" if all(r["success"] for r in records) else "failed"
         if manifest["status"] == "failed":

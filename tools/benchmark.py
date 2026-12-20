@@ -121,6 +121,27 @@ def percentile(values, p):
     return values[lo] + (values[hi] - values[lo]) * (position - lo)
 
 
+def prompt_groups(records):
+    """Attribute elapsed time per request before aggregating. Never subtract two P95s."""
+    groups = {}
+    for row in records:
+        n = row.get("prompt_tokens")
+        label = "unknown" if type(n) is not int else (
+            "1–128" if n <= 128 else "129–512" if n <= 512 else ">512")
+        groups.setdefault(label, []).append(row)
+    result = {}
+    for label, rows in groups.items():
+        waits = [r["ttft_ms"] for r in rows if r.get("ttft_ms") is not None]
+        tail = [r["e2e_ms"] - r["ttft_ms"] for r in rows
+                if r.get("ttft_ms") is not None and r.get("e2e_ms") is not None]
+        lengths = [r["completion_tokens"] for r in rows if r.get("completion_tokens") is not None]
+        result[label] = dict(requests=len(rows), ttft_ms_p95=percentile(waits, 95),
+                             ttft_ms_sum=sum(waits) if len(waits) == len(rows) else None,
+                             after_first_ms_p95=percentile(tail, 95),
+                             output_tokens_p50=percentile(lengths, 50))
+    return result
+
+
 def summarize(records, elapsed):
     good = [r for r in records if r["success"]]
     ttft = [r["ttft_ms"] for r in good if r["ttft_ms"] is not None]
@@ -130,6 +151,7 @@ def summarize(records, elapsed):
     tpot = [r["client_tpot_estimate_ms"] for r in good if r.get("client_tpot_estimate_ms") is not None]
     gaps = [gap for r in good for gap in r.get("inter_content_chunk_gaps_ms", [])]
     return {
+        "by_prompt_tokens": prompt_groups(good),
         "client_tpot_estimate_ms_p50": percentile(tpot, 50),
         "client_tpot_estimate_ms_p95": percentile(tpot, 95),
         "inter_content_chunk_gap_ms_p95": percentile(gaps, 95),
@@ -164,6 +186,14 @@ def load_cases(path):
         if any(not isinstance(m, dict) or not isinstance(m.get("content"), str)
                or m.get("role") not in ("system", "user", "assistant") for m in messages):
             raise ValueError("Unsupported text-chat message")
+        if "expected_output" in item and not isinstance(item["expected_output"], str):
+            raise ValueError("expected_output must be a string")
+        # Original bundled workloads predate the optional exact-answer field.
+        prompt = messages[-1]["content"]
+        if prompt.endswith("Reply with exactly OK and nothing else."):
+            item.setdefault("expected_output", "OK")
+        elif prompt.endswith("Output only the first twelve positive integers as decimal digits separated by commas. No spaces, no explanation, no trailing punctuation."):
+            item.setdefault("expected_output", "1,2,3,4,5,6,7,8,9,10,11,12")
     return cases
 
 

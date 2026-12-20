@@ -1049,7 +1049,7 @@ def diagnose_system_bottlenecks(snapshots, lagged_corr=None, kv_pcie=None):
         category = "FUTEX_LOCK_CONTENTION"
         severity = "WARNING"
         message = (f"Thread synchronization futex stall detected (P95 {max_futex_p95} ms, window sum {max_futex} ms). "
-                   "Worker threads are stalled waiting on mutex or barrier acquisition.")
+                   "Check overlap with slow requests before attributing the wait to lock contention.")
         recommendations = ["Inspect worker thread concurrency, PyTorch/NCCL synchronization, and avoid excessive lock contention."]
     elif high(max_rw, 8000) and (max_sched is None or max_rw > max_sched * 1.5):
         category = "CPU_PREEMPTION_CONTENTION"

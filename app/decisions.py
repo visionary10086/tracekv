@@ -10,6 +10,8 @@ from contracts.platform import DecisionRecord
 from contracts.cache import CPU_POLICIES
 from contracts.schema import utc_now
 from policy.interface import STRATEGIES
+from policy.optimization import repeated_contention
+from policy.acceptance import GUARD_REASONS, output_problem
 from app.monitor_data import metadata
 
 STRATEGY_NAMES = {item["id"]: item["name"] for item in STRATEGIES}
@@ -41,13 +43,6 @@ RUN_METRIC_SPECS = (
     ("prefix_hit_ratio", "本地前缀命中率", "ratio", "higher"),
     ("total_hit_ratio", "总前缀命中率", "ratio", "higher"),
 )
-
-CPU_CONTENTION_BOTTLENECKS = {
-    "HOST_SCHEDULING_CONTENTION",
-    "CPU_PREEMPTION_CONTENTION",
-    "FUTEX_LOCK_CONTENTION",
-}
-
 
 def strategy_display_name(strategy_id: str | None) -> str:
     if not strategy_id:
@@ -183,9 +178,7 @@ def build_advice_decision_record(
     merged_next = dict(current_config, **patch)
     changed = [d for d in build_config_diff(current_config, merged_next) if d["changed"]]
     diag_bottleneck = (diagnosis or {}).get("primary_bottleneck")
-    defer_cpu = "DEFER_CACHE_TUNING" in advice.get("reason_codes", []) or (
-        diag_bottleneck in CPU_CONTENTION_BOTTLENECKS and not changed
-    )
+    defer_cpu = repeated_contention(diagnosis) and not changed
     if defer_cpu:
         decision_code, label, next_action = "defer_for_cpu_contention", "先做 CPU 竞争对照，暂缓调整缓存", "compare_cpu_contention"
     elif changed:
@@ -306,6 +299,8 @@ def build_run_decision_record(
 
     status = manifest.get("status")
     comparability_ok = (assessment or {}).get("comparable_configuration") if assessment else None
+    outputs = (summary or {}).get("output_completeness")
+    problem = output_problem(outputs, cfg.get("requests")) if outputs is not None else None
 
     if status != "completed":
         decision_code = "run_incomplete"
@@ -318,6 +313,13 @@ def build_run_decision_record(
         decision_label = "eBPF 采集证据不足，保留当前配置"
         decision_summary = "请检查各探针计数与解析错误，补齐同一配置的采集记录后再比较策略。"
         next_action = "inspect_telemetry"
+        apply_mode = "none"
+    elif problem:
+        decision_code = "insufficient_data"
+        decision_label = "回答校验未通过，暂缓调整策略"
+        decision_summary = GUARD_REASONS[problem]
+        reason_codes.append(problem)
+        next_action = "inspect_mismatch"
         apply_mode = "none"
     elif assessment:
         assess_status = assessment.get("status")
@@ -337,10 +339,10 @@ def build_run_decision_record(
             decision_summary = assessment.get("reason") or "单次短负载不能证明策略收益，需多轮随机对照。"
             next_action = "run_comparison"
         apply_mode = "next_run"
-    elif diag_primary in CPU_CONTENTION_BOTTLENECKS:
+    elif repeated_contention(diagnosis):
         decision_code = "defer_for_cpu_contention"
         decision_label = "先做 CPU 竞争对照，暂缓调整缓存"
-        decision_summary = "诊断证据指向 CPU 调度竞争或同步阻塞，建议先执行可控 CPU 竞争对照，暂缓更改 KV 缓存预算。"
+        decision_summary = "多个慢请求的首段等待与内核等待实际重叠，建议控制并发复测。时间重叠不能证明因果。"
         next_action = "compare_cpu_contention"
         apply_mode = "next_run"
     elif next_patch and next_patch_changed:
@@ -493,6 +495,7 @@ def build_comparison_decision_record(
     cell_summaries = {
         key: {
             "comparison_result": cell.get("comparison_result"),
+            "comparison_reason": cell.get("comparison_reason"),
             "completed": cell.get("completed"),
             "failed_or_interrupted": cell.get("failed_or_interrupted"),
             "successful_requests": cell.get("successful_requests"),
@@ -508,6 +511,10 @@ def build_comparison_decision_record(
         f"E2E P95 均值相对变化阈值 {cfg.get('effect_threshold_pct', 5)}%。"
     )
 
+    guard = GUARD_REASONS.get((primary_cell or {}).get("comparison_reason"))
+    if guard and status == "completed":
+        decision_label = guard
+        decision_summary = guard + "。" + decision_summary
     comp_id_val = manifest.get("comparison_id") or "comparison"
     record = {
         "schema_version": "1.0",
@@ -1233,6 +1240,8 @@ def build_run_report_view(
             diff_mode = "previous_run"
             compared_baseline_run_id = base_manifest.get("run_id") or base_out.name
     eval_branch = _loop_eval_branch(decision.get("decision", ""))
+    if summary.get("failed_requests"):
+        eval_branch = "insufficient_data"
     recorded_reqs = manifest.get("recorded_requests", summary.get("requests", 0))
     planned_reqs = cfg.get("requests", 0)
     phase_labels = {
@@ -1519,11 +1528,7 @@ def extract_diagnostic_next_action(run_dir: Path | str, analysis: dict[str, Any]
             return {"source": source, "decision": decision, "next_action": next_action}
     diag = (analysis or {}).get("diagnosis") if isinstance(analysis, dict) else None
     diag = diag if isinstance(diag, dict) else {}
-    cross = diag.get("cross_layer") if isinstance(diag.get("cross_layer"), dict) else {}
-    findings = [f for f in (cross.get("findings") or []) if isinstance(f, dict)]
-    if any(f.get("category") in ("scheduling_contention", "sync_contention", "cpu_contention", "futex_contention") for f in findings):
-        return {"source": "analysis.diagnosis", "decision": "defer_for_cpu_contention", "next_action": "compare_cpu_contention"}
-    if diag.get("primary_bottleneck") in (CPU_CONTENTION_BOTTLENECKS | {"CPU_CONTENTION", "SYNC_CONTENTION"}):
+    if repeated_contention(diag):
         return {"source": "analysis.diagnosis", "decision": "defer_for_cpu_contention", "next_action": "compare_cpu_contention"}
     return {"source": "none", "decision": None, "next_action": None}
 
@@ -1590,6 +1595,7 @@ def build_optimization_report_view(
         "pair_configuration_mismatch": "成对实验的模型、负载、请求数或思考设置不一致，无法比较",
         "key_metrics_unavailable": "缺少有效的 TTFT 或吞吐指标",
     }
+    reasons.update(GUARD_REASONS)
     stop_text = reasons.get(stop, stop)
     display_rounds = [dict(r, reason_label=reasons.get(r.get("reason"), r.get("reason")),
                            candidate_label=reasons.get(r.get("candidate_reason"), r.get("candidate_reason")))
@@ -1718,6 +1724,9 @@ def build_optimization_report_view(
             dec_code = "keep_baseline"
             dec_label = "保留当前基线"
 
+        guard = GUARD_REASONS.get(last_round.get("reason") if last_round else stop)
+        if guard and opt_status_str == "completed" and dec_code != "run_incomplete":
+            dec_label = guard
         sel_note = None
         if isinstance(selected, dict) and selected.get("id"):
             sel_reason = selected.get("reason")
@@ -1735,7 +1744,7 @@ def build_optimization_report_view(
         decision = {
             "decision": dec_code,
             "label": dec_label,
-            "summary": (stop_text if dec_code == "run_incomplete" else None) or last_window.get("reason")
+            "summary": (stop_text if dec_code == "run_incomplete" else guard) or last_window.get("reason")
                        or (display_rounds and display_rounds[-1]["reason_label"]) or stop_text or dec_label,
             "next_action": ("inspect_mismatch" if dec_code == "output_mismatch" else
                             "resume" if opt_status_str in ("paused", "interrupted", "failed") else "review_report"),

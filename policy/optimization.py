@@ -4,6 +4,7 @@ import math
 from typing import Callable
 
 from contracts.cache import CPU_POLICIES, GPU_POLICIES
+from policy.acceptance import output_problem, performance_problem
 
 
 def _finite_number(value):
@@ -37,6 +38,21 @@ def register_monitor(name, analyze):
     monitors[name] = analyze
 
 
+def repeated_contention(diagnosis):
+    """One stalled thread or a busy time bucket alone is not a request bottleneck."""
+    cross = diagnosis.get("cross_layer") if isinstance(diagnosis, dict) else None
+    if not isinstance(cross, dict):
+        return False
+    windows, requests = set(), set()
+    for f in cross.get("findings") or []:
+        if (not isinstance(f, dict) or f.get("category") not in ("scheduling_contention", "sync_contention")
+                or f.get("coverage") != "full_three_layer" or not f.get("slow_overlap_request_ids")):
+            continue
+        windows.add(f.get("window_start_utc"))
+        requests.update(f["slow_overlap_request_ids"])
+    return len(windows - {None}) >= 2 and len(requests - {None}) >= 2
+
+
 def _memory_reclaim(analysis):
     findings = (analysis.get("diagnosis") or {}).get("cross_layer", {}).get("findings") or []
     return any(isinstance(f, dict) and f.get("category") == "memory_reclaim" for f in findings)
@@ -60,10 +76,8 @@ def propose(config, analysis, budgets):
         return dict(config, **patch), "monitoring_recommends_disabling_offload"
     if _memory_reclaim(analysis):
         return None, "reduce_cpu_kv_blocks_or_disable_offload"
-    decision = ((analysis.get("decision_record") or {}).get("final_decision")) or {}
     diagnosis = analysis.get("diagnosis") if isinstance(analysis.get("diagnosis"), dict) else {}
-    cross_layer = diagnosis.get("cross_layer") if isinstance(diagnosis.get("cross_layer"), dict) else {}
-    if decision.get("decision") == "defer_for_cpu_contention" or cross_layer.get("findings"):
+    if repeated_contention(diagnosis):
         return None, "repeat_with_host_contention_controlled"
     metrics = monitoring.get("metrics") if isinstance(monitoring.get("metrics"), dict) else {}
     host_metric = metrics.get("host_available_mb_min") if isinstance(metrics.get("host_available_mb_min"), dict) else {}
@@ -203,10 +217,7 @@ def propose_multi(config, analysis, budgets):
     diagnosis = analysis.get("diagnosis") if isinstance(analysis.get("diagnosis"), dict) else {}
     if _memory_reclaim(analysis):
         return None, "reduce_cpu_kv_blocks_or_disable_offload"
-    decision = ((analysis.get("decision_record") or {}).get("final_decision")) or {}
-    cross_layer = diagnosis.get("cross_layer") if isinstance(diagnosis.get("cross_layer"), dict) else {}
-    has_contention = (decision.get("decision") == "defer_for_cpu_contention"
-                      or bool(cross_layer.get("findings")))
+    has_contention = repeated_contention(diagnosis)
     explore = bool(search.get("explore_candidates", False))
     caveat = ""
     if has_contention:
@@ -277,6 +288,8 @@ def evaluate_pairs(pairs, threshold):
             if (metrics["successful_requests"] < 100 or metrics["successful_requests"] != run["config"]["requests"]
                     or run["output_count"] != metrics["successful_requests"] or metrics.get("failed_requests") != 0):
                 return "inconclusive", "insufficient_successful_requests", gains
+        if base["config"].get("concurrency", 1) != candidate["config"].get("concurrency", 1):
+            return "inconclusive", "load_change_diagnostic_only", gains
         if not base["output_digest"] or base["output_digest"] != candidate["output_digest"]:
             return "inconclusive", "output_mismatch", gains
         if base["config"].get("gpu_policy", "gpu_lru") != candidate["config"].get("gpu_policy", "gpu_lru"):
@@ -297,10 +310,14 @@ def evaluate_pairs(pairs, threshold):
         a, b = before.get("client_ttft_ms_p95"), after.get("client_ttft_ms_p95")
         if not (_finite_positive(a) and _finite_positive(b)):
             return "inconclusive", "ttft_unavailable", gains
+        for run in (base, candidate):
+            problem = output_problem(run.get("output_completeness"), run["config"]["requests"])
+            if problem:
+                return "inconclusive", problem, gains
         gains.append((a - b) / a * 100)
-        if before["slo"]["configured"]:
-            if (after["slo"]["unknown"] or after["slo"]["violation"] or not after["slo"]["configured"]):
-                return "rollback", "candidate_failed_slo", gains
+        problem = performance_problem(before, after)
+        if problem:
+            return ("inconclusive" if problem == "performance_evidence_missing" else "rollback"), problem, gains
     if len(gains) < 3:
         return "inconclusive", "insufficient_paired_repeats", gains
     if min(gains) <= threshold:
@@ -327,16 +344,9 @@ def diagnostic_action(config, analysis, *, tried_concurrencies=None, live=False,
     decision_record = analysis.get("decision_record") if isinstance(analysis.get("decision_record"), dict) else {}
     final_decision = decision_record.get("final_decision") if isinstance(decision_record.get("final_decision"), dict) else {}
     diagnosis = analysis.get("diagnosis") if isinstance(analysis.get("diagnosis"), dict) else {}
-    cross_layer = diagnosis.get("cross_layer") if isinstance(diagnosis.get("cross_layer"), dict) else {}
-    cross_findings = [f for f in (cross_layer.get("findings") or []) if isinstance(f, dict)]
     dec_code = action_info.get("decision") or final_decision.get("decision")
     next_act = action_info.get("next_action") or final_decision.get("next_action") or final_decision.get("recommended_next_action")
-    has_cpu_contention = (
-        dec_code == "defer_for_cpu_contention"
-        or next_act == "compare_cpu_contention"
-        or any(f.get("category") in ("scheduling_contention", "cpu_contention", "sync_contention", "futex_contention") for f in cross_findings)
-    )
-    if not has_cpu_contention:
+    if not repeated_contention(diagnosis):
         return None, None, None
     cur = int(config.get("concurrency", 1))
     tried = set(tried_concurrencies or ())
@@ -412,8 +422,9 @@ def evaluate_quick_pair(pairs, threshold=5.0):
                     "pairs": pair_details,
                 }
             comp = run.get("output_completeness")
-            if isinstance(comp, dict) and not comp.get("all_complete", True):
-                return "inconclusive", "output_incomplete_or_truncated", {
+            problem = output_problem(comp, expected_n)
+            if problem:
+                return "inconclusive", problem, {
                     "ttft_p95_gain_pct": gains,
                     "throughput_gain_pct": throughput_gains,
                     "req_s_gain_pct": req_s_gains,

@@ -18,14 +18,14 @@ REUSE_REASONS = {
 
 
 def request_reuse(records, start, end):
-    """Case IDs are workload proxies, never treated as GPU block identities."""
+    """Group by tokenized inputs only. Old runs without fingerprints supply no reuse signal."""
     cases = []
     for r in records:
-        if not isinstance(r, dict) or not r.get("success") or r.get("case_id") is None:
+        if not isinstance(r, dict) or not r.get("success") or not r.get("input_prefix_sha256"):
             continue
         ts = epoch(r.get("started_at_utc"))
         if ts is not None:
-            cases.append((ts, str(r["case_id"])))
+            cases.append((ts, r["input_prefix_sha256"]))
     cases.sort()
     halves = [Counter(), Counter()]
     last = {}
@@ -88,7 +88,7 @@ def choose(current, evidence, thresholds, budget):
             "reason": why, "reason_codes": [code], "evidence": evidence,
             "requires_comparison": True, "causality_established": False,
             "limitations": ["按窗口特征推荐下一轮对照，未实测其他策略的性能。",
-                            "请求用例只反映负载重复规律，不能证明 GPU 块复用。",
+                            "按输入前 128 个 Token 的指纹统计重复，短输入取全文。指纹相同不代表缓存命中。",
                             "CPU 块预算为实验参数，需核实可用内存。"],
         }
 
@@ -128,10 +128,10 @@ def choose(current, evidence, thresholds, budget):
         if cases["requests"] >= 16 and cases["distinct_cases"] >= 4:
             if cases["stable_hot_share"] >= .5:
                 offer("gpu_lfu", "STABLE_CASES",
-                      f"稳定热点用例在前后半段的占比均达到 {cases['stable_hot_share']:.1%}，优先保留高频前缀。")
+                      f"热点前缀在前后半段的占比均达到 {cases['stable_hot_share']:.1%}，优先保留高频前缀。")
             elif cases["single_share"] >= .5 and cases["repeats"] >= 4:
                 offer("gpu_slru", "SCAN_AND_REUSE",
-                      f"一次性用例占 {cases['single_share']:.1%}，又有 {cases['repeats']} 次重访，用分段 LRU 隔离扫描流量。")
+                      f"仅访问一次的前缀占 {cases['single_share']:.1%}，又有 {cases['repeats']} 次重访，用分段 LRU 隔离扫描流量。")
             elif cases["repeats"] >= 8 and cases["short_repeats"] >= .75 * cases["repeats"]:
                 offer("gpu_lru", "RECENT_CASES",
                       f"{cases['repeats']} 次重访中有 {cases['short_repeats']} 次间隔不超过两次请求，优先保留近期前缀。")

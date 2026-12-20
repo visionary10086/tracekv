@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from evidence_fixtures import repeated_waits
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -126,6 +127,7 @@ class DiagnosticExplorationTests(unittest.TestCase):
                 for i in range(cfg["requests"]):
                     append_json(out / "requests.jsonl", dict(
                         run_id=out.name, request_id=i, case_id="hot" if i % 2 == 0 else f"c-{i}",
+                        input_prefix_sha256="hot" if i % 2 == 0 else f"c-{i}",
                         started_at_utc=stamp(1000 + i * 0.5), output_text="ok", finish_reason="stop", success=True,
                     ))
                 # Round 1 (concurrency 2->1) wins; Round 2 (cache policy change) regresses throughput by -10% -> rollback!
@@ -147,7 +149,7 @@ class DiagnosticExplorationTests(unittest.TestCase):
                         "final_decision": {"decision": "defer_for_cpu_contention", "next_action": "compare_cpu_contention"},
                     })
                 write_json(out / "analysis.json", dict(
-                    diagnosis={}, kv_monitoring=evaluate_monitoring(manifest, samples, [], [], []),
+                    diagnosis=repeated_waits() if cfg["concurrency"] > 1 else {}, kv_monitoring=evaluate_monitoring(manifest, samples, [], [], []),
                     gpu_cache=dict(gpu_policy=cfg["gpu_policy"], evicted_blocks=8),
                 ))
                 # Trigger pause right after the first slot of Round 1 (2nd run overall: initial + 1st side)
@@ -236,6 +238,7 @@ class DiagnosticExplorationTests(unittest.TestCase):
                         run_id=out.name,
                         request_id=i,
                         case_id=case,
+                        input_prefix_sha256=case,
                         started_at_utc=stamp(1000 + i * 0.5),
                         output_text="<think>unfinished..." if truncated else "1,2,3",
                         finish_reason="length" if truncated else "stop",
@@ -267,7 +270,7 @@ class DiagnosticExplorationTests(unittest.TestCase):
                     }
                 }
                 write_json(out / "analysis.json", dict(
-                    diagnosis={},
+                    diagnosis=repeated_waits() if cfg["concurrency"] > 1 else {},
                     decision_record=dec_rec,
                     kv_monitoring=evaluate_monitoring(manifest, samples, [], [], []),
                     gpu_cache=dict(gpu_policy=cfg["gpu_policy"], evicted_blocks=8),
@@ -284,7 +287,7 @@ class DiagnosticExplorationTests(unittest.TestCase):
                 policy="gpu_only",
                 gpu_policy="gpu_lru",
             )
-            with patch("tools.kv_capacity._longest", return_value=(64, "c0")):
+            with patch("tools.kv_capacity._longest", return_value=((64, "c0"), [])):
                 hist_path = optimize(
                     base, root, runner=runner,
                     strategy="adaptive_multi",

@@ -7,6 +7,7 @@ from pathlib import Path
 from app.integrations import read_batches
 from app.timeline import calibrate, epoch as timeline_epoch, records, stamp
 from policy.monitoring import epoch, number
+from tools.benchmark import percentile
 
 
 def correlate(out, manifest, monitoring, *, requests=None, samples=None, transfers=None, preloaded_invalid=0):
@@ -31,7 +32,8 @@ def correlate(out, manifest, monitoring, *, requests=None, samples=None, transfe
         return result
 
     bins = defaultdict(lambda: {"kernel": [], "cache": [], "requests": []})
-    target_windows = set()
+    request_times = {}
+    ttfts = {}
     thresholds = monitoring["profile"]["thresholds"]
     seen = set()
     invalid = int(preloaded_invalid or 0)
@@ -57,13 +59,23 @@ def correlate(out, manifest, monitoring, *, requests=None, samples=None, transfe
         if data.get("scope") != "target_threads":
             return
         seen.add("target_ebpf")
-        target_windows.add(index)
         duration = number(data.get("value"))
         limit_ms = kernel_limits.get(metric)
         if metric == "blocked" and (data.get("ret") == -110 or (duration is not None and duration >= 500_000_000)):
             return
         if limit_ms and duration is not None and duration >= limit_ms * 1_000_000:
+            # Managed probes stamp the end of the wait, which can cross a bin boundary.
+            since = max(start, seconds - duration / 1e9)
+            first = max(0, math.floor((since - start) / width))
+            matching = set()
+            for slot in range(first, index + 1):
+                for req in bins[slot]["requests"]:
+                    rid = req["request_id"]
+                    left, right = request_times[rid]
+                    if max(left, since) < min(right, seconds):
+                        matching.add(rid)
             bins[index]["kernel"].append({
+                "overlap_request_ids": sorted(matching, key=str),
                 "metric": metric, "value_ms": duration / 1_000_000, "threshold_ms": limit_ms,
                 "tid": data.get("tid"), "collector_id": data.get("collector_id"),
                 "batch_id": data.get("batch_id"), "dropped_events": data.get("dropped_events"),
@@ -91,10 +103,14 @@ def correlate(out, manifest, monitoring, *, requests=None, samples=None, transfe
             ttft = number(row.get("ttft_ms"))
             if ttft is None or ttft < 0:
                 continue
-            first_token = min(end, a + ttft / 1000)
+            first_token = min(end, b, a + ttft / 1000)
+            if row.get("first_content_at_utc"):
+                first_token = min(end, b, timeline_epoch(row["first_content_at_utc"]))
             if first_token < start:
                 continue
             seen.add("ttft")
+            request_times[row.get("request_id")] = (a, first_token)
+            ttfts[row.get("request_id")] = ttft
             index = max(0, math.floor((a - start) / width))
             last = math.floor((first_token - start) / width)
             for i in range(index, min(last + 1, max_bins)):
@@ -220,8 +236,9 @@ def correlate(out, manifest, monitoring, *, requests=None, samples=None, transfe
 
     result["invalid_records"] = invalid
     result["missing"] = sorted({"target_ebpf", "kv", "ttft"} - seen)
-    result["aligned_windows"] = sum(1 for i in target_windows
-                                    if bins[i]["cache"] and bins[i]["requests"])
+    cutoff = percentile(list(ttfts.values()), 95)
+    result["slow_ttft_ms"] = cutoff
+    result["aligned_windows"] = 0
     categories = set()
     for index, evidence in sorted(bins.items()):
         if not evidence["kernel"] or not evidence["cache"]:
@@ -229,7 +246,10 @@ def correlate(out, manifest, monitoring, *, requests=None, samples=None, transfe
         high_kv = any(x["value"] is not None and x["value"] >= (
             thresholds["gpu_pressure_ratio"] if x["metric"] == "kv_usage_ratio" else thresholds["reload_ms_p95_high"]
         ) for x in evidence["cache"])
-        k_metrics = {x["metric"] for x in evidence["kernel"]}
+        matched = {rid for event in evidence["kernel"] for rid in event["overlap_request_ids"]}
+        result["aligned_windows"] += bool(matched)
+        linked = [event for event in evidence["kernel"] if event["overlap_request_ids"]]
+        k_metrics = {x["metric"] for x in linked or evidence["kernel"]}
         if k_metrics & {"direct_reclaim", "compaction"}:
             category = "memory_reclaim"
             next_action = "reduce_cpu_kv_blocks_or_disable_offload"
@@ -239,13 +259,23 @@ def correlate(out, manifest, monitoring, *, requests=None, samples=None, transfe
         else:
             category = "sync_contention"
             next_action = "compare_concurrency_with_fixed_cache"
+        relevant = ({"direct_reclaim", "compaction"} if category == "memory_reclaim" else
+                    {"wakeup_to_run_latency", "runnable_wait"} if category == "scheduling_contention" else {"blocked"})
+        slow = {rid for event in linked if event["metric"] in relevant and not event["dropped_events"]
+                for rid in event["overlap_request_ids"] if rid is not None
+                and ttfts[rid] >= cutoff}
         categories.add(category)
+        # Keep unrelated waits out of a three-layer finding even in a mixed bin.
+        evidence = dict(evidence, kernel=linked or evidence["kernel"], requests=[
+            {"request_id": rid, "ttft_ms": ttfts[rid]}
+            for rid in sorted(matched, key=str)])
         result["findings"].append({
             "category": category,
-            "coverage": "full_three_layer" if evidence["requests"] else "kernel_cache_only",
+            "coverage": "full_three_layer" if matched else "kernel_cache_only",
+            "slow_overlap_request_ids": sorted(slow, key=str),
             "hypothesis": "kernel_stall_with_kv_pressure_or_reload" if high_kv else "kernel_stall_with_kv_observation",
             "window_start_utc": stamp(start + index * width), "window_end_utc": stamp(min(end, start + (index + 1) * width)),
-            "evidence": evidence, "next_action": next_action,
+            "evidence": evidence, "next_action": next_action if slow else "observe",
         })
     result["categories"] = sorted(categories)
     if result["findings"]:

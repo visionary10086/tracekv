@@ -108,6 +108,7 @@ li { margin:var(--s2) 0; }
     <div class="topbar-title-group">
       <div class="topbar-eyebrow"><span>TraceKV<span class="brand-sub"> · KV 自优化实验平台</span></span><span class="pill pill-info">历史实测 · 离线复盘</span></div>
       <h1>自优化实验回放</h1>
+      <div class="section-sub">历史规则仅核对短输出一致性。本例最多生成 4 token，无法据此判定回答完整或通过现行验收。</div>
       <div class="section-sub">Qwen3-8B-AWQ · 并发 1 · 每次 100 请求 · <span style="white-space:nowrap">最多生成 4 token</span></div>
     </div>
     <div class="topbar-actions">
@@ -149,7 +150,7 @@ li { margin:var(--s2) 0; }
   <details class="glass-collapse">
     <summary><span>实验来源与判定规则</span><span class="pill">6 次运行 · 600 个请求</span></summary>
     <div class="collapse-body">2026-12-14
-<ul><li>按当前自优化规则复盘独立历史实验。相邻两次运行配成一组，执行顺序为 CPU 先、GPU 先、CPU 先。回放不启动推理，也不会修改线上配置。</li>
+<ul><li>按当时的规则复盘历史实验。重访按旧版用例编号统计。当前版本使用输入前缀指纹。回放不启动推理，也不会修改线上配置。</li>
 <li>vLLM 0.11.2 · kv-reuse-pressure.jsonl · 上下文 512 · GPU 33 块 · CPU 0 或 72 块。选型取第一组各自正式测量末尾最多 60 秒的连续窗口，图表使用每次完整测量。</li>
 <li>首 token 延迟改善率 =（基线 − 候选）/ 基线。吞吐量增幅方向相反。核对实验身份、成功数、输出摘要、主机内存等条件后，至少三组首 token P95 改善率均须严格超过 5%。只验证此次短输出。</li>
 <li id="later"></li></ul><ol id="ids"></ol>
@@ -174,7 +175,7 @@ const steps=[
  "第一组实测中，加入 CPU 后总命中率达到 "+pct(cpu.total_hit_ratio)+"，但回载 P95 也达到 "+cpu.reload_ms_p95.toFixed(1)+" ms。命中率提高能否换来更低延迟？"],
  ["03   /   一致性与性能","吞吐增加，首 token 却变慢","每组使用相同模型与工作负载。三组短输出摘要均一致。切换图表可以看到，单位时间内成功的请求更多，但等到首个 token 的时间更长。",
  [["成功请求","600 / 600"],["短输出一致",matched+" / 300"],["吞吐提升",pairs.filter(p=>p.b[3]>p.a[3]).length+" / 3 组"]],
- "右侧百分比按组计算改善率，正值表示更优。吞吐量和端到端耗时用于解释差异，采纳取决于首 token P95。"],
+ "右侧百分比按组计算改善率，正值表示更优。历史规则主要看首 token P95。现行规则还检查回答完整性、端到端耗时和吞吐量。"],
  ["04   /   评估结论","回退，保留 GPU LRU","三组首 token P95 全部变慢。即使输出一致、吞吐量提高，候选策略仍未达到本次延迟目标。",
  [["采纳条件","每组 > 5%"],["达标组数",passed+" / 3"],["最差改善率",signed(Math.min(...pairs.map(p=>p.gain)))]],
  "本轮未采纳 CPU LRU。结论仅适用于这组负载和短输出设置，其他场景需要重新测量。"]

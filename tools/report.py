@@ -8,6 +8,7 @@ import tempfile
 from urllib.parse import quote
 
 from policy.monitoring import report_lines
+from policy.acceptance import GUARD_REASONS
 from app.decisions import render_decision_markdown
 from tools.results import history_path, results_root
 
@@ -147,7 +148,8 @@ def optimization_report(folder, state):
             f"- 探索均衡门槛：TTFT P95 降低 ≥ {state.get('minimum_ttft_gain_pct', 5)}% 且吞吐下降 ≤ {state.get('minimum_ttft_gain_pct', 5)}%，或吞吐提升 ≥ {state.get('minimum_ttft_gain_pct', 5)}% 且 TTFT P95 增加 ≤ {state.get('minimum_ttft_gain_pct', 5)}%（边界值计入）。",
         ]
     else:
-        lines.append(f"- 接受门槛为每组成对实验首 token P95 改善超过 {state.get('minimum_ttft_gain_pct', '—')}%。")
+        lines.append(f"- 每组首段等待 P95 改善须超过 {state.get('minimum_ttft_gain_pct', '—')}%。"
+                     "同并发、回答完整一致且通过已提供的标准答案校验，端到端 P95、请求和输出吞吐均不得恶化超过 5%。")
     if (state.get("options") or {}).get("live"):
         lines += ["- 热切换模式共用已预热的缓存，前一窗口可能影响下一窗口。结果仅适用于本次连续负载。"]
     diagnostics = [d for d in (state.get("diagnostics") or []) if isinstance(d, dict)]
@@ -194,6 +196,8 @@ def optimization_report(folder, state):
             if gains else ""
         )
         lines += ["", f"## 第 {step.get('round', '—')} 轮", "", f"- 建议来源 {step.get('source_run_id', '—')}"]
+        if step.get("reason") in GUARD_REASONS:
+            lines.append("- " + GUARD_REASONS[step["reason"]])
         if step.get("diagnostic_probe_run_id"):
             lines.append(f"- 压力探测辅助选型 {step['diagnostic_probe_run_id']}（仅用于选候选，对照仍回到原负载验证）")
         if selection:
@@ -214,8 +218,8 @@ def optimization_report(folder, state):
         if step.get("sample_limitation"):
             lines.append(f"- 样本限制：{step['sample_limitation']}")
         lines += [
-            "| 重复 | 角色 | run_id | 并发 | GPU 算法 | 命中块次 | 淘汰块次 | TTFT P95 ms | 输出吞吐 token/s | 请求吞吐 req/s | 与同组基线输出一致 | SLO 达标吞吐 req/s | 可用主机内存最低 MB |",
-            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+            "| 重复 | 角色 | run_id | 并发 | GPU 算法 | 命中块次 | 淘汰块次 | TTFT P95 ms | E2E P95 ms | 输出吞吐 token/s | 请求吞吐 req/s | 与同组基线输出一致 | SLO 达标吞吐 req/s | 可用主机内存最低 MB |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
         for pair in step.get("pairs") or []:
             if not isinstance(pair, dict):
                 continue
@@ -242,7 +246,7 @@ def optimization_report(folder, state):
                              f"{(run.get('config') or {}).get('concurrency', 1)} | "
                              f"{(run.get('config') or {}).get('gpu_policy', 'gpu_lru')} | "
                              f"{gpu.get('prefix_block_hits', '—')} | {gpu.get('evicted_blocks', '—')} | {p95_fmt} | "
-                             f"{tok_fmt} | {req_fmt} | {match} | "
+                             f"{metrics.get('client_e2e_ms_p95', '—')} | {tok_fmt} | {req_fmt} | {match} | "
                              f"{goodput} | {run.get('host_available_mb_min', '—')} |")
         if isinstance(step.get("applied"), dict):
             ack = step["applied"]
@@ -333,6 +337,7 @@ def run_report(out, manifest, analysis):
     telemetry_sources = telemetry.get("sources") or {}
     assessment = analysis.get("recommendation_assessment")
     gpu = analysis.get("gpu_cache") or {}
+    outputs = summary.get("output_completeness") or {}
     lines = ["# TraceKV 实验报告", "", f"- run_id: {manifest.get('run_id', out.name)}",
              f"- 状态: {manifest.get('status', '未知')}", f"- 策略: {cfg.get('policy', '未知')}",
              ("- llama.cpp · GGUF 原生缓存，按每个并发槽的上下文长度分配，不应用 vLLM 块预算或淘汰算法。"
@@ -340,6 +345,9 @@ def run_report(out, manifest, analysis):
               f"- GPU 淘汰算法 {cfg.get('gpu_policy', 'gpu_lru')}，引擎 PID {gpu.get('pid', '未记录')}"),
              f"- 正式测量窗口内 GPU 前缀命中 {gpu.get('prefix_block_hits', '—')} 块次，"
              f"分配 {gpu.get('allocated_blocks', '—')} 块次，淘汰 {gpu.get('evicted_blocks', '—')} 块次",
+             f"- 调度器记录的在用 KV 峰值 {gpu.get('peak_active_blocks') or '—'} 块。定时采样可能漏过短峰值。",
+             f"- 截断 {outputs.get('truncated', '—')} 条，标准答案校验 {outputs.get('checked', '—')} 条，"
+             f"不匹配 {outputs.get('incorrect', '—')} 条。未提供标准答案的请求仅检查完整性与一致性。",
              "- 缓存准备 " + ("常驻服务共享缓存，按窗口预热。" if manifest.get("live_policy") else "新服务启动后执行固定工作负载预热。"),
              f"- 成功/已记录请求: {summary.get('successful_requests', '—')}/{summary.get('requests', '—')}",
              f"- 计划请求数: {cfg.get('requests', '—')}",
@@ -353,6 +361,23 @@ def run_report(out, manifest, analysis):
              f"- 错误: {manifest.get('error') or '无'}",
              "- 短负载结果仅用于链路验收；小样本分位数不能作为性能收益结论。", "", "## 数据与限制", ""]
     lines += ["- " + str(item) for item in limits]
+    queue = [row for row in analysis.get("stage_histograms") or []
+             if row.get("name") == "request_queue_time_seconds" and row.get("count")]
+    for row in queue:
+        lower, upper = row.get("p95_lower_bound_ms"), row.get("p95_upper_bound_ms")
+        lines.append(f"- 排队耗时 P95 下界 {_fmt_ms(lower, 3)}，上界 {_fmt_ms(upper, 3)}。"
+                     "按直方图和耗时总和约束，缺失的界限显示为 —。")
+    if summary.get("by_prompt_tokens"):
+        lines += ["", "## 按输入长度拆分成功请求", "",
+                  "| 输入 token | 条数 | 首段等待总和 ms | 首段等待 P95 ms | 首段之后 P95 ms | 输出 token 中位数 |",
+                  "| --- | ---: | ---: | ---: | ---: | ---: |"]
+        for label, group in sorted(summary["by_prompt_tokens"].items()):
+            values = [group.get(k) for k in ("requests", "ttft_ms_sum", "ttft_ms_p95",
+                                              "after_first_ms_p95", "output_tokens_p50")]
+            lines.append(f"| {label} | " + " | ".join(
+                str(round(v, 2)) if _is_finite_number(v) else "—" for v in values) + " |")
+        lines += ["", "首段之后按每条请求的 E2E 减 TTFT 统计，包含传输和收尾。"
+                  "首段更早到达不能单独证明逐 token 生成加速。样本不足 100 条的分组仅供排查。"]
     sched = (manifest.get("sources") or {}).get("sched") or {}
     if cfg.get("trace_profile") == "ebpf" and sched:
         quality = sched.get("quality") or {}

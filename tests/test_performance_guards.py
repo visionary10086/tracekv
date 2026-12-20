@@ -150,7 +150,7 @@ class PerformanceGuards(unittest.TestCase):
         cfg = dict(model_path=str(self.run),requests=100,concurrency=4,max_num_seqs=4,
                    gpu_kv_blocks=129,max_model_len=2048,max_tokens=512)
         with patch.object(self.jobs, "models", return_value=[str(self.run)]), patch(
-                "tools.kv_capacity._longest", return_value=(353, "revisit")) as longest:
+                "tools.kv_capacity._longest", return_value=((353, "revisit"), [])) as longest:
             reply = self.client.post("/api/v1/kv-capacity", json=cfg)
             self.assertEqual(reply.status_code, 200, reply.text)
             self.assertEqual(reply.json()["estimated_blocks"], 221)

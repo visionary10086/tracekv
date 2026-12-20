@@ -45,6 +45,7 @@ class DiagnosticWorkloadTests(unittest.TestCase):
             case = ("hot" if i % 2 == 0 else f"c-{i}") if reuse else f"unique-{i}"
             append_json(out / "requests.jsonl", dict(
                 run_id=out.name, request_id=i, case_id=case,
+                input_prefix_sha256=case,
                 started_at_utc=stamp(1000 + i * 0.5),
                 output_text="ok", finish_reason="stop", success=True,
             ))
