@@ -35,6 +35,25 @@ def pairs():
 
 
 class GuardTests(unittest.TestCase):
+    def test_balanced_throughput_counted_once_and_slo_stays_binding(self):
+        trials = pairs()
+        for p in trials:
+            p["candidate"]["request_summary"].update(client_ttft_ms_p95=102,
+                successful_requests_per_second=12, successful_output_tokens_per_second=120)
+        self.assertEqual(evaluate_pairs(trials, 5, balanced=True)[0], "accept")
+        self.assertEqual(evaluate_pairs(trials, 6, balanced=True)[0], "rollback")
+        trials[0]["baseline"]["request_summary"]["slo"] = dict(configured=True)
+        self.assertEqual(evaluate_pairs(trials, 5, balanced=True)[1], "candidate_failed_slo")
+
+    def test_balanced_requires_most_scores_positive(self):
+        trials = pairs()
+        trials.extend(deepcopy(trials[:2]))
+        for p in trials[:2]:
+            p["candidate"]["request_summary"]["client_ttft_ms_p95"] = 110
+        self.assertEqual(evaluate_pairs(trials, 5, balanced=True)[1], "composite_unstable")
+        trials[0]["candidate"]["request_summary"].pop("client_e2e_ms_p95")
+        self.assertEqual(evaluate_pairs(trials, 5, balanced=True)[1], "performance_evidence_missing")
+
     def test_group_latency_uses_per_request_tail(self):
         grouped = prompt_groups([dict(prompt_tokens=164, ttft_ms=10, e2e_ms=100),
                                  dict(prompt_tokens=164, ttft_ms=50, e2e_ms=60),

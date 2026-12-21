@@ -56,15 +56,22 @@ Gemma 4 E4B GGUF 使用本地 llama.cpp b12359。若安装位置不同，将 `TR
 
 ### Qwen3-8B-AWQ 在 8 GB 显卡上的自动对照
 
-把 [Qwen3-8B-AWQ](https://huggingface.co/Qwen/Qwen3-8B-AWQ/tree/4da05a8edb55c6046cce958586c33b61da07bb79) 的完整目录放在 `/opt/tracekv/models/Qwen3-8B-AWQ`。工作台选择该模型，点击「加载 Qwen3 8GB 自动优化预设」，再启动对照。预设使用单并发、512 上下文、每次 100 个正式请求、每个请求最多 64 个生成 token。命令行示例中的 `configs/qwen3-8b-awq.json` 单独使用 4 token 上限和压力负载。它不衡量长回答质量。原有主页预设需主动保存才会更改。
+把 [Qwen3-8B-AWQ](https://huggingface.co/Qwen/Qwen3-8B-AWQ/tree/4da05a8edb55c6046cce958586c33b61da07bb79) 的完整目录放在 `/opt/tracekv/models/Qwen3-8B-AWQ`。工作台选择该模型，点击「加载 Qwen3 8GB 自动优化预设」，再启动对照。预设使用单并发、512 上下文、每次 100 个正式请求、关闭思考、最多生成 64 token。命令行示例和热切换配置也使用 64 token，负载为 `kv-reuse-pressure.jsonl`。原有主页预设需主动保存才会更改。
 
-预设从 GPU-LRU 开始。选择「按监测结果选择 GPU / CPU 算法」后，控制器每轮使用当前基线最近 60 秒的连续采样，与「试算推荐策略」使用同一套规则。候选列表限定可执行的范围。每轮做三组配对，最多启动 13 次模型。通过 CLI 复现实验可使用
+正式多策略任务从当前基线开始。控制器读取最近 60 秒的连续采样，优先选择监测推荐的策略。有效窗口没有推荐或候选不足时，从允许列表中补选，参考同配置、同实验身份的历史正式收益排序。窗口无效时先补采，仍无效就停止。内存余量、输出一致性、实验身份、策略生效和采集质量检查仍然有效。
+
+每轮默认最多试跑两个候选。每个候选与基线在原负载开头各跑 30 条。通过输出与性能保护检查后，首段 P95 改善最大的候选进入全新三组正式对照。短样本不计入正式评估。只有正式通过才更新任务里的最佳配置。快速探索仍只更新暂优配置。热切换保持原 CPU 块数。
+
+工作台默认最多 12 次子实验。首次基线占 1 次，正式三对预留 6 次。总次数为 7、9、11 时，分别允许额外试跑 0、1、2 个候选。重建、补采也消耗次数。预算不足时报告剩余次数和缺口。时间上限可能在运行中途终止实验，未完成的轮次不作为回退。CLI 可用 `--screen-candidates 0` 关闭主动试跑，`--max-runs` 与 `--max-seconds` 限制总次数和时间。
+
+非热切换任务的初始回答出现长度截断或思考未闭合时，控制器在可用的本地分词器与上下文容量允许范围内重建基线。必要时关闭 Qwen3 思考，按 32、64、128 等档位逐步增加生成上限。默认最多自动扩至 128，可用 `--auto-token-limit 0` 关闭。新基线和正式对照固定相同生成参数，原始失败记录保留。示例命令如下。
 
 ```bash
 /opt/tracekv/venv/bin/python -m tools.optimize --config configs/qwen3-8b-awq.json \
   --strategy adaptive_multi --window-seconds 60 --gpu-policies gpu_lru gpu_lfu gpu_clock gpu_slru \
   --policies cpu_lru cpu_fifo cpu_lfu cpu_clock cpu_sieve cpu_random cpu_lru2 \
-  --cpu-budgets 72 --max-rounds 2 --repetitions 3 --max-seconds 2400
+  --cpu-budgets 72 --max-rounds 2 --repetitions 3 --max-seconds 2400 \
+  --screen-candidates 2 --max-runs 12 --auto-token-limit 128
 ```
 
 单 GPU 下，这个模型的 FP16 KV 每块占 2.25 MiB，33 块包含一个保留块，可容纳 512 个 token。启动器显式设置 KV 字节数，另需为权重和运行时留出显存。其他模型沿用原启动参数。工作区有未提交改动、同一请求的输出不一致或样本不够时，优化器不会采纳候选。只想验证 CPU 热切换时可用 `configs/qwen3-8b-awq-live.json` 配合 `--strategy adaptive_multi --live`。

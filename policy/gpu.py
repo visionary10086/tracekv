@@ -127,6 +127,7 @@ class SegmentedLRU:
 
 
 INDEXES = {"gpu_lfu": LFU, "gpu_clock": Clock, "gpu_slru": SegmentedLRU}
+MISS_LIMIT = 4
 
 
 class GPUFreeQueue:
@@ -141,11 +142,27 @@ class GPUFreeQueue:
         self.reset()
 
     def reset(self):
+        self.reuse_observed = False
+        self.zero_hit_streak = 0
         self.index = None if self.policy == "gpu_lru" else INDEXES[self.policy](self.capacity)
         self.empty = OrderedDict()
         self.cached = {}
         if self.index:
             self._track(self.native.get_all_free_blocks())
+
+    def request_finished(self, cached_tokens):
+        """Forget stale priorities only at an idle boundary, never invalidate KV."""
+        if self.policy not in ("gpu_lfu", "gpu_slru") or cached_tokens < 0:
+            return False
+        if cached_tokens:
+            self.reuse_observed = True
+            self.zero_hit_streak = 0
+        elif self.reuse_observed:
+            self.zero_hit_streak += 1
+            if self.zero_hit_streak >= MISS_LIMIT and self.num_free_blocks == self.capacity:
+                self.reset()
+                return True
+        return False
 
     @property
     def num_free_blocks(self):

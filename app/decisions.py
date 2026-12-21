@@ -1561,6 +1561,8 @@ def build_optimization_report_view(
         "user_cancelled": "用户已取消", "user_paused": "用户已暂停", "server_shutdown": "服务已停止",
         "time_budget_reached": "已达到时间上限", "round_budget_reached": "已达到轮次上限",
         "experiment_budget_reached": "已达到实验次数上限",
+        "screen_no_eligible_candidate": "没有候选同时通过初筛收益和安全检查，未进入正式对照",
+        "ACTIVE_SEARCH": "在允许范围中主动探索尚未验证的策略",
         "insufficient_window_evidence": "当前窗口没有足够的连续监测数据",
         "candidate_already_tested": "候选已测试", "candidates_exhausted": "可用候选已测试完毕",
         "no_supported_candidate": "当前约束下没有可用候选",
@@ -1596,6 +1598,11 @@ def build_optimization_report_view(
         "key_metrics_unavailable": "缺少有效的 TTFT 或吞吐指标",
     }
     reasons.update(GUARD_REASONS)
+    if state.get("scoring") == "balanced_v1":
+        reasons.update(screen_no_gain="试跑综合得分未超过零，保留基线",
+                       composite_below_threshold="综合得分中位数未超过门槛",
+                       composite_unstable="综合得分为正的对照不足三分之二",
+                       composite_passed="综合得分中位数和正收益组数均达标")
     stop_text = reasons.get(stop, stop)
     display_rounds = [dict(r, reason_label=reasons.get(r.get("reason"), r.get("reason")),
                            candidate_label=reasons.get(r.get("candidate_reason"), r.get("candidate_reason")))
@@ -1692,11 +1699,16 @@ def build_optimization_report_view(
                 and not pairs_incomplete
                 and (last_round.get("paired_ttft_p95_gain_pct") is not None or state.get("schema_version") == 1)
             )
+        pending_screen = bool(state.get("screens") and state["screens"][-1]["round"] > current_round)
         if opt_status_str != "completed" or (last_round and not last_round_evaluated):
             status_label = {"cancelled": "已取消", "failed": "执行失败", "paused": "已暂停",
                             "interrupted": "已中断"}.get(opt_status_str, stop_text or "未完成")
             stage = "未执行对照" if not last_round else ("任务停止" if last_round_evaluated else "对照未完成")
             eval_st, dec_code, dec_label = "warning", "run_incomplete", f"{stage} · {status_label}"
+        elif stop in ("screen_no_gain", "screen_no_eligible_candidate"):
+            eval_st, dec_code, dec_label = "insufficient_data", "insufficient_data", stop_text
+        elif pending_screen or (runs and not last_round and stop in ("experiment_budget_reached", "time_budget_reached")):
+            eval_st, dec_code, dec_label = "warning", "run_incomplete", stop_text or "未完成正式对照"
         elif not last_round:
             eval_st, dec_code, dec_label = "insufficient_data", "insufficient_data", "未执行对照"
         elif (last_round or {}).get("reason") == "output_mismatch":
@@ -1725,6 +1737,8 @@ def build_optimization_report_view(
             dec_label = "保留当前基线"
 
         guard = GUARD_REASONS.get(last_round.get("reason") if last_round else stop)
+        if state.get("scoring") == "balanced_v1" and stop in ("screen_no_gain", "screen_no_eligible_candidate"):
+            guard = stop_text
         if guard and opt_status_str == "completed" and dec_code != "run_incomplete":
             dec_label = guard
         sel_note = None
@@ -1812,7 +1826,6 @@ def build_optimization_report_view(
         if isinstance(initial_summary, dict):
             current_metrics = _mean_summary([initial_summary])
 
-    display_metrics = current_metrics or baseline_metrics or {}
     provisional_cfg = state.get("exploration_config") or state.get("provisional_config")
     is_exploration = bool(
         state.get("quick_explore") or state.get("exploration")
@@ -1820,8 +1833,33 @@ def build_optimization_report_view(
         or (state.get("options") or {}).get("exploration")
     )
     shown_cfg = provisional_cfg if (is_exploration and isinstance(provisional_cfg, dict)) else best_cfg
+    # Metrics on the task header must come from the configuration shown there.
+    retained = []
+    for step in reversed(rounds):
+        if step.get("evaluated") is False or step.get("outcome") not in ("accept", "provisional_accept"):
+            continue
+        cfg = step.get("candidate_config") or {}
+        if cfg and all(shown_cfg.get(k) == v for k, v in cfg.items()):
+            retained = [p["candidate"] for p in step.get("pairs", []) if p.get("candidate")]
+            if retained:
+                break
+    initial = state.get("initial") or {}
+    if not retained and initial.get("config") == shown_cfg and initial.get("request_summary"):
+        retained = [initial]
+    display_metrics = _mean_summary([r.get("request_summary") for r in retained])
+    if not retained and not last_round and not initial:
+        display_metrics = current_metrics or {}
+    screens = [dict(round=g["round"], selected_run_id=g.get("selected_run_id"), plan=g.get("plan"),
+                    trials=[dict(config=t["config"], gain_pct=t.get("gain_pct"), score_pct=t.get("score_pct"),
+                                 phase_gains=t.get("phase_gains"), reason_label=reasons.get(t.get("screening_reason")),
+                                 reason=t.get("screening_reason"), source=t.get("reason"),
+                                 run_id=(t.get("candidate") or {}).get("run_id"))
+                            for t in g["trials"]]) for g in state.get("screens", [])]
     return {
         "kind": "optimization",
+        "screens": screens,
+        "retained_run_ids": [r["run_id"] for r in retained if r.get("run_id")],
+        "run_budget": {"used": len(runs), "limit": (state.get("options") or {}).get("max_runs")},
         "id": task_id,
         "progress_pct": progress["pct"],
         "progress": progress,
@@ -1846,7 +1884,8 @@ def build_optimization_report_view(
         },
         "round_progress": {
             "current_round": current_round,
-            "minimum_ttft_gain_pct": threshold,
+            "minimum_ttft_gain_pct": None if state.get("scoring") else threshold,
+            "minimum_score_pct": state.get("minimum_score_pct"),
             "stop_label": stop_text,
             "max_rounds": max_rounds,
             "completed_runs": len([r for r in runs if r.get("status") == "completed"]),
@@ -1921,6 +1960,8 @@ def _trend_role(task, member, steps):
     role = member.get("role")
     n = member.get("round")
     info = {"id": task, "role": role, "round": n, "repeat": member.get("repeat")}
+    if role in ("screen_candidate", "screen_baseline"):
+        return dict(info, label="试跑候选" if role == "screen_candidate" else "试跑基线", code="insufficient_data")
     labels = {"initial": "初始基线", "initial_rebuilt": "重建基线",
               "diagnostic_pressure": "压力诊断", "baseline": "基线对照"}
     if role in ("initial", "initial_rebuilt", "diagnostic_pressure", "baseline"):
@@ -1929,6 +1970,8 @@ def _trend_role(task, member, steps):
         return None
     step = steps.get(n, {})
     outcome = step.get("outcome")
+    if outcome == "incomplete" or (outcome == "rollback" and step.get("evaluated") is False):
+        return dict(info, label="对照未完成", code="insufficient_data")
     # A finished child can precede the controller's next checkpoint.
     labels = {"running": ("候选验证中", "running"), "paused": ("验证暂停", "insufficient_data"),
               "provisional_accept": ("探索通过，待复验", "insufficient_data"),
@@ -2178,6 +2221,9 @@ def build_recent_trend(
 
 def _default_optimization_options() -> dict[str, Any]:
     return {
+        "max_runs": 12,
+        "screen_candidates": 2,
+        "auto_token_limit": 128,
         "max_rounds": 3,
         "repetitions": 3,
         "budgets": [72, 96],

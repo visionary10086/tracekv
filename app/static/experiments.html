@@ -185,6 +185,7 @@
                 <label class="field-group">
                   <span class="field-label">预热请求数 <code>warmup</code></span>
                   <input id="warmup" class="glass-input num" type="number" value="1" min="0" max="100">
+                  <span class="field-help">独立启动的 vLLM 实验隔离预热前缀，常驻模式共享缓存</span>
                 </label>
                 <label class="field-group">
                   <span class="field-label">随机种子 <code>seed</code></span>
@@ -299,6 +300,25 @@
               <label class="field-group">
                 <span class="field-label">闭环最大轮次 (max_rounds)</span>
                 <input id="opt-max-rounds" class="glass-input num" type="number" value="3" min="1" max="10">
+              </label>
+              <label class="field-group">
+                <span class="field-label">子实验总次数上限</span>
+                <input id="opt-max-runs" class="glass-input num" type="number" value="12" min="1" max="1000">
+                <span class="field-help">含基线、重建、试跑和正式对照</span>
+              </label>
+              <label class="field-group">
+                <span class="field-label">任务总时限（秒）</span>
+                <input id="opt-max-seconds" class="glass-input num" type="number" min="1" placeholder="留空不限时">
+              </label>
+              <label class="field-group">
+                <span class="field-label">每轮试跑候选数</span>
+                <input id="opt-screen" class="glass-input num" type="number" value="2" min="0" max="4">
+                <span class="field-help">正式多策略模式下默认试跑前 30 条，检测到热点迁移时跑全程。填 0 仅按监测推荐</span>
+              </label>
+              <label class="field-group">
+                <span class="field-label">截断后最多扩至多少 token</span>
+                <input id="opt-token-limit" class="glass-input num" type="number" value="128" min="0" max="512">
+                <span class="field-help">受上下文容量限制，0 禁用自动重建</span>
               </label>
               <label class="field-group">
                 <span class="field-label">显著收益阈值 % (threshold)</span>

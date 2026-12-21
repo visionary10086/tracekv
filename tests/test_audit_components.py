@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from collector import managed, system
 from collector.ebpf.protocol import frame, status_frame
-from policy.gpu import install_queue, read_counters, COUNTERS
+from policy.gpu import GPUFreeQueue, install_queue, read_counters, COUNTERS
 from tools import live_cache, run_full_experiment
 
 
@@ -62,6 +62,33 @@ class Components(unittest.TestCase):
                 self.assertEqual(queue.popleft().block_id, 3 - victim)
                 with self.assertRaises(ValueError):
                     queue.popleft()
+
+    def test_priority_rebuild_requires_reuse_and_idle_queue(self):
+        for name in ("gpu_lru", "gpu_clock", "gpu_lfu", "gpu_slru"):
+            blocks = FreeList(SimpleNamespace(block_id=i, block_hash=i, ref_cnt=0, is_null=False)
+                              for i in range(4))
+            q = GPUFreeQueue(blocks, name, 4, lambda *args: None)
+            old = q.index
+            for _ in range(10):
+                self.assertFalse(q.request_finished(0))
+            q.request_finished(32)
+            for _ in range(3):
+                self.assertFalse(q.request_finished(0))
+            q.request_finished(16)
+            hot = blocks[-1]
+            q.remove(hot)
+            hot.ref_cnt = 1
+            q.record_hits([[hot]])
+            for _ in range(4):
+                self.assertFalse(q.request_finished(0))
+            self.assertIs(q.index, old)
+            hot.ref_cnt = 0
+            q.append(hot)
+            adaptive = name in ("gpu_lfu", "gpu_slru")
+            self.assertEqual(q.request_finished(0), adaptive)
+            self.assertEqual(q.index is not old, adaptive)
+            self.assertEqual((q.hits, q.allocations, q.evictions), (1, 0, 0))
+            self.assertEqual({b.block_hash for b in q.popleft_n(4)}, set(range(4)))
 
     def test_managed_status_and_v1_fallback(self):
         def connection(reply):

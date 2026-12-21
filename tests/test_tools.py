@@ -26,6 +26,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.last_salt = payload.get("cache_salt")
         mode = payload["messages"][-1]["content"]
         if mode == "http_error":
             self.send_error(503, "Fixture unavailable")
@@ -68,6 +69,14 @@ class ToolsTests(unittest.TestCase):
     def run_request(self, mode="normal"):
         return benchmark.request_one(self.url, "fixture-model",
             {"id": mode, "messages": [{"role": "user", "content": mode}]}, 0, 64, 3)
+
+    def test_cache_salt_is_per_request(self):
+        benchmark.request_one(self.url, "fixture-model",
+            {"id":"x", "messages":[{"role":"user","content":"test"}]}, 0, 64, 3,
+            cache_salt="tracekv-warmup-0")
+        self.assertEqual(self.server.last_salt, "tracekv-warmup-0")
+        self.run_request()
+        self.assertIsNone(self.server.last_salt)
 
     def test_stream_unicode_and_usage_not_chunk_count(self):
         r = self.run_request()

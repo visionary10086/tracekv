@@ -43,7 +43,8 @@ def get_resource(url, timeout):
         return response.read()
 
 
-def request_one(base_url, model, item, index, max_tokens, timeout, seed=0, *, disable_thinking=False):
+def request_one(base_url, model, item, index, max_tokens, timeout, seed=0, *, disable_thinking=False,
+                cache_salt=None):
     start = time.perf_counter()
     wall_start = time.time()
     def stamp():
@@ -60,6 +61,8 @@ def request_one(base_url, model, item, index, max_tokens, timeout, seed=0, *, di
                "stream_options": {"include_usage": True}}
     if disable_thinking:
         payload["chat_template_kwargs"] = {"enable_thinking": False}
+    if cache_salt:
+        payload["cache_salt"] = cache_salt
     request = urllib.request.Request(base_url + "/v1/chat/completions",
                                      data=json.dumps(payload).encode("utf-8"),
                                      headers=headers())

@@ -1795,6 +1795,20 @@
           "title": "Explore Candidates",
           "type": "boolean"
         },
+        "screen_candidates": {
+          "default": 2,
+          "maximum": 4,
+          "minimum": 0,
+          "title": "Screen Candidates",
+          "type": "integer"
+        },
+        "auto_token_limit": {
+          "default": 128,
+          "maximum": 512,
+          "minimum": 0,
+          "title": "Auto Token Limit",
+          "type": "integer"
+        },
         "quick_explore": {
           "default": false,
           "title": "Quick Explore",

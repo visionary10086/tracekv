@@ -1,6 +1,7 @@
 """In-process extension points. Only the scheduler owns experiment execution."""
 from dataclasses import dataclass
 import math
+from statistics import median
 from typing import Callable
 
 from contracts.cache import CPU_POLICIES, GPU_POLICIES
@@ -131,7 +132,23 @@ def _window_candidate(config, analysis, budgets):
     if config.get("policy") != "gpu_only" and (low or explicit_disable):
         ranked = [dict(id="gpu_only", code="HOST_MEMORY_LOW" if low else "MONITOR_GPU_ONLY",
                        reason="整轮主机内存触及下限，需对照关闭卸载。" if low else "监测规则指定对照关闭卸载。")]
+    elif (search.get("screen") and not live and not explicit_disable
+          and search.get("telemetry_confidence") != "degraded"
+          and (evidence.get("samples") or 0) >= 3
+          and "INSUFFICIENT_DATA" not in (advice.get("reason_codes") or [])):
+        # Extend the ranking only. All candidates still pass the normal checks below.
+        known = {i["id"] for i in ranked}
+        names = [*search.get("gpu_policies", []), *search.get("policies", [])]
+        history = search.get("previous_gains", {})
+        for name in sorted(names, key=lambda n: -history.get(n, 0)):
+            if name not in known:
+                ranked.append(dict(id=name, code="ACTIVE_SEARCH",
+                                   reason="在原负载上试验允许范围内尚未验证的策略。"))
     blocked = free is None or offload_floor is None or free < offload_floor
+    if search.get("screen"):
+        host = (evidence.get("metrics") or {}).get("host_available_mb_min") or {}
+        blocked |= ((host.get("observations") or 0) < 3 or host.get("value") is None
+                    or offload_floor is None or host["value"] < offload_floor)
     skipped = []
     ev_metrics = evidence.get("metrics") if isinstance(evidence.get("metrics"), dict) else {}
     selection = analysis["selection"] = {
@@ -273,7 +290,25 @@ def propose_multi(config, analysis, budgets):
     return None, "candidates_exhausted"
 
 
-def evaluate_pairs(pairs, threshold):
+def score_pair(pair):
+    """Equal weight for startup, completion and capacity. Count throughput once."""
+    a, b = (pair[k]["request_summary"] for k in ("baseline", "candidate"))
+    def change(key):
+        return 100 * (b[key] - a[key]) / a[key]
+    ttft = -change("client_ttft_ms_p95")
+    phases = pair.get("phase_gains") or []
+    if phases:
+        # A strong phase must not hide a weak phase in the TTFT component.
+        ttft = min(ttft, *phases)
+    end = -change("client_e2e_ms_p95")
+    tokens = change("successful_output_tokens_per_second")
+    requests = change("successful_requests_per_second")
+    capacity = (tokens + requests) / 2
+    return dict(ttft=ttft, e2e=end, tokens=tokens, requests=requests, throughput=capacity,
+                score=(ttft + end + capacity) / 3)
+
+
+def evaluate_pairs(pairs, threshold, *, balanced=False):
     gains = []
     if not pairs:
         return "inconclusive", "insufficient_paired_repeats", gains
@@ -315,11 +350,22 @@ def evaluate_pairs(pairs, threshold):
             if problem:
                 return "inconclusive", problem, gains
         gains.append((a - b) / a * 100)
-        problem = performance_problem(before, after)
+        problem = performance_problem(before, after, evidence_only=balanced)
         if problem:
             return ("inconclusive" if problem == "performance_evidence_missing" else "rollback"), problem, gains
     if len(gains) < 3:
         return "inconclusive", "insufficient_paired_repeats", gains
+    if balanced:
+        if any(p.get("phase_missing") for p in pairs):
+            return "inconclusive", "phase_evidence_missing", gains
+        scores = [score_pair(p)["score"] for p in pairs]
+        if not all(math.isfinite(v) for v in scores):
+            return "inconclusive", "performance_evidence_missing", gains
+        if median(scores) <= threshold + 1e-9:
+            return "rollback", "composite_below_threshold", gains
+        if sum(s > 1e-9 for s in scores) * 3 < len(scores) * 2:
+            return "rollback", "composite_unstable", gains
+        return "accept", "composite_passed", gains
     if min(gains) <= threshold:
         return "rollback", "paired_ttft_gain_below_threshold", gains
     return "accept", "paired_ttft_gain_above_threshold", gains

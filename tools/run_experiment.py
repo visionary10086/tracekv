@@ -645,7 +645,9 @@ def execute(out, cfg, live=None):
             if preflight["workload_sha256"] != manifest["workload_sha256"]:
                 raise ValueError("Workload changed after tokenizer preflight")
             prefixes = preflight["keys"]
-        manifest["cache_preparation"] = "fresh server, deterministic cyclic warmup; no per-request reset"
+        isolate_warmup = bool(cfg["warmup"] and not gguf and not live)
+        manifest["cache_preparation"] = ("fresh server, unique cache salt per warmup, unsalted measurement"
+                                         if isolate_warmup else "fresh server, cyclic warmup")
         manifest["python"] = sys.version
         manifest["kernel"] = platform.release()
         manifest["clock_anchor"] = {"wall_ns": time.time_ns(), "monotonic_ns": time.monotonic_ns()}
@@ -743,11 +745,12 @@ def execute(out, cfg, live=None):
                         eviction_policy=manifest["live_policy"]["algorithm"]))
         manifest["phase"] = "warmup"
         write_json(out / "manifest.json", manifest)
-        def send_request(i):
+        def send_request(i, *, warming=False):
             index = i % len(cases)
             case = cases[index]
             row = request_one(base, cfg["served_name"], case, i, cfg["max_tokens"],
-                              cfg["timeout"], seed=cfg["seed"], disable_thinking=cfg.get("disable_thinking", False))
+                              cfg["timeout"], seed=cfg["seed"], disable_thinking=cfg.get("disable_thinking", False),
+                              cache_salt=f"tracekv-warmup-{i}" if warming and isolate_warmup else None)
             if prefixes:
                 row["input_prefix_sha256"] = prefixes[index]
             if "expected_output" in case:
@@ -757,7 +760,7 @@ def execute(out, cfg, live=None):
         for i in range(cfg["warmup"]):
             if stop.is_set():
                 raise InterruptedError("Experiment cancelled")
-            result = send_request(i)
+            result = send_request(i, warming=True)
             append_json(out / "warmup.jsonl", dict(result, run_id=out.name))
             if not result["success"]:
                 raise RuntimeError("Warmup request failed; inspect warmup.jsonl")
@@ -802,6 +805,9 @@ def execute(out, cfg, live=None):
         if sampling_enabled:
             sample()  # counter baseline before the formal measurement
         gpu_start = None if gguf else read_counters(trace_dir)
+        if not gguf:
+            reorder_path = trace_dir / "gpu_reorders.jsonl"
+            reorder_offset = reorder_path.stat().st_size if reorder_path.exists() else 0
         if not gguf:
             reset_peak(trace_dir)
         with manifest_lock:
@@ -880,6 +886,10 @@ def execute(out, cfg, live=None):
         if not gguf:
             gpu_end = read_counters(trace_dir)
             manifest["gpu_cache"]["peak_active_blocks"] = read_peak(trace_dir)
+            if reorder_path.exists():
+                with reorder_path.open("rb") as f:
+                    f.seek(reorder_offset)
+                    manifest["gpu_cache"]["priority_rebuilds"] = [json.loads(line) for line in f]
             manifest["gpu_cache"].update({key: value - gpu_start[key] for key, value in gpu_end.items()})
         manifest["status"] = "completed" if all(r["success"] for r in records) else "failed"
         if manifest["status"] == "failed":

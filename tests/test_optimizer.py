@@ -58,6 +58,10 @@ class OptimizerTests(unittest.TestCase):
         self.assertIn(result["runs"][0]["run_id"] + "/report.html", report)
         self.assertEqual([r["outcome"] for r in result["rounds"]], ["accept", "rollback"])
         self.assertEqual(result["best_config"]["cpu_kv_blocks"], 72)
+        from app.decisions import build_optimization_report_view
+        view = build_optimization_report_view(self.root, result["optimization_id"])
+        self.assertEqual(view["basic"]["ttft_p95_ms"], 70)
+        self.assertEqual(view["retained_run_ids"], result["best_run_ids"])
         self.assertEqual(len(result["runs"]), 13)
         step = result["rounds"][1]
         self.assertIn(step["source_run_id"], [p["candidate"]["run_id"] for p in result["rounds"][0]["pairs"]])
@@ -99,6 +103,7 @@ class OptimizerTests(unittest.TestCase):
         self.assertEqual([(r["candidate_config"]["policy"], r["candidate_config"]["cpu_kv_blocks"])
                           for r in state["rounds"]], [("gpu_only", 0), ("cpu_sieve", 72)])
         self.assertEqual(state["rounds"][0]["outcome"], "rollback")
+        self.assertTrue(state["rounds"][0]["evaluated"])
         self.assertEqual(state["best_config"]["policy"], "cpu_lru")
         self.assertEqual(len(state["runs"]), 13)
 
@@ -111,14 +116,17 @@ class OptimizerTests(unittest.TestCase):
             optimize(self.config, self.root, runner=fail)
         state = read_json(next(self.root.glob(".optimizations/*/history.json")))
         self.assertEqual(state["status"], "failed")
-        self.assertEqual(state["rounds"][0]["outcome"], "rollback")
+        self.assertEqual(state["rounds"][0]["outcome"], "incomplete")
+        self.assertFalse(state["rounds"][0]["evaluated"])
         self.assertEqual(state["best_config"]["cpu_kv_blocks"], 0)
         self.assertTrue((self.root / state["runs"][-1]["run_id"] / "manifest.json").is_file())
 
     def test_small_experiment_does_not_promote_configuration(self):
         path = optimize(dict(self.config, requests=3), self.root, runner=self.fixture)
         state = read_json(path)
-        self.assertEqual(state["rounds"][0]["outcome"], "inconclusive")
+        self.assertEqual(state["rounds"], [])
+        self.assertEqual(state["stop_reason"], "insufficient_successful_requests")
+        self.assertEqual(len(state["runs"]), 1)
         self.assertEqual(state["best_config"]["policy"], "gpu_only")
 
     def test_pause_resume_keeps_completed_roles_and_blocks_concurrent_start(self):
@@ -345,17 +353,21 @@ class OptimizerTests(unittest.TestCase):
 
     def test_budget_interrupted_round_not_reported_as_regression(self):
         from app.decisions import build_optimization_report_view
-        # 1) Controller stops mid-round due to experiment_budget_reached and marks evaluated=False.
+        # Insufficient budget must not start a partial round.
         path = Controller(self.root, self.fixture).start(
             self.config, Options(max_rounds=2, repetitions=3, max_runs=2, budgets=[72])
         )
         history = read_json(path)
         self.assertEqual(history["status"], "completed")
         self.assertEqual(history["stop_reason"], "experiment_budget_reached")
-        self.assertIs(history["rounds"][-1]["evaluated"], False)
+        self.assertEqual(history["rounds"], [])
+        self.assertEqual(len(history["runs"]), 1)
+        self.assertEqual(history["unexecuted_actions"][0]["missing_runs"], 5)
         view = build_optimization_report_view(self.root, path.parent.name)
         self.assertEqual(view["basic"]["final_decision"]["decision"], "run_incomplete")
         self.assertEqual(view["loop_stages"]["evaluate"]["status"], "warning")
+        self.assertEqual([u["cpu_kv_blocks"] for u in history["unexecuted_actions"]
+                          if u["kind"] == "cpu_policy"], [72])
 
         # 2) Legacy/persisted history without `evaluated` key and experiment_budget_reached must not report regression.
         legacy_id = "opt-legacy-budget-stop"

@@ -76,9 +76,42 @@ function renderers(events = [], custom = {}) {
   };
   const app = fs.readFileSync(path.join(__dirname, "../app/static/app.js"), "utf8");
   vm.runInNewContext(app.replace("// ---------- Bootstrap ----------",
-    "globalThis.render = { state, drawReportChart, renderHomeDeltaStrip, refreshHomeTimeline, cacheLabel, fmtNum, fmtSignedPct, drawLineSeriesChart, drawEvents, drawTrendChart, enqueueLoopSteps, runMonitorTick, openRunDetailDrawer, isCacheableStatus, withButtonBusy };"), context);
+    "globalThis.render = { state, collectOptimizationOptions, renderTrials, drawReportChart, renderHomeDeltaStrip, refreshHomeTimeline, cacheLabel, fmtNum, fmtSignedPct, drawLineSeriesChart, drawEvents, drawTrendChart, enqueueLoopSteps, runMonitorTick, openRunDetailDrawer, isCacheableStatus, withButtonBusy };"), context);
   return { nodes, context, ...context.render };
 }
+
+test("workbench passes budget limits and preserves zero opt-outs", () => {
+  const r = renderers([], {nodes: {
+    "#opt-strategy": {value:"gpu_multi"}, "#opt-window": {value:"60"},
+    "#gpu-candidates": {value:"gpu_lru,gpu_lfu"}, "#opt-max-runs": {value:"9"},
+    "#opt-max-seconds": {value:"600"}, "#opt-screen": {value:"0"}, "#opt-token-limit": {value:"0"}
+  }});
+  const o = r.collectOptimizationOptions();
+  assert.equal(o.max_runs,9);
+  assert.equal(o.max_seconds,600);
+  assert.equal(o.screen_candidates,0);
+  assert.equal(o.auto_token_limit,0);
+  r.nodes["#opt-max-runs"].value = "1.5";
+  assert.throws(r.collectOptimizationOptions);
+});
+
+test("trial summary distinguishes screening, insufficient budget and retained policy", () => {
+  const r = renderers();
+  const body = {replaceChildren(...nodes) { this.text = nodes.map(n => n.textContent).join(" "); }};
+  const box = {dataset:{task:"t"},querySelector:sel=>sel===".collapse-body"?body:null};
+  r.renderTrials(box, {kind:"optimization",id:"t",basic:{status:"completed"},
+    best_config:{policy:"gpu_only",gpu_policy:"gpu_lru",cpu_kv_blocks:0},
+    run_budget:{used:3,limit:8}, screens:[{plan:{requests:100,split:50},
+       trials:[{config:{gpu_policy:"gpu_lfu"}, gain_pct:7,phase_gains:[9,6],reason:"eligible"}],round:1}],
+    unexecuted_actions:[{kind:"round_budget_shortfall",needed_runs:6,remaining_runs:5,missing_runs:1},
+                        {kind:"cpu_policy",policy:"cpu_lru",cpu_kv_blocks:72}]});
+  assert.match(body.text,/还差 1 次/);
+  assert.match(body.text,/正式保留 · GPU-LRU/);
+  assert.match(body.text,/试跑 · GPU-LFU/);
+  assert.match(body.text,/连续试跑 100 条/);
+  assert.match(body.text,/切换前 \/ 后/);
+  assert.match(body.text,/cpu_lru 72 块/);
+});
 
 test("report uses API metric names, with no gain for missing values", () => {
   const { nodes, drawReportChart } = renderers();

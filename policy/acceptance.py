@@ -5,6 +5,9 @@ from math import isfinite
 # A larger target improvement must never relax a regression limit.
 MAX_REGRESSION = 0.05
 GUARD_REASONS = {
+    "phase_ttft_regression": "热点切换前或切换后的首 Token 延迟 P95 恶化超过 5%，保留基线",
+    "phase_evidence_missing": "分阶段延迟缺失或输入顺序不一致，无法验证",
+    "screen_no_gain": "初筛首 Token 延迟 P95 没有改善，保留基线",
     "output_evidence_missing": "回答记录缺失或数量不符，无法采纳",
     "output_incomplete_or_truncated": "回答不完整、被截断或缺少正常停止证据，无法采纳",
     "incorrect_output": "回答未通过标准答案校验，无法采纳",
@@ -28,7 +31,7 @@ def output_problem(stats, expected):
     return None
 
 
-def performance_problem(before, after, *, fixed=False):
+def performance_problem(before, after, *, fixed=False, evidence_only=False):
     if (before.get("slo") or {}).get("configured"):
         slo = after.get("slo") or {}
         if not slo.get("configured") or slo.get("unknown", True) or slo.get("violation", True):
@@ -44,6 +47,8 @@ def performance_problem(before, after, *, fixed=False):
         a, b = before.get(key), after.get(key)
         if not all(type(v) in (int, float) and isfinite(v) and v > 0 for v in (a, b)):
             return "performance_evidence_missing"
+        if evidence_only:
+            continue
         if higher_is_better and b < a * (1 - MAX_REGRESSION):
             return reason
         if not higher_is_better and b > a * (1 + MAX_REGRESSION):

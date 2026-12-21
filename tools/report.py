@@ -141,12 +141,21 @@ def optimization_report(folder, state):
     lines = ["# TraceKV 自适应优化报告", "", f"- 任务 {state.get('optimization_id', '未知')}",
              f"- 状态 {state.get('status', '未知')}，停止原因 {state.get('stop_reason', '运行中')}",
              f"- 正式保留配置 {best.get('gpu_policy', 'gpu_lru')} / {best.get('policy', '未知')}，并发 {best.get('concurrency', 1)}，GPU 块 {best.get('gpu_kv_blocks', '—')}，CPU 块 {best.get('cpu_kv_blocks', '—')}"]
+    options = state.get("options") or {}
+    lines.append(f"- 已用 {len(state.get('runs') or [])} / {options.get('max_runs', '—')} 次运行，"
+                 f"实际完成 {sum(bool(r.get('evaluated')) for r in state.get('rounds', []))} 轮评估。")
+    if state.get("best_run_ids"):
+        lines.append("- 保留配置的正式运行 " + "、".join(state["best_run_ids"]))
     if is_exploration:
         p_cfg = provisional if isinstance(provisional, dict) else best
         lines += [
             f"- 快速探索暂优配置 {p_cfg.get('gpu_policy', 'gpu_lru')} / {p_cfg.get('policy', '未知')}，并发 {p_cfg.get('concurrency', 1)}，GPU 块 {p_cfg.get('gpu_kv_blocks', '—')}，CPU 块 {p_cfg.get('cpu_kv_blocks', '—')}（不修改正式最优配置，正式采纳需至少 3 对且每组 ≥ 100 条完整成功请求）",
             f"- 探索均衡门槛：TTFT P95 降低 ≥ {state.get('minimum_ttft_gain_pct', 5)}% 且吞吐下降 ≤ {state.get('minimum_ttft_gain_pct', 5)}%，或吞吐提升 ≥ {state.get('minimum_ttft_gain_pct', 5)}% 且 TTFT P95 增加 ≤ {state.get('minimum_ttft_gain_pct', 5)}%（边界值计入）。",
         ]
+    elif state.get("scoring") == "balanced_v1":
+        lines.append(f"- 首 Token P95、端到端 P95、吞吐等权，综合得分中位数须超过 {state['minimum_score_pct']}%，"
+                     "至少三分之二组得分为正。吞吐取 Token 和请求吞吐改善的均值，有分段时首 Token 取全程与两段中最差的改善率。"
+                     "回答完整性、输出一致性、已配置的服务目标与实验身份仍需通过校验。")
     else:
         lines.append(f"- 每组首段等待 P95 改善须超过 {state.get('minimum_ttft_gain_pct', '—')}%。"
                      "同并发、回答完整一致且通过已提供的标准答案校验，端到端 P95、请求和输出吞吐均不得恶化超过 5%。")
@@ -160,6 +169,26 @@ def optimization_report(folder, state):
             src = d.get("source_run_id", "—")
             probe = f" → 诊断运行 {d['probe_run_id']}" if d.get("probe_run_id") else ""
             lines.append(f"- [{d.get('kind', 'diagnostic')}] 来源 {src}{probe}：{note}")
+    for group in state.get("screens", []):
+        lines += ["", f"## 第 {group['round']} 轮候选试跑", "",
+                  f"预留 {group['reserved_runs']} 次独立正式运行。试跑数据仅用于排序。", ""]
+        plan = group.get("plan") or {}
+        if plan.get("split"):
+            lines.append(f"检测到热点变化，连续试跑 {plan['requests']} 条，第 {plan['split']} 条后分段。")
+        for trial in group["trials"]:
+            cfg = trial["config"]
+            gain = trial.get("gain_pct")
+            gain_text = f"{gain:+.2f}%" if _is_finite_number(gain) else "—"
+            a, b = (trial.get(k, {}).get("run_id") for k in ("baseline", "candidate"))
+            selected = "，入选正式对照" if b and b == group.get("selected_run_id") else ""
+            why = trial.get("screening_reason", "未完成")
+            lines.append(f"- {cfg['gpu_policy']} / {cfg['policy']}（CPU {cfg['cpu_kv_blocks']} 块）"
+                         f" · {trial['reason']} · 首 Token P95 改善 {gain_text} · "
+                         f"{'综合得分未超过零' if why == 'screen_no_gain' and 'score_pct' in trial else GUARD_REASONS.get(why, why)}{selected} · {a or '—'} → {b or '—'}")
+            if "score_pct" in trial:
+                lines.append(f"  - 综合得分 {trial['score_pct']:+.2f}%")
+            if trial.get("phase_gains"):
+                lines.append("  - 切换前 / 后改善 " + " / ".join(f"{v:+.2f}%" for v in trial["phase_gains"]))
     last = state.get("last_window") if isinstance(state.get("last_window"), dict) else {}
     if last:
         lines.append(f"- 最后窗口 {last.get('source_run_id')} · {last.get('reason', '')}")
@@ -198,6 +227,21 @@ def optimization_report(folder, state):
         lines += ["", f"## 第 {step.get('round', '—')} 轮", "", f"- 建议来源 {step.get('source_run_id', '—')}"]
         if step.get("reason") in GUARD_REASONS:
             lines.append("- " + GUARD_REASONS[step["reason"]])
+        if "median_score_pct" in step:
+            lines.append(f"- 综合中位数 {step['median_score_pct']:+.2f}%，正收益 {step['positive_pairs']} / {len(step['pairs'])} 组")
+            for p in step["pairs"]:
+                c = p["components"]
+                lines.append(f"  - 第 {p['repeat']} 组综合 {c['score']:+.2f}%，首 Token 分量 {c['ttft']:+.2f}%，"
+                             f"端到端 {c['e2e']:+.2f}%，吞吐 {c['throughput']:+.2f}%")
+        for pair in step.get("pairs") or []:
+            if pair.get("phase_gains"):
+                lines.append(f"- 第 {pair['repeat']} 组切换前 / 后改善 " +
+                             " / ".join(f"{v:+.2f}%" for v in pair["phase_gains"]))
+            for role in ("baseline", "candidate"):
+                events = ((pair.get(role) or {}).get("gpu_cache") or {}).get("priority_rebuilds")
+                if events:
+                    lines.append(f"- 第 {pair['repeat']} 组{'候选' if role == 'candidate' else '基线'}重排发生在第 " +
+                                 "、".join(str(e["completed"]) for e in events) + " 条请求完成时")
         if step.get("diagnostic_probe_run_id"):
             lines.append(f"- 压力探测辅助选型 {step['diagnostic_probe_run_id']}（仅用于选候选，对照仍回到原负载验证）")
         if selection:
@@ -211,7 +255,7 @@ def optimization_report(folder, state):
                 if isinstance(item, dict):
                     lines.append(f"- 跳过 {item.get('id', '—')}（{item.get('skip', '—')}）")
         lines += [f"- 尝试原因 {reason}", "- 配置变更 " + json.dumps(step.get("config_diff", {}), ensure_ascii=False),
-                  f"- 结论 {step.get('outcome', '—')}，依据 {step.get('reason', '等待实验完成')}，遥测置信度 {tc}{gain_str}"]
+                  f"- 结论 {'对照未完成' if step.get('evaluated') is False else step.get('outcome', '—')}，依据 {step.get('reason', '等待实验完成')}，遥测置信度 {tc}{gain_str}"]
         for delta_line in (_fmt_delta(step.get("vs_baseline"), "本轮基线"), _fmt_delta(step.get("vs_initial"), "初始配置")):
             if delta_line:
                 lines.append(delta_line)
@@ -253,9 +297,17 @@ def optimization_report(folder, state):
             lines += ["", f"- 本轮结束时使用 {ack.get('algorithm', '—')}，策略版本 {ack.get('version', '—')}，引擎 PID {ack.get('pid', '—')}。"]
     unexecuted = [u for u in (state.get("unexecuted_actions") or []) if isinstance(u, dict)]
     if unexecuted:
-        lines += ["", "## 预算耗尽未执行项", ""]
+        lines += ["", "## 尚未完成正式验证的项目", ""]
         for item in unexecuted:
-            lines.append("- " + json.dumps(item, ensure_ascii=False))
+            if item.get("kind") == "round_budget_shortfall":
+                lines.append(f"- 下一轮需要 {item['needed_runs']} 次，剩余 {item['remaining_runs']} 次，"
+                             f"还差 {item['missing_runs']} 次。")
+            elif item.get("kind") == "cpu_policy":
+                lines.append(f"- {item['policy']} · CPU {item['cpu_kv_blocks']} 块")
+            elif item.get("kind") == "gpu_policy":
+                lines.append(f"- {item['gpu_policy']}")
+            else:
+                lines.append("- " + json.dumps(item, ensure_ascii=False))
     links = []
     for run in state.get("runs") or []:
         name = run.get("run_id") if isinstance(run, dict) else None

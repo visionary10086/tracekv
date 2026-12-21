@@ -967,7 +967,7 @@
       return;
     }
     histEl.hidden = false;
-    const outcomeLabels = { accept: "采纳", rollback: "回退", inconclusive: "待定", stop: "停止" };
+    const outcomeLabels = { accept: "采纳", provisional_accept: "探索暂优", rollback: "回退", inconclusive: "待定", stop: "停止" };
     histEl.replaceChildren(
       ...evaluated.map((r) => {
         const out = String(r.outcome || "");
@@ -2396,7 +2396,23 @@
     if (badge) {
       badge.textContent = rounds.length ? rounds.length + " 轮" : running ? "采集基线" : "未执行对照";
     }
-    if (!rounds.length) rows.push(note(running ? "正在采集基线，等待连续监测窗口选出候选策略。" :
+    if (rv.run_budget?.limit) rows.push(note("子实验已用 " + rv.run_budget.used + " / " + rv.run_budget.limit + " 次"));
+    for (const d of rv.diagnostics || []) if (d.note) rows.push(note(d.note));
+    for (const group of rv.screens || []) {
+      if (group.plan?.split) rows.push(note("检测到热点变化，连续试跑 " + group.plan.requests +
+        " 条请求，按第 " + group.plan.split + " 条结束处分段核验。"));
+      for (const t of group.trials) {
+        const result = t.run_id && t.run_id === group.selected_run_id ? "进入正式对照" :
+          t.reason === "eligible" ? "通过筛选" : t.reason_label || t.reason || (running ? "等待试跑完成" : "未完成");
+        rows.push(note("第 " + group.round + " 轮试跑 · " + cacheLabel(t.config) +
+          (t.config.cpu_kv_blocks ? " " + t.config.cpu_kv_blocks + " 块" : "") +
+          (t.gain_pct != null ? " · 首 Token P95 改善 " + fmtSignedPct(t.gain_pct) : "") +
+          (t.score_pct != null ? " · 综合 " + fmtSignedPct(t.score_pct) : "") +
+          (t.phase_gains?.length ? " · 切换前 / 后 " + t.phase_gains.map(v => fmtSignedPct(v)).join(" / ") : "") +
+          " · " + result));
+      }
+    }
+    if (!rounds.length) rows.push(note(running ? (rv.screens?.length ? "试跑仅用于排序，等待正式验证。" : "正在采集或检查基线。") :
       rv.basic?.final_decision?.label || "未执行对照"));
     for (const r of latestOnly ? rounds.slice(-1) : rounds) {
       const s = r.selection || {}, m = s.metrics || {};
@@ -2405,7 +2421,7 @@
       const mismatch = r.reason === "output_mismatch";
       const pending = r.evaluated === false || r.outcome === "running";
       const label = pending ? (running ? "对照中" : "对照未完成") : mismatch ? "输出不一致，拒绝候选" :
-        ({accept:"已采纳", rollback:"已回退", inconclusive:"证据不足", stop:"已停止"})[r.outcome] || "未评估";
+        ({accept:"已采纳", provisional_accept:"探索暂优，待正式验证", rollback:"已回退", inconclusive:"证据不足", stop:"已停止"})[r.outcome] || "未评估";
       const config = cfg => cacheLabel(cfg) + (cfg.cpu_kv_blocks ? " (" + cfg.cpu_kv_blocks + " 块)" : "");
       const title = r.baseline_config && r.candidate_config ?
         config(r.baseline_config) + " → " + config(r.candidate_config) : s.selected?.id || "候选策略";
@@ -2457,6 +2473,13 @@
         });
         card.append(el("div",{class:"scroll-x mt-3 mb-2"},[el("table",{class:"glass-table nowrap"},[
           el("thead",{},[el("tr",{},head.map((text,i)=>el("th",{scope:"col",class:i ? "num" : "",text})))]),body])]));
+        if (rp.minimum_score_pct != null) {
+          card.append(note("首 Token P95、端到端 P95、吞吐各占 1/3。综合中位数须超过 " +
+            rp.minimum_score_pct + "%，至少 2/3 组正收益。"));
+          if (r.median_score_pct != null) card.append(note("各组综合 " +
+            pairs.map(p => p.components ? fmtSignedPct(p.components.score) : "—").join(" / ") +
+            " · 中位数 " + fmtSignedPct(r.median_score_pct) + " · 正收益 " + r.positive_pairs + "/" + pairs.length));
+        }
         card.append(note("基线 → 候选 · 已完成 " + completed + "/" + pairs.length + " 组" +
           (mismatch ? " · 输出核对失败，性能数据仅供参考" :
             (threshold == null ? "" : " · 首 token P95 改善率须每组 > " + threshold + "%，当前 " + passed + " 组达标") +
@@ -2470,6 +2493,16 @@
     if (rv.last_window?.reason) rows.push(note(["停止选型", rv.last_window.reason,
       ...(rv.last_window.skipped || []).map(c => "跳过 " + c.id + "（" + c.skip + "）")].join(" · ")));
     if (!running && rp.stop_label) rows.push(note("停止原因 · " + rp.stop_label));
+    if (!running && rv.best_config) rows.push(note("正式保留 · " + cacheLabel(rv.best_config) +
+      " · CPU " + rv.best_config.cpu_kv_blocks + " 块"));
+    if (!latestOnly && rv.retained_run_ids?.length) rows.push(note("摘要指标来源 · " + rv.retained_run_ids.join("、")));
+    const pending = [];
+    for (const item of rv.unexecuted_actions || []) {
+      if (item.kind === "round_budget_shortfall") rows.push(note("下一轮需要 " + item.needed_runs +
+        " 次，剩余 " + item.remaining_runs + " 次，还差 " + item.missing_runs + " 次。"));
+      else if (item.gpu_policy || item.policy) pending.push(item.gpu_policy || item.policy + " " + item.cpu_kv_blocks + " 块");
+    }
+    if (pending.length) rows.push(note("尚未正式验证 · " + pending.join("、")));
     if (latestOnly && rv.id) rows.push(el("a", {class:"text-xs text-strong",
       href:"/report?optimization_id=" + encodeURIComponent(rv.id) + "#rpt-window-selection", text:"查看完整闭环 →"}));
     box.querySelector(".collapse-body")?.replaceChildren(...rows);
@@ -3738,7 +3771,18 @@
       .map((s) => Number(s))
       .filter((n) => Number.isFinite(n) && n >= 1);
     const quickExplore = Boolean(qs("#opt-exploration")?.checked) && mode !== "live_multi" && mode !== "adaptive_lru";
+    const integer = (id, fallback, min, max) => {
+      const raw = qs(id)?.value;
+      if (raw == null || raw.trim() === "") return fallback;
+      const n = Number(raw);
+      if (!Number.isSafeInteger(n) || n < min || n > max) throw new Error("请核对实验次数、时限与生成上限");
+      return n;
+    };
     return {
+      max_runs: integer("#opt-max-runs", 12, 1, 1000),
+      max_seconds: integer("#opt-max-seconds", null, 1, Number.MAX_SAFE_INTEGER),
+      screen_candidates: integer("#opt-screen", 2, 0, 4),
+      auto_token_limit: integer("#opt-token-limit", 128, 0, 512),
       max_rounds: toFiniteNum(qs("#opt-max-rounds")?.value) ?? 3,
       repetitions: quickExplore ? 1 : (toFiniteNum(qs("#opt-repetitions")?.value) ?? 3),
       budgets: budgets.length ? budgets : [72, 96],
@@ -3760,8 +3804,15 @@
       const windowHint = optStrat === "adaptive_lru" ? "" : `每轮回看 ${qs("#opt-window")?.value || 60} 秒，按监测结果选型。`;
       const ruleText = quickExplore
         ? `快速探索模式：每轮 1 对、最多 ${maxRounds} 轮，按 ≥${threshold}% 均衡条件更新暂优配置，正式采纳另行验证。`
-        : `最多 ${maxRounds} 轮，各组首 token P95 改善均超过 ${threshold}% 且通过校验才采纳。`;
-      setText("#batch-result", `${windowHint}${ruleText}`);
+        : optStrat === "adaptive_lru" ? `最多 ${maxRounds} 轮，各组首 token P95 改善均超过 ${threshold}% 且通过校验才采纳。`
+        : `最多 ${maxRounds} 轮，首 Token、端到端延迟和吞吐等权，综合中位数超过 ${threshold}%、至少 2/3 组改善且通过校验才采纳。`;
+      const reps = quickExplore ? 1 : Math.max(3, Number(qs("#opt-repetitions")?.value) || 3);
+      const limit = Number(qs("#opt-max-runs")?.value) || 12;
+      const count = !quickExplore && ["gpu_multi","adaptive_multi"].includes(optStrat) ?
+        Math.min(Number(qs("#opt-screen")?.value ?? 2), Math.max(0, Math.floor((limit-1-2*reps)/2))) : 0;
+      const budget = limit < 1 + 2 * reps ? `次数不足，至少需要 ${1+2*reps} 次。` :
+        `上限 ${limit} 次。首轮含基线 1 次、试跑最多 ${2*count} 次、配对 ${2*reps} 次。重建或补采另占次数。`;
+      setText("#batch-result", windowHint + ruleText + budget);
     } else if (activeMode === "fixed_comparison") {
       const policies = splitCsv(qs("#batch-policies")?.value);
       const traces = splitCsv(qs("#batch-traces")?.value);
@@ -3935,7 +3986,14 @@
       const expEl = qs("#opt-exploration");
       const reqCount = Number(rc.requests ?? qs("#requests")?.value ?? 100);
       const isQuick = opt.quick_explore ?? opt.exploration ?? (reqCount < 100 && !opt.live && (opt.strategy || "adaptive_multi") === "adaptive_multi");
-      if (expEl) expEl.checked = Boolean(isQuick);
+      if (expEl) {
+        expEl.checked = Boolean(isQuick);
+        delete expEl.dataset.userToggled;
+      }
+      setVal("#opt-max-runs", opt.max_runs ?? 12);
+      if (qs("#opt-max-seconds")) qs("#opt-max-seconds").value = opt.max_seconds ?? "";
+      setVal("#opt-screen", opt.screen_candidates ?? 2);
+      setVal("#opt-token-limit", opt.auto_token_limit ?? 128);
       setVal("#opt-repetitions", isQuick ? 1 : (opt.repetitions ?? Math.max(3, cc.repetitions ?? 3)));
       if (qs("#cpu-candidates")) qs("#cpu-candidates").value = (opt.policies || []).join(",");
     }
@@ -4219,8 +4277,8 @@
       if (row) row.hidden = !allowed;
       if (!allowed && expEl) expEl.checked = false;
       const reqVal = Number(qs("#requests")?.value || 0);
-      if (allowed && expEl && reqVal > 0 && reqVal < 100 && !expEl.dataset.userToggled) {
-        expEl.checked = true;
+      if (allowed && expEl && reqVal > 0 && !expEl.dataset.userToggled) {
+        expEl.checked = reqVal < 100;
       }
       const exp = Boolean(expEl?.checked) && allowed;
       if (repEl) {
@@ -4242,7 +4300,7 @@
       if (qs("#opt-strategy")?.value === "adaptive_multi" && rounds && rounds.value === "3") rounds.value = "6";
       syncBatchSummary();
     });
-    for (const id of ["#opt-window", "#opt-max-rounds", "#opt-threshold", "#batch-policies", "#batch-traces", "#batch-repetitions"]) {
+    for (const id of ["#opt-window", "#opt-max-rounds", "#opt-max-runs", "#opt-screen", "#opt-repetitions", "#opt-threshold", "#batch-policies", "#batch-traces", "#batch-repetitions"]) {
       qs(id)?.addEventListener("input", () => syncBatchSummary());
     }
 

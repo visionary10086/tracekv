@@ -26,11 +26,13 @@ from collector.quality import comparable
 from contracts.cache import CPU_POLICIES, GPU_POLICIES, GpuPolicy
 from contracts.platform import Contract, WindowStrategyRequest
 from contracts.schema import utc_now
-from policy.optimization import diagnostic_action, evaluate_quick_pair, monitors, strategies
-from policy.acceptance import output_problem
+from policy.optimization import diagnostic_action, evaluate_pairs, evaluate_quick_pair, monitors, score_pair, strategies
+from statistics import median
+from policy.acceptance import output_problem, performance_problem
+from policy.screening import phase_check, screen_plan
 from tools.report import optimization_report
 from tools.results import histories, history_path
-from tools.run_experiment import ROOT, create_run, validate_config, write_json
+from tools.run_experiment import ROOT, create_run, load_jsonl, validate_config, write_json
 
 
 class Options(Contract):
@@ -46,6 +48,8 @@ class Options(Contract):
     gpu_policies: list[GpuPolicy] = Field(default_factory=list)
     monitors: list[str] = Field(default_factory=list)
     explore_candidates: bool = True
+    screen_candidates: StrictInt = Field(2, ge=0, le=4)
+    auto_token_limit: StrictInt = Field(128, ge=0, le=512)
     quick_explore: bool = False
     window_seconds: StrictInt = Field(60, ge=1, le=3600)
 
@@ -315,6 +319,9 @@ class Controller:
                       "elapsed_seconds": 0,
                       "max_rounds": options.max_rounds, "repetitions": 1 if options.quick_explore else options.repetitions,
                       "cpu_budgets": options.budgets, "minimum_ttft_gain_pct": options.threshold}
+        if options.strategy == "adaptive_multi" and not options.quick_explore:
+            self.state["scoring"] = "balanced_v1"
+            self.state["minimum_score_pct"] = self.state.pop("minimum_ttft_gain_pct")
         if options.quick_explore:
             self.state["exploration_config"] = deepcopy(config)
             self.state["exploration_source_run_id"] = None
@@ -385,6 +392,7 @@ class Controller:
         if "exploration" in state["options"] and "quick_explore" not in state["options"]:
             state["options"]["quick_explore"] = bool(state["options"].pop("exploration"))
         state["options"].setdefault("quick_explore", False)
+        state["options"].setdefault("screen_candidates", 0)
         for index, step in enumerate(state["rounds"], 1):
             if (not isinstance(step, dict) or step.get("round") != index
                     or not isinstance(step.get("pairs"), list) or not step["pairs"]):
@@ -599,8 +607,6 @@ class Controller:
         return bool(ttft and ttft > 0 and tok and tok > 0)
 
     def _ensure_round_budget(self, extra_runs=0):
-        if not self.options.quick_explore:
-            return
         needed = extra_runs + 2 * self._effective_repetitions()
         remaining = self.options.max_runs - len(self.state["runs"])
         if remaining < needed:
@@ -625,7 +631,9 @@ class Controller:
         active = self._active_config()
         rounds = self.state["rounds"]
         initial_cfg = (self.state.get("initial") or {}).get("config")
-        tried = ([initial_cfg] if isinstance(initial_cfg, dict) else []) + [step["candidate_config"] for step in rounds]
+        tried = ([initial_cfg] if isinstance(initial_cfg, dict) else []) + [
+            step["candidate_config"] for step in rounds if step.get("evaluated")]
+        tried.extend(self._failed_screens(active))
         remaining = []
         tested_gpu = {cfg.get("gpu_policy", "gpu_lru") for cfg in tried
                       if (cfg["policy"], cfg["cpu_kv_blocks"], cfg.get("concurrency", 1))
@@ -636,70 +644,71 @@ class Controller:
         tested_cpu = {(cfg["policy"], cfg["cpu_kv_blocks"]) for cfg in tried
                       if (cfg.get("gpu_policy", "gpu_lru"), cfg.get("concurrency", 1))
                       == (active.get("gpu_policy", "gpu_lru"), active.get("concurrency", 1))}
-        for pol in self.options.policies:
-            for b in self.options.budgets:
+        policies = self.options.policies if self.options.strategy != "adaptive_lru" else ["cpu_lru"]
+        for pol in policies:
+            for b in dict.fromkeys(self.options.budgets):
                 if (pol, b) not in tested_cpu:
                     remaining.append({"kind": "cpu_policy", "policy": pol, "cpu_kv_blocks": b})
-                    break
         return remaining
 
     def _check_baseline_output(self):
+        """Only adjust generation before a comparison. Never mix different output limits."""
+        from tools.kv_capacity import check_capacity
         state = self.state
         initial = state["initial"]
-        comp = initial.get("output_completeness")
-        problem = output_problem(comp, initial["config"]["requests"])
-        if not problem:
-            return
-        if not isinstance(comp, dict):
-            raise StopTask("completed", problem)
-        cfg = initial["config"]
-        if not (comp.get("all_truncated") or (comp.get("total", 0) > 0 and comp.get("unclosed_think") == comp.get("total"))):
-            raise StopTask("completed", problem)
-        diagnostics = state.setdefault("diagnostics", [])
-        if (_can_disable_thinking(cfg) and not cfg.get("disable_thinking")
-                and not self.options.live
-                and not any(d.get("kind") == "rebuild_baseline_disable_thinking" for d in diagnostics)):
-            new_cfg = validate_config(dict(cfg, disable_thinking=True))
-            rebuilt = self.measure(new_cfg, "initial_rebuilt", 0, 0)
-            rebuilt_comp = rebuilt.get("output_completeness")
-            failure = output_problem(rebuilt_comp, new_cfg["requests"])
-            if failure:
-                diagnostics.append({
-                    "kind": "output_incomplete_after_rebuild",
-                    "source_run_id": rebuilt["run_id"],
-                    "trigger": failure,
-                    "output_completeness": rebuilt_comp,
-                    "note": "关闭思考后仍未通过回答校验，保留原配置。",
-                })
-                self.save()
-                raise StopTask("completed", failure)
-            diagnostics.append({
-                "kind": "rebuild_baseline_disable_thinking",
-                "source_run_id": initial["run_id"],
-                "trigger": "all_outputs_truncated_in_thinking",
-                "action": "enable_disable_thinking",
-                "output_completeness": comp,
-                "applied": True,
-                "note": "Qwen3 基线输出在思考阶段全部截断，已启用关闭思考并重建有效基线；新旧思考设置不直接比较。",
-            })
-            state["discarded_initial"] = initial
-            if self.options.quick_explore:
-                state["exploration_config"] = deepcopy(new_cfg)
-                state["provisional_config"] = deepcopy(new_cfg)
-                state["exploration_source_run_id"] = rebuilt["run_id"]
-            else:
-                state["best_config"] = deepcopy(new_cfg)
-            state["initial"] = rebuilt
+        retries = state.setdefault("baseline_retries", [])
+        while True:
+            current = retries[-1] if retries else initial
+            cfg = current["config"]
+            stats = current.get("output_completeness") or {}
+            problem = output_problem(stats, cfg["requests"])
+            if not problem:
+                if retries:
+                    state.setdefault("discarded_initial", initial)
+                    state["initial"] = current
+                    if self.options.quick_explore:
+                        state.update(exploration_config=deepcopy(cfg), provisional_config=deepcopy(cfg),
+                                     exploration_source_run_id=current["run_id"])
+                    else:
+                        state["best_config"] = deepcopy(cfg)
+                    state.pop("baseline_retries")
+                    self.save()
+                return
+            if (problem != "output_incomplete_or_truncated" or self.options.live
+                    or not self.options.auto_token_limit or state["rounds"]
+                    or not (stats.get("truncated") or stats.get("unclosed_think"))):
+                raise StopTask("completed", problem)
+            disable = (not cfg.get("disable_thinking") and stats.get("unclosed_think")
+                       and _can_disable_thinking(cfg))
+            next_cfg = dict(cfg, disable_thinking=True) if disable else dict(cfg)
+            # A tokenizer preflight is required before expanding the generation budget.
+            capacity = check_capacity(next_cfg)
+            if capacity:
+                ceiling = min(self.options.auto_token_limit,
+                              min(cfg["max_model_len"], (cfg["gpu_kv_blocks"] - 1) * 16)
+                              - capacity["longest_prompt_tokens"])
+                for limit in (32, 64, 128, 256, 512):
+                    if min(ceiling, limit) > cfg["max_tokens"]:
+                        next_cfg["max_tokens"] = min(ceiling, limit)
+                        break
+            if next_cfg == cfg:
+                state["diagnostics"].append(dict(kind="output_limit_exhausted",
+                    source_run_id=current["run_id"], output_completeness=stats,
+                    note="生成上限无法继续增加，检查分词器、上下文容量和自动扩展上限。"))
+                raise StopTask("completed", problem)
+            next_cfg = validate_config(next_cfg)
+            check_capacity(next_cfg)
+            self._ensure_round_budget(extra_runs=1)
+            rebuilt = self.measure(next_cfg, "initial_rebuilt", 0, len(retries) + 1)
+            retries.append(rebuilt)
+            state["diagnostics"].append(dict(
+                kind="rebuild_baseline_disable_thinking" if disable else "expand_output_limit",
+                source_run_id=current["run_id"], probe_run_id=rebuilt["run_id"],
+                output_completeness=stats, before=cfg["max_tokens"], after=next_cfg["max_tokens"],
+                note=f"基线截断 {stats.get('truncated', 0)} 条，"
+                     + ("关闭思考，" if disable else "")
+                     + f"生成上限 {cfg['max_tokens']} → {next_cfg['max_tokens']}，重新测量基线。"))
             self.save()
-            return
-        diagnostics.append({
-            "kind": "output_truncated_warning",
-            "source_run_id": initial["run_id"],
-            "trigger": "all_outputs_truncated",
-            "output_completeness": comp,
-            "note": "基线输出全部被 max_tokens 截断，无法作为有效回答基线，请调整生成上限。",
-        })
-        raise StopTask("completed", "output_truncated_incomplete")
 
     def _build_round_step(self, source, best, candidate, reason, ebpf_degraded, *,
                           selection=None, block_reuse=None, diagnostic_trigger=None,
@@ -733,7 +742,8 @@ class Controller:
         self._ensure_round_budget()
         index = len(self.state["rounds"]) + 1
         rng = random.Random(f"{best['seed']}:{index}")
-        pairs = [{"repeat": n + 1, "order": rng.sample(["baseline", "candidate"], 2)}
+        first = rng.sample(["baseline", "candidate"], 2)
+        pairs = [{"repeat": n + 1, "order": first[::-1] if n % 2 else first[:]}
                  for n in range(self._effective_repetitions())]
         step = {"round": index, "source_run_id": source["run_id"], "candidate_reason": reason,
                 "action_kind": action_kind,
@@ -751,6 +761,165 @@ class Controller:
             step["block_reuse"] = block_reuse
         self.save()
         return step
+
+    def _screen_enabled(self):
+        o = self.options
+        return (o.strategy == "adaptive_multi" and not o.quick_explore and not o.live
+                and o.explore_candidates and o.screen_candidates > 0)
+
+    def _balanced(self):
+        return self.state.get("scoring") == "balanced_v1"
+
+    def _previous_gains(self, source):
+        """Prioritize fallback strategies only, never adopt from an old run."""
+        gains = {}
+        for path in histories(self.jobs.root)[:20]:
+            if path == self.path:
+                continue
+            try:
+                history = read_json(path)
+                if history.get("scoring") != self.state.get("scoring"):
+                    continue
+                for step in reversed(history["rounds"]):
+                    if (not step.get("evaluated") or step.get("evaluation_mode") != "formal"
+                            or step["baseline_config"] != source["config"]
+                            or step["pairs"][0]["baseline"]["identities"] != source["identities"]
+                            or step["reason"] not in ("composite_passed", "composite_below_threshold",
+                                                      "composite_unstable", "paired_ttft_gain_above_threshold",
+                                                      "paired_ttft_gain_below_threshold")):
+                        continue
+                    cfg = step["candidate_config"]
+                    name = cfg["gpu_policy"] if "gpu_policy" in step["config_diff"] else cfg["policy"]
+                    score = step["median_score_pct"] if self._balanced() else min(step["paired_ttft_p95_gain_pct"])
+                    if type(score) in (float, int) and math.isfinite(score):
+                        gains.setdefault(name, score)
+            except (KeyError, IndexError, OSError, TypeError, ValueError, AttributeError):
+                continue
+        return gains
+
+    def _requests(self, snap):
+        return load_jsonl(self.jobs.resolve(snap["run_id"]) / "requests.jsonl")
+
+    def _failed_screens(self, best):
+        for group in self.state.get("screens", []):
+            for trial in group["trials"]:
+                baseline = trial.get("baseline", {}).get("config")
+                if (trial.get("eligible") is False and baseline
+                        and dict(baseline, requests=best["requests"]) == best):
+                    yield trial["config"]
+
+    def _next_screened_gpu(self, source, best, analysis, plan):
+        """Reuse a runner-up's ranking only. Require fresh eligibility and formal runs."""
+        rounds = self.state["rounds"]
+        if not rounds or rounds[-1].get("outcome") != "rollback":
+            return None
+        for group in reversed(self.state["screens"]):
+            if group.get("plan") != plan:
+                continue
+            for t in sorted((t for t in group["trials"] if t.get("eligible")),
+                            key=lambda t: -t.get("score_pct", t["gain_pct"])):
+                cfg = t["config"]
+                gpu = cfg["gpu_policy"]
+                if (gpu not in analysis["search"]["gpu_policies"] or gpu in analysis["search"]["tested_gpu"]
+                        or t["baseline"]["config"] != dict(best, requests=plan["requests"])
+                        or cfg != dict(best, gpu_policy=gpu) or t["candidate"]["identities"] != source["identities"]):
+                    continue
+                fresh = deepcopy(analysis)
+                fresh["search"].update(gpu_policies=[gpu], policies=[])
+                candidate, reason = self.policy.propose(deepcopy(best), fresh, list(self.options.budgets))
+                if candidate == cfg:
+                    analysis["selection"] = fresh["selection"]
+                    analysis["selection"].update(screen_plan=plan, fallback_run_id=t["candidate"]["run_id"])
+                    analysis["selection"]["reason"] += " 上轮回退，使用已通过初筛的候选重新做正式对照。"
+                    return candidate, reason
+        return None
+
+    def _screen(self, source, best, analysis):
+        index = len(self.state["rounds"]) + 1
+        screens = self.state.setdefault("screens", [])
+        group = next((s for s in screens if s["round"] == index), None)
+        if group is None:
+            search = analysis["search"]
+            search.update(screen=True, previous_gains=self._previous_gains(source))
+            # A later round with only formal budget must not bypass a failed screen.
+            for cfg in self._failed_screens(best):
+                if cfg["gpu_policy"] != best["gpu_policy"]:
+                    search["tested_gpu"].add(cfg["gpu_policy"])
+                else:
+                    search["tested"].add((cfg["policy"], cfg["cpu_kv_blocks"]))
+            plan = screen_plan(self._requests(source), best["requests"])
+            fallback = self._next_screened_gpu(source, best, analysis, plan)
+            if fallback:
+                return fallback
+            reserve = 2 * self.options.repetitions
+            spare = self.options.max_runs - len(self.state["runs"]) - reserve
+            count = min(self.options.screen_candidates, max(0, spare // 2))
+            group = dict(round=index, source_run_id=source["run_id"], trials=[], plan=plan,
+                         reserved_runs=reserve, previous_gains=search["previous_gains"])
+            for n in range(max(1, count)):
+                candidate, reason = self.policy.propose(deepcopy(best), analysis, list(self.options.budgets))
+                if candidate is None:
+                    if not group["trials"]:
+                        self.state["last_window"] = analysis.get("selection", {})
+                        raise StopTask("completed", reason)
+                    break
+                if not count or candidate["policy"] == "gpu_only" and best["policy"] != "gpu_only":
+                    analysis["selection"]["screen_plan"] = plan
+                    return candidate, reason
+                if candidate["gpu_policy"] != best["gpu_policy"]:
+                    search["tested_gpu"].add(candidate["gpu_policy"])
+                else:
+                    search["tested"].add((candidate["policy"], candidate["cpu_kv_blocks"]))
+                group["trials"].append(dict(config=candidate, reason=reason, selection=analysis["selection"],
+                                            order=["candidate", "baseline"] if n % 2 else ["baseline", "candidate"]))
+            screens.append(group)
+            self.save()
+        plan = group.get("plan", dict(requests=min(30, best["requests"]), split=None))
+        for n, trial in enumerate(group["trials"], 1):
+            if "eligible" in trial:
+                continue
+            for role in trial["order"]:
+                if role not in trial:
+                    cfg = best if role == "baseline" else trial["config"]
+                    short = validate_config(dict(cfg, requests=plan["requests"]))
+                    trial[role] = self.measure(short, "screen_" + role, index, n)
+                    self.save()
+            a, b = trial["baseline"], trial["candidate"]
+            _, reason, metrics = evaluate_quick_pair([trial], self.options.threshold)
+            problem = None
+            if reason not in ("exploration_balanced_gain", "exploration_gain_below_threshold"):
+                problem = reason
+            elif (a["identities"] != b["identities"] or a["identities"] != source["identities"]
+                  or a["identities"]["git_worktree_dirty"] is not False or None in a["identities"].values()):
+                problem = "unverified_or_changed_experiment_identity"
+            elif best["trace_profile"] == "ebpf" and not comparable([a["collector"], b["collector"]]):
+                problem = "ebpf_quality_degraded_exploration_only"
+            else:
+                problem = performance_problem(a["request_summary"], b["request_summary"], evidence_only=self._balanced())
+            gain = next(iter(metrics["ttft_p95_gain_pct"]), None)
+            if not problem and plan["split"]:
+                problem, trial["phase_gains"] = phase_check(self._requests(a), self._requests(b), plan)
+            if self._balanced() and problem in (None, "phase_ttft_regression"):
+                trial["components"] = score_pair(trial)
+                trial["score_pct"] = trial["components"]["score"]
+                problem = None if math.isfinite(trial["score_pct"]) else "performance_evidence_missing"
+            if not problem and (gain is None or trial.get("score_pct", gain) <= 1e-9):
+                problem = "screen_no_gain"
+            trial.update(eligible=problem is None, screening_reason=problem or "eligible", gain_pct=gain)
+            self.save()
+        eligible = [t for t in group["trials"] if t["eligible"]]
+        if not eligible:
+            if all(t["screening_reason"] == "screen_no_gain" for t in group["trials"]):
+                raise StopTask("completed", "screen_no_gain")
+            raise StopTask("completed", "screen_no_eligible_candidate")
+        winner = max(eligible, key=lambda t: t.get("score_pct", t["gain_pct"]))
+        group["selected_run_id"] = winner["candidate"]["run_id"]
+        analysis["selection"] = deepcopy(winner["selection"])
+        analysis["selection"]["screen_plan"] = plan
+        gain_text = (f"综合得分 {winner['score_pct']:+.2f}%" if self._balanced()
+                     else f"首段改善 {winner['gain_pct']:+.2f}%")
+        analysis["selection"]["reason"] += f" 试跑{gain_text}，进入独立正式对照。"
+        return winner["config"], winner["reason"]
 
     def propose(self, source, *, analysis_source=None, preloaded_analysis=None):
         evidence_source = analysis_source or source
@@ -796,7 +965,10 @@ class Controller:
                 if "kv_usage_peak" in metrics or best["trace_profile"] == "off":
                     self.state["last_window"] = {"source_run_id": evidence_source["run_id"], "reason": str(exc)}
                     raise StopTask("completed", "insufficient_window_evidence") from exc
-        candidate, reason = self.policy.propose(deepcopy(best), analysis, list(self.options.budgets))
+        if self._screen_enabled() and "window_advice" in analysis and not ebpf_degraded:
+            candidate, reason = self._screen(source, best, analysis)
+        else:
+            candidate, reason = self.policy.propose(deepcopy(best), analysis, list(self.options.budgets))
         if candidate is None:
             if "selection" in analysis:
                 self.state["last_window"] = analysis["selection"]
@@ -879,7 +1051,9 @@ class Controller:
                 })
                 self.save()
                 return self.propose(resampled)
-            # no_supported_candidate -> distinguish lack of cache reuse via 1-shot pressure probe.
+            if self._screen_enabled():
+                raise
+            # Legacy recommendation-only / quick exploration path.
             pressure_path = (ROOT / "workloads" / "kv-reuse-pressure.jsonl").resolve()
             current_wl = Path(active["workload_path"])
             if not current_wl.is_absolute():
@@ -913,6 +1087,9 @@ class Controller:
             raise ValueError("Baseline has no successful requests")
         self.check()
         self._check_baseline_output()
+        if not self.options.quick_explore and state["initial"]["config"]["requests"] < 100:
+            raise StopTask("completed", "insufficient_successful_requests")
+        state.setdefault("best_run_ids", [state["initial"]["run_id"]])
         if self.options.quick_explore and not state.get("exploration_source_run_id"):
             state["exploration_source_run_id"] = state["initial"]["run_id"]
             self.save()
@@ -963,8 +1140,29 @@ class Controller:
                     "正式采纳需至少 3 对且每组 ≥ 100 条完整成功请求。"
                 )
             else:
-                decision, reason, gains = self.policy.evaluate(deepcopy(step["pairs"]), self.options.threshold)
                 step["evaluation_mode"] = "formal"
+                plan = (step.get("selection") or {}).get("screen_plan") or {}
+                issues = []
+                if plan.get("split"):
+                    for pair in step["pairs"]:
+                        issue, pair["phase_gains"] = phase_check(
+                            self._requests(pair["baseline"]), self._requests(pair["candidate"]), plan)
+                        if issue:
+                            issues.append(issue)
+                            if issue == "phase_evidence_missing":
+                                pair["phase_missing"] = True
+                if self._balanced():
+                    decision, reason, gains = evaluate_pairs(step["pairs"], self.options.threshold, balanced=True)
+                    if reason.startswith("composite_"):
+                        for pair in step["pairs"]:
+                            pair["components"] = score_pair(pair)
+                        scores = [pair["components"]["score"] for pair in step["pairs"]]
+                        step.update(median_score_pct=median(scores), positive_pairs=sum(s > 1e-9 for s in scores))
+                else:
+                    decision, reason, gains = self.policy.evaluate(deepcopy(step["pairs"]), self.options.threshold)
+                    if issues and decision == "accept":
+                        reason = issues[0]
+                        decision = "rollback" if reason == "phase_ttft_regression" else "inconclusive"
             ebpf_pair_degraded = (
                 step["baseline_config"].get("trace_profile") == "ebpf"
                 and not comparable(
@@ -993,6 +1191,7 @@ class Controller:
             step.update(outcome=decision, reason=reason, paired_ttft_p95_gain_pct=gains, evaluated=True)
             if decision == "accept":
                 state["best_config"] = step["candidate_config"]
+                state["best_run_ids"] = [r["run_id"] for r in cand_runs]
             elif decision == "provisional_accept":
                 state["exploration_config"] = step["candidate_config"]
                 state["provisional_config"] = step["candidate_config"]
@@ -1030,7 +1229,8 @@ class Controller:
             try:
                 self.loop()
             except StopTask as stop:
-                if stop.reason in ("experiment_budget_reached", "time_budget_reached", "round_budget_reached"):
+                if stop.reason in ("experiment_budget_reached", "time_budget_reached", "round_budget_reached",
+                                   "screen_no_eligible_candidate", "screen_no_gain"):
                     self._record_unexecuted(self._compute_remaining_candidates())
                 self.state.update(status=stop.status, stop_reason=stop.reason)
             except (Exception, KeyboardInterrupt) as exc:
@@ -1059,7 +1259,7 @@ class Controller:
                         state.update(status="cancelled", stop_reason="user_cancelled")
                     if state["rounds"] and state["rounds"][-1]["outcome"] == "running":
                         state["rounds"][-1].update(
-                            outcome="paused" if state["status"] == "paused" else "rollback",
+                            outcome="paused" if state["status"] == "paused" else "incomplete",
                             reason=state.get("stop_reason") or state.get("status"),
                             evaluated=False,
                         )

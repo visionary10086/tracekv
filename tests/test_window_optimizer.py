@@ -67,7 +67,8 @@ class WindowOptimizerTests(unittest.TestCase):
                    gpu_cache=dict(gpu_policy=cfg["gpu_policy"], evicted_blocks=8)))
 
     def task(self, **kwargs):
-        opts = dict(strategy="adaptive_multi", max_rounds=1, budgets=[72], window_seconds=8,
+        # Preview parity tests exercise the explicit recommendation-only mode.
+        opts = dict(strategy="adaptive_multi", screen_candidates=0, max_rounds=1, budgets=[72], window_seconds=8,
                     gpu_policies=["gpu_clock", "gpu_slru", "gpu_lfu"], policies=["cpu_lru"])
         return read_json(optimize(self.base, self.root, runner=self.run_fixture, **dict(opts, **kwargs)))
 

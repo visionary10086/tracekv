@@ -26,6 +26,8 @@ def arguments(parser):
     parser.add_argument("--min-gain-pct", type=float, default=5)
     parser.add_argument("--max-runs", type=int, default=201)
     parser.add_argument("--max-seconds", type=int)
+    parser.add_argument("--screen-candidates", type=int, default=2, help="Shortlist size for formal adaptive_multi (0 disables)")
+    parser.add_argument("--auto-token-limit", type=int, default=128, help="Maximum automatic output expansion (0 disables)")
     parser.add_argument("--live", action="store_true", help="Reuse one CPU offload server at fixed capacity")
     parser.add_argument("--quick-explore", "--exploration", dest="quick_explore", action="store_true",
                         help="Fast exploration mode (1 pair per round, updates exploration_config only)")
@@ -44,6 +46,7 @@ def command(args):
         path = optimize(read_json(args.config), root, **search,
                         repetitions=args.repetitions, budgets=args.cpu_budgets, threshold=args.min_gain_pct,
                         max_seconds=args.max_seconds, max_runs=args.max_runs, live=args.live,
+                        screen_candidates=args.screen_candidates, auto_token_limit=args.auto_token_limit,
                         quick_explore=args.quick_explore,
                         strategy=args.strategy, monitors=args.monitors, window_seconds=args.window_seconds)
         result = status(path)
