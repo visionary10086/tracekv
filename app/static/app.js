@@ -3061,16 +3061,22 @@
           const outCheck = evaluatePairOutputConsistency(pair, r);
           const detail = pairDetails.find((d) => d && d.repeat != null && d.repeat === repeat) || pairDetails[idx] || null;
           const scoreVal = toFiniteNum(pair?.components?.score);
+          const pairPassed = (obj) =>
+            typeof obj?.balanced_pass === "boolean" || typeof obj?.cache_hit_pass === "boolean"
+              ? Boolean(obj?.balanced_pass || obj?.cache_hit_pass)
+              : null;
+          const pPass = pairPassed(pair);
+          const dPass = pairPassed(detail);
           let ok = false;
           if (!mismatch && outCheck.acceptable) {
-            if (typeof pair?.balanced_pass === "boolean") {
-              ok = pair.balanced_pass;
+            if (pPass !== null) {
+              ok = pPass;
             } else if (isExploration) {
-              if (typeof detail?.balanced_pass === "boolean") ok = detail.balanced_pass;
+              if (dPass !== null) ok = dPass;
               else if (r.outcome === "provisional_accept" || r.outcome === "accept") ok = Boolean(a && b);
               else ok = gain != null && threshold != null && gain > threshold;
             } else if (rp.minimum_score_pct != null || scoreVal !== null) {
-              if (typeof detail?.balanced_pass === "boolean") ok = detail.balanced_pass;
+              if (dPass !== null) ok = dPass;
               else if (scoreVal !== null) ok = scoreVal > 0;
               else ok = r.outcome === "accept" && Boolean(a && b);
             } else {

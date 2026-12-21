@@ -546,12 +546,13 @@ def evaluate_pairs(pairs, threshold, *, balanced=False, allow_dirty_worktree=Fal
             h is not None and ev is not None and h >= 20.0 - eps and ev > 0
             for h, ev in cache_gains
         )
+        e2e_comp_gains = [c["e2e"] for c in components]
         ttft_comp_gains = [c["ttft"] for c in components]
         throughput_comp_gains = [c["throughput"] for c in components]
         if (all_cache_gain
                 and median(scores) > eps
                 and majority_positive
-                and (median(ttft_comp_gains) >= 1.5 - eps or median(throughput_comp_gains) >= 1.5 - eps)
+                and max(median(ttft_comp_gains), median(e2e_comp_gains), median(throughput_comp_gains)) >= 1.5 - eps
                 and min(scores) >= -3.0 - eps
                 and min(ttft_comp_gains) >= -3.0 - eps
                 and min(gains) >= -3.0 - eps):

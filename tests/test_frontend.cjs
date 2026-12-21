@@ -1004,3 +1004,37 @@ test("BUG-A-05 & BUG-A-08: manual decisions panel displays saved decisions and s
   assert.deepEqual(calls[0].body, { outcome: "rollback", reason: "吞吐回归", candidate_policy: "cpu_lru" });
   assert.equal(onSavedCalled, true);
 });
+
+test("BUG-B-01: cache_hit_pass counts pair as passing in exploration trial table", () => {
+  const { renderTrials } = renderers();
+  const body = { serialized: "", replaceChildren(...n) { this.serialized = JSON.stringify(n); } };
+  const box = { dataset: { task: "opt-cache-hit" }, querySelector: (sel) => (sel === ".collapse-body" ? body : null) };
+  renderTrials(box, {
+    kind: "optimization",
+    id: "opt-cache-hit",
+    quick_explore: true,
+    basic: { status: "completed", final_decision: { decision: "provisional_adopt" } },
+    round_progress: { minimum_ttft_gain_pct: 5 },
+    rounds: [{
+      round: 1,
+      evaluated: true,
+      candidate_label: "gpu_lfu",
+      outcome: "provisional_accept",
+      reason: "exploration_cache_hit_gain",
+      evaluation_mode: "exploration",
+      exploration_metrics: {
+        pairs: [{ repeat: 1, balanced_pass: false, cache_hit_pass: true }],
+      },
+      pairs: [{
+        repeat: 1,
+        output_acceptable: true,
+        output_consistency_rate: 0.958,
+        output_similarity_rate: 0.991,
+        baseline: { output_digest: "a", request_summary: { client_ttft_ms_p95: 16.12, client_e2e_ms_p95: 364.82, successful_requests_per_second: 3.1 } },
+        candidate: { output_digest: "b", request_summary: { client_ttft_ms_p95: 15.69, client_e2e_ms_p95: 356.72, successful_requests_per_second: 3.16 } },
+      }],
+    }],
+  });
+  assert.match(body.serialized, /当前 1\/1 组达标/);
+  assert.doesNotMatch(body.serialized, /当前 0\/1 组达标/);
+});

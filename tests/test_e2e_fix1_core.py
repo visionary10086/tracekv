@@ -751,5 +751,42 @@ class BugA01LiveCollectionVerifiedTests(unittest.TestCase):
             self.assertFalse(integrations.summarize(run_dir)["sources"]["ebpf"]["live_collection_verified"])
 
 
+class VerifyFinalMicroFixesTests(unittest.TestCase):
+    def test_bug_b02_formal_cache_hit_gain_accepts_e2e_led_improvement(self):
+        # Mirrors real Group 3 (opt-d19750dfe7dd4dc3baf9af90e3cbb5b0):
+        # 3/3 GPU hits +36.1%, evictions -14.6%, E2E P95 +2.66%, score +0.71%, TTFT ~0%.
+        pairs = [
+            _make_gpu_pair(
+                repeat=i,
+                base_ttft_p50=15.0, cand_ttft_p50=15.0,
+                base_ttft_p95=16.5, cand_ttft_p95=16.3,
+                base_e2e_p50=280.0, cand_e2e_p50=272.5,
+                base_e2e_p95=310.0, cand_e2e_p95=301.8,
+                base_tok_s=100.0, cand_tok_s=99.6,
+                base_req_s=3.5, cand_req_s=3.49,
+                base_hits=502, cand_hits=683,
+                base_evict=1257, cand_evict=1074,
+            )
+            for i in (1, 2, 3)
+        ]
+        outcome, reason, _ = evaluate_pairs(pairs, 5.0, balanced=True)
+        self.assertEqual(outcome, "accept")
+        self.assertEqual(reason, "composite_passed_with_cache_hit_gain")
+
+    def test_bug_a06_monitor_overview_includes_completed_comparisons(self):
+        from app.monitor_data import overview
+        comps = [
+            {"comparison_id": "cmp-running", "status": "running", "extra": "keep"},
+            {"comparison_id": "cmp-done", "status": "completed", "phase": "finished", "extra": "strip"},
+        ]
+        ov = overview([], comps, [])
+        by_id = {c["comparison_id"]: c for c in ov["comparisons"]}
+        self.assertIn("cmp-running", by_id)
+        self.assertEqual(by_id["cmp-running"].get("extra"), "keep")
+        self.assertIn("cmp-done", by_id)
+        self.assertEqual(by_id["cmp-done"]["status"], "completed")
+        self.assertNotIn("extra", by_id["cmp-done"])
+
+
 if __name__ == "__main__":
     unittest.main()

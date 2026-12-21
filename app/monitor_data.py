@@ -114,5 +114,10 @@ def overview(runs, comps, opts):
         if run.get("status") == "running":
             item["sources"] = run.get("sources", {})
         results.append(item)
-    return {"runs": results, "optimizations": opts,
-            "comparisons": [c for c in comps if c.get("status") == "running"]}
+    comp_items = []
+    for c in comps:
+        if c.get("status") == "running":
+            comp_items.append(c)
+        elif len(comp_items) < 20:
+            comp_items.append(_pick(c, ("comparison_id", "status", "phase", "created_at_utc", "finished_at_utc")))
+    return {"runs": results, "optimizations": opts, "comparisons": comp_items}
