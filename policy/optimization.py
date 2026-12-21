@@ -122,7 +122,53 @@ def _window_candidate(config, analysis, budgets):
     profile = monitoring.get("profile") if isinstance(monitoring.get("profile"), dict) else {}
     thresholds = profile.get("thresholds") if isinstance(profile.get("thresholds"), dict) else {}
     live = bool(search.get("live", False))
-    ranked = list(evidence.get("ranked") or [])
+    decision_mode = search.get("decision_mode")
+    if decision_mode not in ("conservative", "active_explore"):
+        decision_mode = "active_explore" if (search.get("explore_candidates") or search.get("screen")) else "conservative"
+    quick_explore = bool(search.get("quick_explore", False))
+    policies = search.get("policies") or []
+    gpu_policies = search.get("gpu_policies") or []
+    window_ranked = list(evidence.get("ranked") or [])
+    ranked = list(window_ranked)
+    offline_replay = analysis.get("offline_replay")
+    replay_summary = search.get("replay_ranking")
+    replay_ok = isinstance(offline_replay, dict) and offline_replay.get("status") == "ok"
+    replay_delta_map: dict[str, float] = {}
+    replay_hit_map: dict[str, float] = {}
+    replay_candidates_ranked: list[tuple[float, float, str, dict]] = []
+    if replay_ok:
+        gpu_rows = [r for r in (offline_replay.get("gpu_results") or []) if isinstance(r, dict) and r.get("policy")]
+        cpu_rows = [r for r in (offline_replay.get("cpu_results") or []) if isinstance(r, dict) and r.get("policy")]
+        incumbent_gpu = config.get("gpu_policy", "gpu_lru")
+        incumbent_cpu = config.get("policy", "gpu_only")
+        incumbent_gpu_row = next((r for r in gpu_rows if r.get("policy") == incumbent_gpu), None)
+        gpu_had_evictions = any((r.get("evictions") or 0) > 0 for r in gpu_rows)
+        for row in gpu_rows:
+            pol = row["policy"]
+            hit = float(row.get("hit_rate") or 0.0)
+            delta = float(row.get("hit_rate_delta_vs_incumbent") or 0.0)
+            replay_delta_map[pol] = delta
+            replay_hit_map[pol] = hit
+            if pol != incumbent_gpu and pol in gpu_policies and delta > 0.0:
+                replay_candidates_ranked.append((delta, hit, pol, row))
+        for row in cpu_rows:
+            pol = row["policy"]
+            hit = float(row.get("hit_rate") or 0.0)
+            raw_delta = float(row.get("hit_rate_delta_vs_incumbent") or 0.0)
+            if incumbent_cpu == "gpu_only" and gpu_rows:
+                if not gpu_had_evictions:
+                    eff_delta = 0.0
+                elif incumbent_gpu_row is not None:
+                    eff_delta = round(hit - float(incumbent_gpu_row.get("hit_rate") or 0.0), 6)
+                else:
+                    eff_delta = raw_delta
+            else:
+                eff_delta = raw_delta
+            replay_delta_map[pol] = eff_delta
+            replay_hit_map[pol] = hit
+            if pol != incumbent_cpu and pol in policies and eff_delta > 0.0:
+                replay_candidates_ranked.append((eff_delta, hit, pol, row))
+        replay_candidates_ranked.sort(key=lambda entry: (-entry[0], -entry[1], entry[2]))
     # Whole-run safety and explicitly configured rules take priority over a short window.
     low_floor = thresholds.get("host_available_mb_low")
     offload_floor = thresholds.get("host_available_mb_for_offload")
@@ -132,18 +178,58 @@ def _window_candidate(config, analysis, budgets):
     if config.get("policy") != "gpu_only" and (low or explicit_disable):
         ranked = [dict(id="gpu_only", code="HOST_MEMORY_LOW" if low else "MONITOR_GPU_ONLY",
                        reason="整轮主机内存触及下限，需对照关闭卸载。" if low else "监测规则指定对照关闭卸载。")]
-    elif (search.get("screen") and not live and not explicit_disable
-          and search.get("telemetry_confidence") != "degraded"
-          and (evidence.get("samples") or 0) >= 3
-          and "INSUFFICIENT_DATA" not in (advice.get("reason_codes") or [])):
-        # Extend the ranking only. All candidates still pass the normal checks below.
-        known = {i["id"] for i in ranked}
-        names = [*search.get("gpu_policies", []), *search.get("policies", [])]
-        history = search.get("previous_gains", {})
-        for name in sorted(names, key=lambda n: -history.get(n, 0)):
-            if name not in known:
-                ranked.append(dict(id=name, code="ACTIVE_SEARCH",
-                                   reason="在原负载上试验允许范围内尚未验证的策略。"))
+    else:
+        merged = []
+        seen_ids = set()
+        for eff_delta, hit, pol, _ in replay_candidates_ranked:
+            seen_ids.add(pol)
+            merged.append(dict(
+                id=pol,
+                code="REPLAY_PRESCREEN",
+                reason=f"离线轨迹回放预测命中率 {hit:.1%}（相对当前策略 {eff_delta:+.1%}），优先进入真实对照。",
+            ))
+        for item in window_ranked:
+            if isinstance(item, dict) and item.get("id") and item["id"] not in seen_ids:
+                seen_ids.add(item["id"])
+                merged.append(item)
+        ranked = merged
+        kv_obs = ((evidence.get("metrics") or {}).get("kv_usage_peak") or {}).get("observations")
+        has_window_samples = (evidence.get("samples") or 0) >= 3 and (kv_obs is None or kv_obs >= 3)
+        if (decision_mode == "active_explore"
+                and not explicit_disable
+                and search.get("telemetry_confidence") != "degraded"
+                and (has_window_samples or quick_explore)):
+            # Extend the ranking only. All candidates still pass the normal checks below.
+            known = {i["id"] for i in ranked if isinstance(i, dict) and i.get("id")}
+            names = [*gpu_policies, *policies]
+            history = search.get("previous_gains", {})
+            order_index = {name: idx for idx, name in enumerate(names)}
+            for name in sorted(
+                names,
+                key=lambda n: (
+                    -replay_delta_map.get(n, 0.0),
+                    -history.get(n, 0.0),
+                    order_index[n],
+                ),
+            ):
+                if name not in known:
+                    known.add(name)
+                    ranked.append(dict(id=name, code="ACTIVE_SEARCH",
+                                       reason="在原负载上主动探索允许范围内尚未验证的代表性策略。"))
+        # S1: with a gpu_only incumbent, exhaust same-tier zero-restart GPU policies before
+        # cross-tier CPU offload (restart + PCIe cost), unless a GPU pressure rule fired.
+        gpu_pressure = any(
+            isinstance(f, dict) and f.get("id") == "capacity_pressure" and f.get("status") == "triggered"
+            for f in (monitoring.get("findings") or [])
+        ) or any(isinstance(i, dict) and i.get("code") == "TRIAL_CPU_OFFLOAD" for i in window_ranked)
+        tested_gpu_now = search.get("tested_gpu") or set()
+        incumbent_gpu_now = config.get("gpu_policy", "gpu_lru")
+        pending_gpu = [p for p in gpu_policies
+                       if p in GPU_POLICIES and p != incumbent_gpu_now and p not in tested_gpu_now]
+        if config.get("policy") == "gpu_only" and pending_gpu and not gpu_pressure:
+            def _same_tier(item):
+                return isinstance(item, dict) and item.get("id") in GPU_POLICIES and item.get("id") in gpu_policies
+            ranked = [i for i in ranked if _same_tier(i)] + [i for i in ranked if not _same_tier(i)]
     blocked = free is None or offload_floor is None or free < offload_floor
     if search.get("screen"):
         host = (evidence.get("metrics") or {}).get("host_available_mb_min") or {}
@@ -154,13 +240,22 @@ def _window_candidate(config, analysis, budgets):
     selection = analysis["selection"] = {
         "source_run_id": advice.get("run_id"), "window_seconds": evidence.get("window_seconds"),
         "start": evidence.get("start"), "end": evidence.get("end"), "samples": evidence.get("samples"),
-        "preview": (list(evidence.get("ranked") or []) or [None])[0], "skipped": skipped,
+        "decision_mode": decision_mode,
+        "preview": (window_ranked or [None])[0], "skipped": skipped,
         "case_reuse": evidence.get("case_reuse"), "cost_warning": evidence.get("cost_warning"),
         "metrics": {name: (row.get("value") if isinstance(row, dict) else row) for name, row in ev_metrics.items()},
         "block_reuse": evidence.get("block_reuse"),
     }
-    policies = search.get("policies") or []
-    gpu_policies = search.get("gpu_policies") or []
+    if replay_summary is not None:
+        selection["offline_replay"] = replay_summary
+    elif isinstance(offline_replay, dict):
+        selection["offline_replay"] = {
+            "source_run_id": offline_replay.get("source_run_id"),
+            "status": offline_replay.get("status"),
+            "trace_source": offline_replay.get("trace_source"),
+            "recommended_gpu": list(offline_replay.get("recommended_gpu") or []),
+            "recommended_cpu": list(offline_replay.get("recommended_cpu") or []),
+        }
     mismatched = search.get("mismatched") or set()
     tested_gpu = search.get("tested_gpu") or set()
     tested = search.get("tested") or set()
@@ -171,7 +266,7 @@ def _window_candidate(config, analysis, budgets):
         name = item["id"]
         gpu = name in GPU_POLICIES
         disable = name == "gpu_only"
-        if live and (gpu or disable):
+        if live and disable:
             skipped.append(dict(item, skip="需重启推理服务"))
             continue
         if (gpu and name not in gpu_policies) or (
@@ -267,7 +362,7 @@ def propose_multi(config, analysis, budgets):
     thresholds = profile.get("thresholds") if isinstance(profile.get("thresholds"), dict) else {}
     offload_floor = thresholds.get("host_available_mb_for_offload")
     can_offload = free is not None and offload_floor is not None and free >= offload_floor
-    if not search.get("live") and (config.get("policy") == "gpu_only" or can_offload):
+    if config.get("policy") == "gpu_only" or can_offload:
         for gpu_policy in search.get("gpu_policies", []):
             if gpu_policy not in tested_gpu:
                 return dict(config, gpu_policy=gpu_policy), "compare_gpu_eviction_at_fixed_capacity" + caveat
@@ -290,25 +385,80 @@ def propose_multi(config, analysis, budgets):
     return None, "candidates_exhausted"
 
 
+NONDETERMINISTIC_VERBATIM_STRICT = 0.95
+NONDETERMINISTIC_VERBATIM_MIN = 0.80
+NONDETERMINISTIC_SIMILARITY_MIN = 0.92
+
+
+def nondeterministic_drift_acceptable(verbatim_rate, similarity_rate=None, *,
+                                      min_nondeterministic_consistency=NONDETERMINISTIC_VERBATIM_STRICT):
+    """FP16 cache-hit micro drift: >=95% verbatim, or >=80% verbatim with >=92% mean similarity."""
+    if not _finite_number(verbatim_rate):
+        return False
+    if verbatim_rate >= min_nondeterministic_consistency:
+        return True
+    return (verbatim_rate >= NONDETERMINISTIC_VERBATIM_MIN and _finite_number(similarity_rate)
+            and similarity_rate >= NONDETERMINISTIC_SIMILARITY_MIN)
+
+
+def strict_output_required(*runs):
+    """batch_invariant or expected_output checks demand byte-identical outputs."""
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        if (run.get("config") or {}).get("batch_invariant"):
+            return True
+        if ((run.get("output_completeness") or {}).get("checked") or 0) > 0:
+            return True
+    return False
+
+
+def _pair_outputs_acceptable(pair, base, candidate, *, min_nondeterministic_consistency=NONDETERMINISTIC_VERBATIM_STRICT):
+    if base.get("output_digest") and base.get("output_digest") == candidate.get("output_digest"):
+        return True
+    # When batch_invariant is disabled on free-text workloads (no expected_output),
+    # tolerate FP16 cache-hit micro drift; real corruption / rewrites stay rejected.
+    if strict_output_required(base, candidate):
+        return False
+    return nondeterministic_drift_acceptable(
+        pair.get("output_consistency_rate"), pair.get("output_similarity_rate"),
+        min_nondeterministic_consistency=min_nondeterministic_consistency,
+    )
+
+
 def score_pair(pair):
-    """Equal weight for startup, completion and capacity. Count throughput once."""
+    """Combine main-path (P50) and tail (P95) latency with throughput; count throughput once."""
     a, b = (pair[k]["request_summary"] for k in ("baseline", "candidate"))
     def change(key):
         return 100 * (b[key] - a[key]) / a[key]
-    ttft = -change("client_ttft_ms_p95")
+    ttft_p95 = -change("client_ttft_ms_p95")
+    if _finite_positive(a.get("client_ttft_ms_p50")) and _finite_positive(b.get("client_ttft_ms_p50")):
+        ttft_p50 = -change("client_ttft_ms_p50")
+        ttft = 0.6 * ttft_p50 + 0.4 * ttft_p95
+    else:
+        ttft_p50 = None
+        ttft = ttft_p95
     phases = pair.get("phase_gains") or []
     if phases:
         # A strong phase must not hide a weak phase in the TTFT component.
         ttft = min(ttft, *phases)
-    end = -change("client_e2e_ms_p95")
+    end_p95 = -change("client_e2e_ms_p95")
+    if _finite_positive(a.get("client_e2e_ms_p50")) and _finite_positive(b.get("client_e2e_ms_p50")):
+        end_p50 = -change("client_e2e_ms_p50")
+        end = 0.6 * end_p50 + 0.4 * end_p95
+    else:
+        end_p50 = None
+        end = end_p95
     tokens = change("successful_output_tokens_per_second")
     requests = change("successful_requests_per_second")
     capacity = (tokens + requests) / 2
-    return dict(ttft=ttft, e2e=end, tokens=tokens, requests=requests, throughput=capacity,
+    return dict(ttft=ttft, ttft_p50=ttft_p50, ttft_p95=ttft_p95,
+                e2e=end, e2e_p50=end_p50, e2e_p95=end_p95,
+                tokens=tokens, requests=requests, throughput=capacity,
                 score=(ttft + end + capacity) / 3)
 
 
-def evaluate_pairs(pairs, threshold, *, balanced=False):
+def evaluate_pairs(pairs, threshold, *, balanced=False, allow_dirty_worktree=False):
     gains = []
     if not pairs:
         return "inconclusive", "insufficient_paired_repeats", gains
@@ -317,7 +467,8 @@ def evaluate_pairs(pairs, threshold, *, balanced=False):
         base, candidate = pair["baseline"], pair["candidate"]
         for run in (base, candidate):
             ids = run["identities"]
-            if ids != identity or ids["git_worktree_dirty"] is not False or any(v is None for v in ids.values()):
+            dirty_bad = (not allow_dirty_worktree) and (ids["git_worktree_dirty"] is not False)
+            if ids != identity or dirty_bad or any(v is None for v in ids.values()):
                 return "inconclusive", "unverified_or_changed_experiment_identity", gains
             metrics = run["request_summary"]
             if (metrics["successful_requests"] < 100 or metrics["successful_requests"] != run["config"]["requests"]
@@ -325,7 +476,7 @@ def evaluate_pairs(pairs, threshold, *, balanced=False):
                 return "inconclusive", "insufficient_successful_requests", gains
         if base["config"].get("concurrency", 1) != candidate["config"].get("concurrency", 1):
             return "inconclusive", "load_change_diagnostic_only", gains
-        if not base["output_digest"] or base["output_digest"] != candidate["output_digest"]:
+        if not _pair_outputs_acceptable(pair, base, candidate):
             return "inconclusive", "output_mismatch", gains
         if base["config"].get("gpu_policy", "gpu_lru") != candidate["config"].get("gpu_policy", "gpu_lru"):
             for run in (base, candidate):
@@ -476,7 +627,7 @@ def evaluate_quick_pair(pairs, threshold=5.0):
                     "req_s_gain_pct": req_s_gains,
                     "pairs": pair_details,
                 }
-        if not base.get("output_digest") or base["output_digest"] != candidate.get("output_digest"):
+        if not _pair_outputs_acceptable(pair, base, candidate):
             return "inconclusive", "output_mismatch", {
                 "ttft_p95_gain_pct": gains,
                 "throughput_gain_pct": throughput_gains,
@@ -539,6 +690,13 @@ def evaluate_quick_pair(pairs, threshold=5.0):
                 "pairs": pair_details,
             }
         ttft_gain = (ttft_a - ttft_b) / ttft_a * 100.0
+        p50_a, p50_b = before.get("client_ttft_ms_p50"), after.get("client_ttft_ms_p50")
+        if _finite_positive(p50_a) and _finite_positive(p50_b):
+            ttft_p50_gain = (p50_a - p50_b) / p50_a * 100.0
+            effective_ttft_gain = 0.6 * ttft_p50_gain + 0.4 * ttft_gain
+        else:
+            ttft_p50_gain = None
+            effective_ttft_gain = ttft_gain
         tok_gain = (tok_b - tok_a) / tok_a * 100.0
         req_a = before.get("successful_requests_per_second")
         req_b = after.get("successful_requests_per_second")
@@ -547,12 +705,14 @@ def evaluate_quick_pair(pairs, threshold=5.0):
         throughput_gains.append(tok_gain)
         if req_gain is not None:
             req_s_gains.append(req_gain)
-        passed = _balanced_pair_passes(ttft_gain, tok_gain, threshold)
+        passed = _balanced_pair_passes(effective_ttft_gain, tok_gain, threshold) and ttft_gain >= -threshold - 1e-9
         pair_details.append({
             "repeat": pair.get("repeat"),
             "baseline_ttft_p95_ms": ttft_a,
             "candidate_ttft_p95_ms": ttft_b,
             "ttft_p95_gain_pct": ttft_gain,
+            "ttft_p50_gain_pct": ttft_p50_gain,
+            "effective_ttft_gain_pct": effective_ttft_gain,
             "baseline_tok_s": tok_a,
             "candidate_tok_s": tok_b,
             "throughput_gain_pct": tok_gain,

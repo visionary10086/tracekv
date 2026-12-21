@@ -44,7 +44,7 @@ def get_resource(url, timeout):
 
 
 def request_one(base_url, model, item, index, max_tokens, timeout, seed=0, *, disable_thinking=False,
-                cache_salt=None):
+                cache_salt=None, temperature: float = 0, top_p: float | None = None):
     start = time.perf_counter()
     wall_start = time.time()
     def stamp():
@@ -56,9 +56,11 @@ def request_one(base_url, model, item, index, max_tokens, timeout, seed=0, *, di
               "prompt_tokens": None, "output_text": "", "finish_reason": None,
               "first_content_at_utc": None, "last_content_at_utc": None, "stream_done_at_utc": None,
               "client_tpot_estimate_ms": None, "inter_content_chunk_gaps_ms": []}
-    payload = {"model": model, "messages": item["messages"], "temperature": 0,
+    payload = {"model": model, "messages": item["messages"], "temperature": temperature,
                "max_tokens": max_tokens, "stream": True, "seed": seed,
                "stream_options": {"include_usage": True}}
+    if top_p is not None:
+        payload["top_p"] = top_p
     if disable_thinking:
         payload["chat_template_kwargs"] = {"enable_thinking": False}
     if cache_salt:
@@ -145,14 +147,47 @@ def prompt_groups(records):
     return result
 
 
+def _is_valid_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _has_unclosed_think(text: str) -> bool:
+    last_open = text.rfind("<think>")
+    if last_open == -1:
+        return False
+    last_close = text.rfind("</think>")
+    return last_open > last_close
+
+
+def _is_complete_output(record: dict) -> bool:
+    if not record.get("success"):
+        return False
+    if record.get("finish_reason") != "stop":
+        return False
+    text = record.get("output_text")
+    if not isinstance(text, str) or not text.strip():
+        return False
+    return not _has_unclosed_think(text)
+
+
 def summarize(records, elapsed):
-    good = [r for r in records if r["success"]]
-    ttft = [r["ttft_ms"] for r in good if r["ttft_ms"] is not None]
-    e2e = [r["e2e_ms"] for r in good]
-    complete_usage = bool(good) and all(r["completion_tokens"] is not None for r in good)
+    good = [r for r in records if r.get("success")]
+    ttft = [r["ttft_ms"] for r in good if r.get("ttft_ms") is not None]
+    e2e = [r["e2e_ms"] for r in good if r.get("e2e_ms") is not None]
+    complete_usage = bool(good) and all(r.get("completion_tokens") is not None for r in good)
     total_tokens = sum(r["completion_tokens"] for r in good) if complete_usage else None
     tpot = [r["client_tpot_estimate_ms"] for r in good if r.get("client_tpot_estimate_ms") is not None]
     gaps = [gap for r in good for gap in r.get("inter_content_chunk_gaps_ms", [])]
+    prompt_vals = [r["prompt_tokens"] for r in good if _is_valid_number(r.get("prompt_tokens"))]
+    completion_vals = [r["completion_tokens"] for r in good if _is_valid_number(r.get("completion_tokens"))]
+    avg_prompt_tokens = sum(prompt_vals) / len(prompt_vals) if prompt_vals else None
+    avg_completion_tokens = sum(completion_vals) / len(completion_vals) if completion_vals else None
+    output_completeness_rate = (
+        sum(1 for r in records if _is_complete_output(r)) / len(records) if records else None
+    )
+    is_short_probe_like = (
+        avg_completion_tokens <= 4 if avg_completion_tokens is not None else None
+    )
     return {
         "by_prompt_tokens": prompt_groups(good),
         "client_tpot_estimate_ms_p50": percentile(tpot, 50),
@@ -165,6 +200,10 @@ def summarize(records, elapsed):
         "successful_requests_per_second": len(good) / elapsed if elapsed > 0 else None,
         "successful_output_tokens": total_tokens,
         "successful_output_tokens_per_second": total_tokens / elapsed if total_tokens is not None and elapsed > 0 else None,
+        "avg_prompt_tokens": avg_prompt_tokens,
+        "avg_completion_tokens": avg_completion_tokens,
+        "output_completeness_rate": output_completeness_rate,
+        "is_short_probe_like": is_short_probe_like,
         "client_ttft_ms_p50": percentile(ttft, 50), "client_ttft_ms_p95": percentile(ttft, 95),
         "client_e2e_ms_p50": percentile(e2e, 50), "client_e2e_ms_p95": percentile(e2e, 95),
         "small_sample_warning": len(good) < 100,

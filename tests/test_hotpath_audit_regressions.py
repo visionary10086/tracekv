@@ -332,30 +332,29 @@ class TestOptimizerOffloadAndLifecycleRegressions(unittest.TestCase):
             rem = ctrl._compute_remaining_candidates()
             self.assertTrue(len(rem) >= 1)
 
-            # _check_baseline_output must not mutate diagnostics/best_config if rebuild is paused
+            # _check_baseline_output must never mutate best_config or launch initial_rebuilt
             ctrl.state["initial"] = {
                 "run_id": "r0",
                 "config": {"policy": "gpu_only", "gpu_policy": "gpu_lru", "cpu_kv_blocks": 0,
                            "model_path": "/m", "workload_path": "workloads/smoke.jsonl",
                            "requests": 1, "max_tokens": 8},
-                "output_completeness": {"all_complete": False, "all_truncated": True, "total": 1, "unclosed_think": 1},
+                "output_completeness": {
+                    "all_complete": False, "all_truncated": True, "total": 1,
+                    "successful": 1, "truncated": 1, "unclosed_think": 1,
+                },
             }
             ctrl.state["diagnostics"] = []
-            with mock.patch("app.optimization._can_disable_thinking", return_value=True), \
-                 mock.patch("app.optimization.validate_config", side_effect=lambda c: c), \
-                 mock.patch.object(ctrl, "measure", side_effect=StopTask("paused", "user_paused")):
-                with self.assertRaises(StopTask):
+            with mock.patch.object(ctrl, "measure") as measure_mock, \
+                 mock.patch.object(ctrl, "save") as save_mock:
+                with self.assertRaises(StopTask) as ctx:
                     ctrl._check_baseline_output()
-            self.assertEqual(ctrl.state["diagnostics"], [])
+            self.assertEqual((ctx.exception.status, ctx.exception.reason), ("completed", "output_incomplete_or_truncated"))
+            measure_mock.assert_not_called()
+            save_mock.assert_called_once()
+            self.assertEqual(len(ctrl.state["diagnostics"]), 1)
+            self.assertEqual(ctrl.state["diagnostics"][0]["kind"], "output_protection_blocked")
+            self.assertFalse(ctrl.state["diagnostics"][0]["mutated"])
             self.assertNotIn("discarded_initial", ctrl.state)
-            self.assertFalse(ctrl.state["best_config"].get("disable_thinking"))
-
-            with mock.patch("app.optimization._can_disable_thinking", return_value=True), \
-                 mock.patch("app.optimization.validate_config", side_effect=lambda c: c), \
-                 mock.patch.object(ctrl, "measure", return_value=dict(ctrl.state["initial"], run_id="r1")), \
-                 mock.patch.object(ctrl, "save"):
-                with self.assertRaises(StopTask):
-                    ctrl._check_baseline_output()
             self.assertEqual(ctrl.state["initial"]["run_id"], "r0")
             self.assertFalse(ctrl.state["best_config"].get("disable_thinking"))
 

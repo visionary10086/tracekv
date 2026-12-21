@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from collector import managed, system
 from collector.ebpf.protocol import frame, status_frame
-from policy.gpu import GPUFreeQueue, install_queue, read_counters, COUNTERS
+from policy.gpu import GPUFreeQueue, install_queue, read_counters, COUNTERS, MISS_LIMIT
 from tools import live_cache, run_full_experiment
 
 
@@ -72,14 +72,14 @@ class Components(unittest.TestCase):
             for _ in range(10):
                 self.assertFalse(q.request_finished(0))
             q.request_finished(32)
-            for _ in range(3):
+            for _ in range(MISS_LIMIT - 1):
                 self.assertFalse(q.request_finished(0))
             q.request_finished(16)
             hot = blocks[-1]
             q.remove(hot)
             hot.ref_cnt = 1
             q.record_hits([[hot]])
-            for _ in range(4):
+            for _ in range(MISS_LIMIT):
                 self.assertFalse(q.request_finished(0))
             self.assertIs(q.index, old)
             hot.ref_cnt = 0

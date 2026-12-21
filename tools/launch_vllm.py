@@ -129,6 +129,15 @@ def main():
     if args.gpu_policy:
         command += ["--scheduler-cls", "tracekv_gpu.TraceKVGPUScheduler", "--no-async-scheduling"]
         env.update(TRACEKV_GPU_POLICY=args.gpu_policy, TRACEKV_GPU_TRACE_DIR=str(args.out.resolve()))
+        gpu_socket = os.environ.get("TRACEKV_GPU_POLICY_SOCKET")
+        if gpu_socket:
+            env["TRACEKV_GPU_POLICY_SOCKET"] = gpu_socket
+        else:
+            env.pop("TRACEKV_GPU_POLICY_SOCKET", None)
+    elif env is not None:
+        env.pop("TRACEKV_GPU_POLICY_SOCKET", None)
+    if args.cpu_kv_blocks is None and env is not None:
+        env.pop("TRACEKV_POLICY_SOCKET", None)
     args.out.mkdir(parents=True, exist_ok=False)
     manifest = {"started_at_utc": datetime.now(timezone.utc).isoformat(),
                 "vllm_version": version, "python": sys.version, "command": command, "gpu_policy": args.gpu_policy,

@@ -1,0 +1,20 @@
+{
+  "model_path": "/opt/tracekv/models/Qwen3-8B-AWQ",
+  "workload_path": "workloads/kv-hotspot-revisit.jsonl",
+  "policy": "gpu_only",
+  "gpu_policy": "gpu_lru",
+  "gpu_kv_blocks": 33,
+  "cpu_kv_blocks": 0,
+  "max_model_len": 512,
+  "max_num_seqs": 1,
+  "requests": 48,
+  "concurrency": 1,
+  "warmup": 1,
+  "max_tokens": 64,
+  "disable_thinking": true,
+  "trace_profile": "sampling",
+  "sample_interval_ms": 250,
+  "batch_invariant": false,
+  "seed": 42,
+  "port": 18197
+}

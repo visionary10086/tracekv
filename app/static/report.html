@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TraceKV — 趋势曲线与报告</title>
-  <link rel="stylesheet" href="/static/style.css?v=15">
+  <link rel="stylesheet" href="/static/style.css?v=16">
 </head>
 <body data-page="report">
   <div class="app-shell">
@@ -170,6 +170,21 @@
         </div>
       </section>
 
+      <!-- 完整性能指标与阶段耗时拆解 -->
+      <section id="rpt-metrics-section" class="glass-card is-compact" aria-label="完整性能指标与阶段耗时拆解">
+        <div class="section-head">
+          <div>
+            <h2>完整性能指标与阶段耗时拆解</h2>
+            <span class="section-sub">覆盖首字/端到端/单 Token 分位延迟、输出完整性、常驻复用与各阶段耗时占比</span>
+          </div>
+          <div id="rpt-metrics-badges" class="topbar-actions"></div>
+        </div>
+        <div id="rpt-short-probe-badge" class="probe-notice mb-3" hidden>短输出探测负载（仅代表前缀缓存/TTFT，不代表正常对话 E2E）</div>
+        <div id="rpt-metrics-grid" class="metrics-detail-grid"></div>
+        <div id="rpt-timing-strip" class="timing-strip mt-3" hidden></div>
+        <div id="rpt-comparison-summary" class="glass-inset mt-3 text-xs" hidden></div>
+      </section>
+
       <!-- 问题高亮与单次量化对比图 -->
       <section class="grid-2">
         <article id="report-issues-section" class="glass-card">
@@ -313,6 +328,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=29"></script>
+  <script src="/static/app.js?v=30"></script>
 </body>
 </html>

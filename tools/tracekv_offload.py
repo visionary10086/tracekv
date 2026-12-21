@@ -31,12 +31,13 @@ def serialized(method):
 class PolicyOffloadingManager(LRUOffloadingManager):
     def __init__(self, backend, algorithm, enable_events=False, seed=0):
         super().__init__(backend, enable_events)
+        self._seed = seed
         self.replacement = ReplacementPolicy(algorithm, seed)
         self.lock = threading.RLock()
         self.version = 0
 
     @serialized
-    def switch_policy(self, algorithm):
+    def switch_policy(self, algorithm, *, reset_cache=False):
         if algorithm not in ALGORITHMS:
             raise ValueError("Unsupported cache policy")
         if any(not b.is_ready or b.ref_cnt for b in self.blocks.values()):
@@ -44,7 +45,38 @@ class PolicyOffloadingManager(LRUOffloadingManager):
         if self.blocks.keys() != self.replacement.entries.keys():
             raise RuntimeError("Cache metadata mismatch")
         previous = self.replacement.algorithm
-        if previous != algorithm:
+        cache_reset = False
+        if reset_cache:
+            evicted_hashes = list(self.blocks.keys())
+            for block in self.blocks.values():
+                if hasattr(self.backend, "free"):
+                    self.backend.free(getattr(block, "block", block))
+            self.blocks.clear()
+            if (hasattr(self.backend, "allocated_blocks_free_list")
+                    and hasattr(self.backend, "num_allocated_blocks")):
+                if len(self.backend.allocated_blocks_free_list) != self.backend.num_allocated_blocks:
+                    raise RuntimeError("CPU backend free list mismatch during cache reset")
+                self.backend.allocated_blocks_free_list.clear()
+                self.backend.num_allocated_blocks = 0
+            if (hasattr(self.backend, "num_blocks")
+                    and hasattr(self.backend, "get_num_free_blocks")
+                    and self.backend.get_num_free_blocks() != self.backend.num_blocks):
+                raise RuntimeError("CPU backend free blocks did not recover after cache reset")
+            if self.events is not None and evicted_hashes:
+                try:
+                    from vllm.v1.kv_offload.abstract import OffloadingEvent
+                    self.events.append(OffloadingEvent(
+                        block_hashes=evicted_hashes,
+                        block_size=self.backend.block_size,
+                        medium=self.backend.medium,
+                        removed=True,
+                    ))
+                except Exception:
+                    pass
+            self.replacement = ReplacementPolicy(algorithm, self._seed)
+            self.version += 1
+            cache_reset = True
+        elif previous != algorithm:
             new = self.replacement.switched(algorithm)
             if algorithm == "lru":
                 for key in new.entries:
@@ -52,7 +84,8 @@ class PolicyOffloadingManager(LRUOffloadingManager):
             self.replacement = new
             self.version += 1
         return dict(previous=previous, algorithm=algorithm, version=self.version,
-                    occupied_blocks=len(self.blocks), pid=os.getpid())
+                    occupied_blocks=len(self.blocks), cache_reset=cache_reset,
+                    pid=os.getpid())
 
     @serialized
     def lookup(self, block_hashes):

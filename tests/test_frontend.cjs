@@ -76,7 +76,7 @@ function renderers(events = [], custom = {}) {
   };
   const app = fs.readFileSync(path.join(__dirname, "../app/static/app.js"), "utf8");
   vm.runInNewContext(app.replace("// ---------- Bootstrap ----------",
-    "globalThis.render = { state, collectOptimizationOptions, renderTrials, drawReportChart, renderHomeDeltaStrip, refreshHomeTimeline, cacheLabel, fmtNum, fmtSignedPct, drawLineSeriesChart, drawEvents, drawTrendChart, enqueueLoopSteps, runMonitorTick, openRunDetailDrawer, isCacheableStatus, withButtonBusy };"), context);
+    "globalThis.render = { state, collectOptimizationOptions, applyPresetToForm, applyLaunchPreset, renderTrials, drawReportChart, renderHomeDeltaStrip, refreshHomeTimeline, cacheLabel, fmtNum, fmtSignedPct, drawLineSeriesChart, drawEvents, drawTrendChart, enqueueLoopSteps, runMonitorTick, openRunDetailDrawer, isCacheableStatus, withButtonBusy, runPhaseLabel, decisionBadgeMeta, decisionLabel, toneForDecision, applyDecisionBadge, renderTimingSummary, renderOfflineReplays, renderReportMetricsPanel };"), context);
   return { nodes, context, ...context.render };
 }
 
@@ -413,4 +413,216 @@ test("isCacheableStatus only caches terminal immutable statuses and withButtonBu
   );
   assert.equal(btn.disabled, false);
   assert.equal(btn.dataset.busy, undefined);
+});
+
+test("collectOptimizationOptions collects live, decision_mode, use_offline_replay and defaults auto_token_limit to 0", () => {
+  const r = renderers([], {
+    nodes: {
+      "#opt-strategy": { value: "adaptive_multi" },
+      "#opt-window": { value: "60" },
+      "#gpu-candidates": { value: "gpu_lru,gpu_lfu" },
+      "#cpu-candidates": { value: "cpu_lru" },
+      "#opt-live": { checked: true },
+      "#opt-decision-mode": { value: "conservative" },
+      "#opt-offline-replay": { checked: true },
+      "#opt-token-limit": { value: "" },
+    },
+  });
+  const o = r.collectOptimizationOptions();
+  assert.equal(o.live, true);
+  assert.equal(o.decision_mode, "conservative");
+  assert.equal(o.use_offline_replay, true);
+  assert.equal(o.auto_token_limit, 0);
+
+  r.applyLaunchPreset({
+    mode: "long_auto_loop",
+    optimization_options: {
+      strategy: "adaptive_multi",
+      gpu_policies: ["gpu_lru", "gpu_lfu"],
+      policies: ["cpu_lru"],
+      live: true,
+      decision_mode: "active_explore",
+      use_offline_replay: false,
+      auto_token_limit: 128,
+    },
+  });
+  assert.equal(r.nodes["#opt-live"].checked, true);
+  assert.equal(r.nodes["#opt-decision-mode"].value, "active_explore");
+  assert.equal(r.nodes["#opt-offline-replay"].checked, false);
+  assert.equal(r.nodes["#opt-token-limit"].value, "0");
+  assert.equal(r.nodes["#opt-strategy"].value, "adaptive_multi");
+});
+
+test("collectOptimizationOptions forces live=false for adaptive_lru even when #opt-live is checked", () => {
+  const r = renderers([], {
+    nodes: {
+      "#opt-strategy": { value: "adaptive_lru" },
+      "#opt-live": { checked: true },
+      "#opt-token-limit": { value: "" },
+    },
+  });
+  const o = r.collectOptimizationOptions();
+  assert.equal(o.strategy, "adaptive_lru");
+  assert.equal(o.live, false);
+  r.nodes["#opt-strategy"].value = "adaptive_multi";
+  r.nodes["#gpu-candidates"] = { value: "gpu_lru,gpu_lfu" };
+  r.nodes["#opt-window"] = { value: "60" };
+  assert.equal(r.collectOptimizationOptions().live, true);
+});
+
+test("three baseline conclusions render distinct labels and pill classes", () => {
+  const { decisionBadgeMeta, toneForDecision, applyDecisionBadge, runPhaseLabel } = renderers();
+  const best = decisionBadgeMeta("baseline_verified_best");
+  const noGain = decisionBadgeMeta("no_significant_gain");
+  const uncompared = decisionBadgeMeta("insufficient_evidence_uncompared");
+  const provisional = decisionBadgeMeta("provisional_adopt");
+
+  assert.notEqual(best.label, noGain.label);
+  assert.notEqual(noGain.label, uncompared.label);
+  assert.notEqual(best.label, uncompared.label);
+  assert.notEqual(best.pillClass, noGain.pillClass);
+  assert.notEqual(noGain.pillClass, uncompared.pillClass);
+  assert.notEqual(best.pillClass, uncompared.pillClass);
+  assert.equal(toneForDecision("baseline_verified_best"), "pill-info");
+  assert.equal(toneForDecision("no_significant_gain"), "pill-indigo");
+  assert.equal(toneForDecision("insufficient_evidence_uncompared"), "pill-warn");
+  assert.equal(provisional.pillClass, "pill-teal");
+  assert.equal(runPhaseLabel("switching_policy"), "切换策略与隔离缓存");
+
+  const target = { dataset: {}, children: [], replaceChildren(...c) { this.children = c; } };
+  applyDecisionBadge(target, "baseline_verified_best");
+  assert.equal(target.dataset.decision, "baseline_verified_best");
+  assert.match(JSON.stringify(target.children), /pill-info/);
+  assert.match(JSON.stringify(target.children), /当前基线表现最佳/);
+});
+
+test("renderTrials renders offline_replays ranking summary and timing_summary with reuse counts", () => {
+  const r = renderers();
+  const body = {
+    nodes: [],
+    replaceChildren(...nodes) {
+      this.nodes = nodes;
+      this.serialized = JSON.stringify(nodes);
+    },
+  };
+  const box = { dataset: { task: "opt-replay" }, querySelector: (sel) => (sel === ".collapse-body" ? body : null) };
+  r.renderTrials(box, {
+    kind: "optimization",
+    id: "opt-replay",
+    basic: { status: "completed", final_decision: { decision: "baseline_verified_best" } },
+    timing_summary: {
+      total_server_startup_seconds: 18.4,
+      total_policy_switch_seconds: 1.2,
+      total_warmup_seconds: 3.0,
+      total_measurement_seconds: 42.5,
+      total_analysis_seconds: 0.9,
+      reused_server_runs: 5,
+      cold_start_runs: 1,
+    },
+    offline_replays: [
+      {
+        source_run_id: "run-base-1",
+        status: "completed",
+        trace_source: "vllm_kv_trace",
+        total_accesses: 1200,
+        unique_blocks: 180,
+        elapsed_ms: 14.6,
+        recommended_gpu: "gpu_lfu",
+        recommended_cpu: "cpu_lru",
+        gpu_results: [
+          { policy: "gpu_lru", hit_rate: 0.62, hit_rate_delta_vs_incumbent: 0, evicted_blocks: 45 },
+          { policy: "gpu_lfu", hit_rate: 0.71, hit_rate_delta_vs_incumbent: 0.09, evicted_blocks: 31 },
+        ],
+        cpu_results: [
+          { policy: "cpu_lru", hit_rate: 0.84, hit_rate_delta_vs_incumbent: 0.13, evicted_blocks: 12 },
+        ],
+        limitations: "离线回放不计入显存带宽抖动",
+      },
+    ],
+  });
+
+  assert.match(body.serialized, /离线 KV 轨迹回放预筛/);
+  assert.match(body.serialized, /零推理预筛，最终以真实推理验证为准/);
+  assert.match(body.serialized, /vllm_kv_trace/);
+  assert.match(body.serialized, /14\.6 ms/);
+  assert.match(body.serialized, /gpu_lfu/);
+  assert.match(body.serialized, /71\.0%/);
+  assert.match(body.serialized, /\+9\.0%/);
+  assert.match(body.serialized, /模型初始化 18\.4s/);
+  assert.match(body.serialized, /实际推理测量 42\.5s/);
+  assert.match(body.serialized, /常驻复用 5 次/);
+});
+
+test("renderReportMetricsPanel handles short_probe badge and missing/null metrics without throwing", () => {
+  const makeBox = () => ({
+    hidden: false,
+    children: [],
+    textContent: "",
+    replaceChildren(...c) { this.children = c; },
+  });
+  const nodes = {
+    "#rpt-metrics-badges": makeBox(),
+    "#rpt-short-probe-badge": makeBox(),
+    "#rpt-metrics-grid": makeBox(),
+    "#rpt-timing-strip": makeBox(),
+    "#rpt-comparison-summary": makeBox(),
+  };
+  const { renderReportMetricsPanel } = renderers([], { nodes });
+
+  // Null / legacy payload must render "--" safely without throwing
+  renderReportMetricsPanel({
+    basic: {
+      ttft_p50_ms: null,
+      ttft_p95_ms: undefined,
+      e2e_p50_ms: null,
+      e2e_p95_ms: null,
+      tpot_p50_ms: null,
+      tpot_p95_ms: null,
+      throughput_tok_s: null,
+      avg_prompt_tokens: null,
+      avg_completion_tokens: null,
+      output_completeness_rate: null,
+      output_consistency_rate: null,
+      is_short_probe_like: false,
+    },
+    timing_summary: null,
+  });
+  assert.equal(nodes["#rpt-short-probe-badge"].hidden, true);
+  assert.equal(nodes["#rpt-timing-strip"].hidden, true);
+  assert.match(JSON.stringify(nodes["#rpt-metrics-grid"].children), /-- \/ --/);
+
+  // Short-probe workload triggers the soft notice badge
+  renderReportMetricsPanel({
+    decision_mode: "active_explore",
+    output_protection: { enforced: true, auto_mutation_disabled: true },
+    basic: {
+      ttft_p50_ms: 42.3,
+      ttft_p95_ms: 68.5,
+      e2e_p50_ms: 120.0,
+      e2e_p95_ms: 185.2,
+      tpot_p50_ms: 12.1,
+      tpot_p95_ms: 15.4,
+      throughput_tok_s: 88.6,
+      throughput_req_s: 4.2,
+      avg_prompt_tokens: 256,
+      avg_completion_tokens: 16,
+      output_completeness_rate: 1.0,
+      output_consistency_rate: 0.98,
+      is_short_probe_like: true,
+      workload_category: "short_probe",
+    },
+    timing_summary: {
+      reused_server: true,
+      server_startup_seconds: 0,
+      policy_switch_seconds: 0.6,
+      warmup_seconds: 1.2,
+      measurement_seconds: 15.4,
+      analysis_seconds: 0.3,
+    },
+  });
+  assert.equal(nodes["#rpt-short-probe-badge"].hidden, false);
+  assert.match(nodes["#rpt-short-probe-badge"].textContent, /短输出探测负载/);
+  assert.equal(nodes["#rpt-timing-strip"].hidden, false);
+  assert.match(JSON.stringify(nodes["#rpt-metrics-badges"].children), /模型输出保护已生效/);
+  assert.match(JSON.stringify(nodes["#rpt-metrics-badges"].children), /常驻复用 · 免重载/);
 });

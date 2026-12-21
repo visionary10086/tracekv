@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TraceKV — 实验工作台与主页预设</title>
-  <link rel="stylesheet" href="/static/style.css?v=15">
+  <link rel="stylesheet" href="/static/style.css?v=16">
 </head>
 <body data-page="experiments">
   <div class="app-shell">
@@ -286,6 +286,31 @@
               <input id="batch-cpu-blocks" class="glass-input num" type="number" value="72" min="1" max="100000">
             </label>
             <div id="opt-options-row" hidden>
+              <div id="opt-output-protection-banner" class="protection-banner span-4" role="status">
+                <span class="pill pill-info">输出保护</span>
+                <span>模型输出保护已启用：优化器绝不自动修改思考模式、max_tokens 或测试负载。</span>
+              </div>
+              <label class="field-group span-2" id="opt-live-row">
+                <span class="field-label">模型常驻复用 (live)</span>
+                <span class="inline-check">
+                  <input id="opt-live" type="checkbox" checked>
+                  <span>模型仅加载一次，运行时切换 GPU/CPU 策略并清空缓存隔离对照</span>
+                </span>
+              </label>
+              <label class="field-group span-2" id="opt-offline-replay-row">
+                <span class="field-label">离线轨迹回放预筛 (use_offline_replay)</span>
+                <span class="inline-check">
+                  <input id="opt-offline-replay" type="checkbox" checked>
+                  <span>零推理开销下用历史 KV 轨迹预筛候选策略，优先对照高潜力配置</span>
+                </span>
+              </label>
+              <label class="field-group span-2" id="opt-decision-mode-row">
+                <span class="field-label">决策模式 (decision_mode)</span>
+                <select id="opt-decision-mode" class="glass-select">
+                  <option value="active_explore" selected>主动探索模式（证据不足时优先经离线回放筛选代表性候选做对照）</option>
+                  <option value="conservative">保守运行模式（仅在规则或离线回放有明确证据时切换）</option>
+                </select>
+              </label>
               <label class="field-group span-2" id="opt-quick-explore-row">
                 <span class="field-label">快速探索模式 (quick_explore)</span>
                 <span class="inline-check">
@@ -316,9 +341,9 @@
                 <span class="field-help">正式多策略模式下默认试跑前 30 条，检测到热点迁移时跑全程。填 0 仅按监测推荐</span>
               </label>
               <label class="field-group">
-                <span class="field-label">截断后最多扩至多少 token</span>
-                <input id="opt-token-limit" class="glass-input num" type="number" value="128" min="0" max="512">
-                <span class="field-help">受上下文容量限制，0 禁用自动重建</span>
+                <span class="field-label">自动改写 Token 上限（已锁定）</span>
+                <input id="opt-token-limit" class="glass-input num" type="number" value="0" min="0" max="512" readonly disabled>
+                <span class="field-help">输出保护已锁定为 0：绝不自动改写 max_tokens 或思考模式</span>
               </label>
               <label class="field-group">
                 <span class="field-label">显著收益阈值 % (threshold)</span>
@@ -407,6 +432,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=29"></script>
+  <script src="/static/app.js?v=30"></script>
 </body>
 </html>

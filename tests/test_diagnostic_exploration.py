@@ -288,7 +288,8 @@ class DiagnosticExplorationTests(unittest.TestCase):
                 gpu_policy="gpu_lru",
             )
             with patch("tools.kv_capacity._longest", return_value=((64, "c0"), [])):
-                hist_path = optimize(
+                # 1) Truncated baseline with disable_thinking=False is blocked by model output protection (no auto mutation).
+                blocked_path = optimize(
                     base, root, runner=runner,
                     strategy="adaptive_multi",
                     exploration=True,
@@ -298,18 +299,38 @@ class DiagnosticExplorationTests(unittest.TestCase):
                     policies=["cpu_lru"],
                     budgets=[72],
                 )
+                blocked_state = read_json(blocked_path)
+                self.assertEqual(blocked_state["stop_reason"], "output_incomplete_or_truncated")
+                self.assertFalse(blocked_state["initial"]["config"].get("disable_thinking"))
+                self.assertEqual(blocked_state["initial"]["config"]["max_tokens"], 64)
+                self.assertNotIn("discarded_initial", blocked_state)
+                self.assertEqual(blocked_state["rounds"], [])
+                self.assertTrue(any(
+                    d["kind"] == "output_protection_blocked" and d["mutated"] is False
+                    for d in blocked_state["diagnostics"]
+                ))
+
+                # 2) Once user explicitly sets disable_thinking=True, diagnostic contention + cache trial run cleanly.
+                hist_path = optimize(
+                    dict(base, disable_thinking=True), root, runner=runner,
+                    strategy="adaptive_multi",
+                    exploration=True,
+                    max_rounds=2,
+                    window_seconds=8,
+                    gpu_policies=["gpu_lfu", "gpu_clock"],
+                    policies=["cpu_lru"],
+                    budgets=[72],
+                )
             state = read_json(hist_path)
-            # 1) Initial truncated baseline was rebuilt with disable_thinking=True
             self.assertTrue(state["initial"]["config"].get("disable_thinking"))
-            self.assertIn("discarded_initial", state)
-            self.assertTrue(any(d["kind"] == "rebuild_baseline_disable_thinking" for d in state["diagnostics"]))
-            # 2) Round 1 was concurrency 2 -> 1 (single variable, fixed GPU blocks) and passed exploration
+            self.assertNotIn("discarded_initial", state)
+            # Round 1 was concurrency 2 -> 1 (single variable, fixed GPU blocks) and passed exploration
             r1, r2 = state["rounds"]
             self.assertEqual(r1["action_kind"], "concurrency")
             self.assertEqual(r1["config_diff"], {"concurrency": {"baseline": 2, "candidate": 1}})
             self.assertEqual(r1["outcome"], "provisional_accept")
             self.assertEqual(r1["candidate_config"]["gpu_kv_blocks"], 33)
-            # 3) Round 2 ran at concurrency=1 and tested a cache strategy candidate
+            # Round 2 ran at concurrency=1 and tested a cache strategy candidate
             self.assertEqual(r2["action_kind"], "cache")
             self.assertEqual(r2["baseline_config"]["concurrency"], 1)
             self.assertIn(r2["candidate_config"]["policy"], ("cpu_lru", "gpu_only"))
@@ -320,13 +341,13 @@ class DiagnosticExplorationTests(unittest.TestCase):
             self.assertEqual(r2["outcome"], "provisional_accept")
             self.assertIsNotNone(r2["vs_baseline"])
             self.assertIsNotNone(r2["vs_initial"])
-            # 4) Formal best_config was NOT mutated by short exploration; provisional_config holds winning exploration
+            # Formal best_config was NOT mutated by short exploration; provisional_config holds winning exploration
             self.assertEqual(state["best_config"]["concurrency"], 2)
             self.assertEqual(state["best_config"]["gpu_policy"], "gpu_lru")
             self.assertEqual(state["best_config"]["policy"], "gpu_only")
             self.assertEqual(state["provisional_config"]["concurrency"], 1)
             self.assertEqual(state["provisional_config"], r2["candidate_config"])
-            # 5) Report view & markdown reflect exploration provisional state cleanly
+            # Report view & markdown reflect exploration provisional state cleanly
             view = build_optimization_report_view(root, state["optimization_id"])
             self.assertTrue(view["exploration"])
             self.assertEqual(view["basic"]["final_decision"]["decision"], "provisional_adopt")

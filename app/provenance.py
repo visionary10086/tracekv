@@ -1,4 +1,5 @@
 """Evidence records for run analysis and explicit decisions on paired comparisons."""
+import difflib
 import hashlib
 import json
 from typing import Literal
@@ -60,7 +61,7 @@ def output_stats(rows):
     }
 
 
-def output_digest(path):
+def output_texts(path):
     outputs = {}
     for row in records(path):
         if not isinstance(row, dict) or row.get("success") is not True or not isinstance(row.get("output_text"), str) or not row["output_text"]:
@@ -71,7 +72,46 @@ def output_digest(path):
         outputs[key] = row["output_text"]
     if not outputs or {key[0] for key in outputs} != set(range(len(outputs))):
         return None
+    return outputs
+
+
+def output_digest(path):
+    outputs = output_texts(path)
+    if not outputs:
+        return None
     return hashlib.sha256(json.dumps(sorted(outputs.items()), ensure_ascii=False).encode()).hexdigest(), len(outputs)
+
+
+def pair_output_consistency_rate(base_path, cand_path):
+    base = output_texts(base_path)
+    cand = output_texts(cand_path)
+    if not base or not cand or base.keys() != cand.keys():
+        return None
+    matched = sum(1 for key, text in base.items() if cand.get(key) == text)
+    return round(matched / len(base), 6)
+
+
+def pair_output_similarity(base_path, cand_path):
+    """Per-request verbatim rate plus SequenceMatcher similarity for paired runs."""
+    base = output_texts(base_path)
+    cand = output_texts(cand_path)
+    if not base or not cand or base.keys() != cand.keys():
+        return None
+    matched = 0
+    ratios = []
+    for key, text in base.items():
+        other = cand[key]
+        if other == text:
+            matched += 1
+            ratios.append(1.0)
+        else:
+            ratios.append(difflib.SequenceMatcher(None, text, other, autojunk=False).ratio())
+    return {
+        "verbatim_rate": round(matched / len(base), 6),
+        "mean_similarity": round(sum(ratios) / len(ratios), 6),
+        "min_similarity": round(min(ratios), 6),
+        "compared": len(base),
+    }
 
 
 class DecisionInput(Contract):

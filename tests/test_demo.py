@@ -57,7 +57,7 @@ class DemoTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / ".optimizations/opt-demo/history.json"
             path.parent.mkdir(parents=True)
-            for status, stop, expected in [("completed", "time_budget_reached", "未执行对照"),
+            for status, stop, expected in [("completed", "time_budget_reached", "证据不足，尚未完成对照"),
                                            ("cancelled", "user_cancelled", "未执行对照 · 已取消")]:
                 path.write_text(json.dumps(dict(status=status, optimization_id="opt-demo", rounds=[], runs=[],
                                                 best_config={}, options={"threshold": 7}, stop_reason=stop)))

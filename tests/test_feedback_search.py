@@ -224,27 +224,31 @@ class FeedbackSearchTests(unittest.TestCase):
                     self.assertEqual(build_optimization_report_view(self.root,h["optimization_id"])
                                      ["basic"]["final_decision"]["decision"], "run_incomplete")
 
-    def test_partial_truncation_rebuilds_until_complete(self):
+    def test_partial_truncation_blocked_by_output_protection_without_mutating_max_tokens(self):
         self.min_tokens = 60
-        with patch("tools.kv_capacity.check_capacity", return_value={"longest_prompt_tokens": 350}):
-            h = self.task(max_runs=9)
-        self.assertEqual([c["max_tokens"] for c in self.calls], [4, 32]+[64]*7)
-        self.assertEqual(h["initial"]["config"]["max_tokens"], 64)
-        self.assertEqual(h["discarded_initial"]["output_completeness"]["truncated"], 1)
-        # Repair succeeds independently of the 9% TTFT-only change (3% combined).
-        self.assertEqual(h["rounds"][0]["reason"], "composite_below_threshold")
-        self.assertEqual(h["best_config"]["max_tokens"], 64)
+        h = self.task(max_runs=9, auto_token_limit=128)
+        self.assertEqual([c["max_tokens"] for c in self.calls], [4])
+        self.assertEqual(h["stop_reason"], "output_incomplete_or_truncated")
+        self.assertEqual(h["initial"]["config"]["max_tokens"], 4)
+        self.assertEqual(h["best_config"]["max_tokens"], 4)
+        self.assertEqual(h["rounds"], [])
+        self.assertNotIn("discarded_initial", h)
+        self.assertNotIn("baseline_retries", h)
+        self.assertFalse(any(r["role"] == "initial_rebuilt" for r in h["runs"]))
+        diag = next(d for d in h["diagnostics"] if d["kind"] == "output_protection_blocked")
+        self.assertFalse(diag["mutated"])
+        self.assertEqual(diag["source_run_id"], h["initial"]["run_id"])
+        self.assertTrue(diag["recommended_user_actions"])
 
-    def test_context_ceiling_and_rebuild_shortfall(self):
+    def test_truncated_baseline_stops_cleanly_even_with_tight_budget(self):
         self.min_tokens = 60
-        with patch("tools.kv_capacity.check_capacity", return_value={"longest_prompt_tokens": 480}):
-            h = self.task(max_runs=7)
-            self.assertEqual(h["stop_reason"], "experiment_budget_reached")
-            self.assertEqual(len(h["runs"]), 1)
-            h = self.task()
-            self.assertEqual(h["stop_reason"], "output_incomplete_or_truncated")
-            self.assertEqual(len(h["runs"]), 2)
-            self.assertEqual(h["baseline_retries"][0]["config"]["max_tokens"], 32)
+        h = self.task(max_runs=7)
+        self.assertEqual(h["stop_reason"], "output_incomplete_or_truncated")
+        self.assertEqual(len(h["runs"]), 1)
+        self.assertEqual(h["best_config"]["max_tokens"], 4)
+        self.assertNotIn("baseline_retries", h)
+        self.assertTrue(any(d["kind"] == "output_protection_blocked" and d["mutated"] is False
+                            for d in h["diagnostics"]))
 
     def test_unfinished_legacy_round_not_a_rejection(self):
         role = _trend_role("opt-f", dict(role="candidate", round=1, run_id="a"),

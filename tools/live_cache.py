@@ -11,43 +11,127 @@ import threading
 import time
 from pathlib import Path
 
-from contracts.cache import CPU_POLICIES
+from contracts.cache import CPU_POLICIES, GPU_POLICIES
+
+
+def engine_signature(cfg):
+    """Return structural vLLM engine settings; changes require an engine restart."""
+    return (
+        cfg.get("model_path"),
+        cfg.get("backend", "vllm"),
+        cfg.get("served_name", "tracekv-model"),
+        cfg.get("vllm_version", "0.11.2"),
+        cfg.get("gpu_kv_blocks"),
+        cfg.get("cpu_kv_blocks", 0),
+        cfg.get("policy") == "gpu_only",
+        cfg.get("max_model_len"),
+        cfg.get("max_num_seqs"),
+        cfg.get("port"),
+        bool(cfg.get("batch_invariant", False)),
+        cfg.get("seed", 0),
+    )
 
 
 def serve_policy(path, manager):
     # The parent owns the private 0700 socket directory.
     listener = socket.socket(socket.AF_UNIX)
     listener.bind(path)
-    listener.listen(1)
+    listener.listen(4)
 
     def serve():
         while True:
-            conn, _ = listener.accept()
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
             with conn:
                 conn.settimeout(2)
                 try:
-                    algorithm = conn.makefile("rb").readline(64).decode().strip()
+                    raw = conn.makefile("rb").readline(4096).decode("utf-8").strip()
                     try:
-                        reply = manager.switch_policy(algorithm)
+                        if raw.startswith("{"):
+                            req = json.loads(raw)
+                            if not isinstance(req, dict):
+                                raise ValueError("Policy request must be a JSON object")
+                            algorithm = req.get("algorithm")
+                            reset_cache = req.get("reset_cache", False)
+                            if not isinstance(reset_cache, bool):
+                                raise ValueError("reset_cache must be a boolean")
+                            if reset_cache:
+                                reply = manager.switch_policy(algorithm, reset_cache=True)
+                            else:
+                                reply = manager.switch_policy(algorithm)
+                        else:
+                            reply = manager.switch_policy(raw)
                     except BlockingIOError:
                         reply = {"busy": True}
-                    except (ValueError, RuntimeError) as exc:
+                    except (ValueError, RuntimeError, TypeError, json.JSONDecodeError) as exc:
                         reply = {"error": str(exc)}
-                    conn.sendall(json.dumps(reply).encode())
+                    conn.sendall(json.dumps(reply).encode("utf-8"))
                 except (OSError, UnicodeError):
                     continue
 
     threading.Thread(target=serve, daemon=True, name="tracekv-policy").start()
+    return listener
 
 
-def switch(path, policy):
+def serve_gpu_policy(path, controller):
+    # The parent owns the private 0700 socket directory.
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(path)
+    listener.listen(4)
+
+    def serve():
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(2)
+                try:
+                    raw = conn.makefile("rb").readline(4096).decode("utf-8").strip()
+                    try:
+                        if raw.startswith("{"):
+                            req = json.loads(raw)
+                            if not isinstance(req, dict):
+                                raise ValueError("GPU policy request must be a JSON object")
+                            action = req.get("action", "switch")
+                            if action == "status":
+                                reply = controller.gpu_policy_status()
+                            elif action == "switch":
+                                gpu_policy = req.get("gpu_policy")
+                                reset_cache = req.get("reset_cache", True)
+                                if not isinstance(reset_cache, bool):
+                                    raise ValueError("reset_cache must be a boolean")
+                                reply = controller.switch_gpu_policy(gpu_policy, reset_cache=reset_cache)
+                            else:
+                                raise ValueError(f"Unsupported GPU control action: {action}")
+                        elif raw == "status":
+                            reply = controller.gpu_policy_status()
+                        else:
+                            reply = controller.switch_gpu_policy(raw, reset_cache=True)
+                    except BlockingIOError:
+                        reply = {"busy": True}
+                    except (ValueError, RuntimeError, TypeError, json.JSONDecodeError) as exc:
+                        reply = {"error": str(exc)}
+                    conn.sendall(json.dumps(reply).encode("utf-8"))
+                except (OSError, UnicodeError):
+                    continue
+
+    threading.Thread(target=serve, daemon=True, name="tracekv-gpu-policy").start()
+    return listener
+
+
+def switch(path, policy, *, reset_cache=False, timeout=10.0):
     algorithm = CPU_POLICIES[policy]
-    deadline = time.monotonic() + 10
+    payload = (json.dumps({"algorithm": algorithm, "reset_cache": bool(reset_cache)}) + "\n").encode("utf-8")
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(3)
             client.connect(path)
-            client.sendall((algorithm + "\n").encode())
+            client.sendall(payload)
             with client.makefile("rb") as stream:
                 reply = json.loads(stream.read(4096))
         if reply.get("busy"):
@@ -55,8 +139,60 @@ def switch(path, policy):
             continue
         if reply.get("algorithm") != algorithm:
             raise RuntimeError(reply.get("error", "Cache policy was not acknowledged"))
+        if reset_cache and not reply.get("cache_reset"):
+            raise RuntimeError(reply.get("error", "CPU cache reset was not acknowledged"))
         return reply
     raise TimeoutError("KV transfers did not drain before the switch deadline")
+
+
+def switch_gpu(path, gpu_policy, *, reset_cache=True, timeout=10.0):
+    if gpu_policy not in GPU_POLICIES:
+        raise ValueError(f"Unsupported GPU cache policy: {gpu_policy}")
+    payload = (json.dumps({
+        "action": "switch",
+        "gpu_policy": gpu_policy,
+        "reset_cache": bool(reset_cache),
+    }) + "\n").encode("utf-8")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(3)
+            client.connect(path)
+            client.sendall(payload)
+            with client.makefile("rb") as stream:
+                reply = json.loads(stream.read(4096))
+        if reply.get("busy"):
+            time.sleep(.05)
+            continue
+        if reply.get("gpu_policy") != gpu_policy:
+            raise RuntimeError(reply.get("error", "GPU cache policy was not acknowledged"))
+        if reset_cache and not reply.get("cache_reset"):
+            raise RuntimeError(reply.get("error", "GPU cache reset was not acknowledged"))
+        return reply
+    raise TimeoutError("GPU KV blocks did not drain before the switch deadline")
+
+
+def gpu_status(path, *, timeout=3.0):
+    payload = (json.dumps({"action": "status"}) + "\n").encode("utf-8")
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(timeout)
+        client.connect(path)
+        client.sendall(payload)
+        with client.makefile("rb") as stream:
+            reply = json.loads(stream.read(4096))
+    if "error" in reply:
+        raise RuntimeError(reply["error"])
+    return reply
+
+
+def _unlink_live_sockets(live):
+    for key in ("socket", "cpu_socket", "gpu_socket"):
+        sock = live.get(key)
+        if sock:
+            try:
+                Path(sock).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _worker(pipe, socket_dir=None):
@@ -77,27 +213,59 @@ def _worker(pipe, socket_dir=None):
     else:
         tmp = str(socket_dir)
         Path(tmp).mkdir(mode=0o700, parents=True, exist_ok=True)
-    live = {"socket": str(Path(tmp) / "policy.sock"), "server": None}
+    os.chmod(tmp, 0o700)
+    cpu_sock = str(Path(tmp) / "policy.sock")
+    gpu_sock = str(Path(tmp) / "gpu_policy.sock")
+    live = {
+        "socket": cpu_sock,
+        "cpu_socket": cpu_sock,
+        "gpu_socket": gpu_sock,
+        "server": None,
+        "signature": None,
+        "port_num": None,
+    }
     pending_error = None
     try:
         while True:
             out = pipe.recv()
             if out is None:
                 return
-            cfg = validate_config(json.loads((out / "manifest.json").read_text())["config"])
-            fixed = {k: v for k, v in cfg.items() if k != "policy"}
-            if cfg["policy"] not in CPU_POLICIES or fixed != live.setdefault("fixed", fixed):
-                raise ValueError("Live sessions require identical settings except CPU policy")
+            cfg = validate_config(json.loads((out / "manifest.json").read_text(encoding="utf-8"))["config"])
+            if cfg.get("backend") == "llama_cpp":
+                raise ValueError("Live sessions require the vLLM backend")
+            if cfg.get("policy") not in ("gpu_only", *CPU_POLICIES):
+                raise ValueError("Unsupported cache policy for live session")
+            sig = engine_signature(cfg)
+            if live["server"] is not None:
+                server_dead = live["server"].poll() is not None
+                if server_dead or live.get("signature") != sig:
+                    stop_server(live.get("server"))
+                    live["server"] = None
+                    live["signature"] = None
+                    live.pop("command", None)
+                    live.pop("dir", None)
+                    _unlink_live_sockets(live)
+                    if live.get("port") is not None and live.get("port_num") != cfg.get("port"):
+                        live["port"].release()
+                        live["port"] = None
+                        live["port_num"] = None
             if live["server"] is None:
-                live["port"] = PortLease(cfg["port"]).acquire(out.name)
-                live["gpu"] = PortLease("managed-gpu").acquire(out.name)
+                _unlink_live_sockets(live)
+                if live.get("port") is None:
+                    live["port"] = PortLease(cfg["port"]).acquire(out.name)
+                    live["port_num"] = cfg["port"]
+                if live.get("gpu") is None:
+                    live["gpu"] = PortLease("managed-gpu").acquire(out.name)
                 live["dir"] = out / "server"
+                live.pop("command", None)
             try:
                 rc = execute(out, cfg, live)
             finally:
                 _install_worker_signals()
             if rc:
-                raise RuntimeError(json.loads((out / "manifest.json").read_text()).get("error", "Window failed"))
+                raise RuntimeError(json.loads((out / "manifest.json").read_text(encoding="utf-8")).get("error", "Window failed"))
+            if live["server"] is not None:
+                live["signature"] = sig
             pipe.send((live["socket"], None))
     except (EOFError, SystemExit, KeyboardInterrupt):
         return
@@ -108,6 +276,7 @@ def _worker(pipe, socket_dir=None):
             signal.signal(sig, signal.SIG_IGN)
         try:
             stop_server(live.get("server"))
+            _unlink_live_sockets(live)
         finally:
             for key in ("gpu", "port"):
                 lease = live.get(key)
@@ -179,11 +348,14 @@ class LiveSession:
         ctx = multiprocessing.get_context("spawn")
         self._lock = threading.Lock()
         self._tmp_dir = Path(tempfile.mkdtemp(prefix="tracekv-live-"))
+        os.chmod(self._tmp_dir, 0o700)
         self.pipe, child = ctx.Pipe()
         self.proc = ctx.Process(target=_worker, args=(child, str(self._tmp_dir)))
         self.proc.start()
         child.close()
         self.path = None
+        self.cpu_socket = str(self._tmp_dir / "policy.sock")
+        self.gpu_socket = str(self._tmp_dir / "gpu_policy.sock")
         self.active_out = None
         self._outs = []
         self._pipe_closed = False
@@ -236,12 +408,14 @@ class LiveSession:
                         self._cleanup_resources()
                     raise
             self.path, error = self.pipe.recv()
+            if self.path:
+                self.cpu_socket = self.path
             if error:
                 if not self.proc.is_alive():
                     self._cleanup_resources()
                 raise RuntimeError(error)
             manifest = json.loads((Path(out) / "manifest.json").read_text(encoding="utf-8"))
-            return manifest["live_policy"]
+            return manifest.get("live_policy", manifest.get("gpu_cache"))
         except (EOFError, OSError):
             try:
                 self.proc.join(1)

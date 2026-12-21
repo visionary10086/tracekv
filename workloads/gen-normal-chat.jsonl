@@ -1,0 +1,24 @@
+{"id": "gen-chat-001", "messages": [{"role": "user", "content": "请用两到三句话解释大模型推理中 KV Cache 的核心作用，以及为什么它能显著降低 decode 阶段的延迟。"}]}
+{"id": "gen-chat-002", "messages": [{"role": "user", "content": "请用约 60 到 100 字总结操作系统中虚拟内存与页表的基本工作原理。"}]}
+{"id": "gen-chat-003", "messages": [{"role": "user", "content": "请用三句话说明 LRU 与 LFU 两种缓存淘汰策略在热点稳定和热点突变场景下的主要差异。"}]}
+{"id": "gen-chat-004", "messages": [{"role": "user", "content": "请简要解释 LLM 推理中 prefill 阶段和 decode 阶段在计算与显存带宽瓶颈上的区别，回答控制在 3 句话以内。"}]}
+{"id": "gen-chat-005", "messages": [{"role": "user", "content": "请用约 80 字概括 TCP 三次握手的目的，以及为什么不能简化为两次握手。"}]}
+{"id": "gen-chat-006", "messages": [{"role": "user", "content": "请用两到四句话解释为什么在多租户 LLM 服务中，前缀缓存（Prefix Caching）能明显改善 TTFT。"}]}
+{"id": "gen-chat-007", "messages": [{"role": "user", "content": "请简要说明分段 LRU（SLRU）如何通过保护区和试用区防止一次性顺序扫描污染缓存，回答 2 到 3 句话。"}]}
+{"id": "gen-chat-008", "messages": [{"role": "user", "content": "请用约 60 到 100 字总结 Linux 中进程上下文切换与线程上下文切换的主要开销差异。"}]}
+{"id": "gen-chat-009", "messages": [{"role": "user", "content": "请用三句话解释把 KV Cache 从 GPU 显存卸载到主机内存（CPU Offload）带来的收益与潜在代价。"}]}
+{"id": "gen-chat-010", "messages": [{"role": "user", "content": "请用两到三句话说明数据库 B+ 树索引相比哈希索引在范围查询上的优势。"}]}
+{"id": "gen-chat-011", "messages": [{"role": "user", "content": "请用约 70 字概括 CLOCK（二次机会）缓存替换算法的工作流程，以及为什么它比标准 LRU 锁竞争更低。"}]}
+{"id": "gen-chat-012", "messages": [{"role": "user", "content": "请用三句话解释为什么评估在线推理性能时，不能只看平均延迟而必须同时关注 P95 和 P99 延迟。"}]}
+{"id": "gen-chat-013", "messages": [{"role": "user", "content": "In 2 to 4 sentences, explain how continuous batching improves GPU utilization in LLM serving compared to static batching."}]}
+{"id": "gen-chat-014", "messages": [{"role": "user", "content": "Summarize in about 60 to 90 words why paged attention reduces KV cache memory fragmentation."}]}
+{"id": "gen-chat-015", "messages": [{"role": "user", "content": "In 2 to 3 sentences, describe the trade-off between TTFT (Time to First Token) and TPOT (Time Per Output Token) under high concurrency."}]}
+{"id": "gen-chat-016", "messages": [{"role": "user", "content": "Explain in 3 sentences why a sequential scan workload can degrade hit rate under pure LRU caching."}]}
+{"id": "gen-chat-017", "messages": [{"role": "user", "content": "请用两到四句话说明操作系统页缓存（Page Cache）的预读机制在顺序读与随机读场景下的不同表现。"}]}
+{"id": "gen-chat-018", "messages": [{"role": "user", "content": "请用约 60 到 100 字总结分布式系统中 CAP 定理的核心含义，并举一个工程权衡的例子。"}]}
+{"id": "gen-chat-019", "messages": [{"role": "user", "content": "请用三句话解释什么是缓存抖动（Cache Thrashing），以及当工作集大于缓存容量时为什么命中率会骤降。"}]}
+{"id": "gen-chat-020", "messages": [{"role": "user", "content": "请用两到三句话说明 eBPF 为什么适合用于低开销的生产环境系统观测与性能诊断。"}]}
+{"id": "gen-chat-021", "messages": [{"role": "user", "content": "In 2 to 4 sentences, explain how SIEVE differs from FIFO and CLOCK when evicting cold, unreferenced cache entries."}]}
+{"id": "gen-chat-022", "messages": [{"role": "user", "content": "Summarize in 2 to 3 sentences why fixed prompts and resource budgets are required for fair cache policy A/B benchmarking."}]}
+{"id": "gen-chat-023", "messages": [{"role": "user", "content": "请用约 70 字解释现代 CPU 多级缓存（L1/L2/L3）中空间局部性和时间局部性的含义。"}]}
+{"id": "gen-chat-024", "messages": [{"role": "user", "content": "请用两到四句话总结多轮对话场景下复用历史上下文 KV Cache 对系统吞吐量的实际意义。"}]}

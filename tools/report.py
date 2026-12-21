@@ -9,8 +9,16 @@ from urllib.parse import quote
 
 from policy.monitoring import report_lines
 from policy.acceptance import GUARD_REASONS
-from app.decisions import render_decision_markdown
+from app.decisions import (
+    _build_optimization_timing_summary,
+    _classify_baseline_retention,
+    _derive_comparison_summary,
+    _output_completeness_rate,
+    _output_consistency_rate,
+    render_decision_markdown,
+)
 from tools.results import history_path, results_root
+from tools.validation_workloads import workload_category
 
 
 def _is_finite_number(value):
@@ -128,6 +136,77 @@ def _fmt_delta(delta, label):
     return f"- 相对{label}：" + "，".join(parts)
 
 
+def _fmt_sec(value, digits=2):
+    return f"{value:.{digits}f} s" if _is_finite_number(value) else "—"
+
+
+def _fmt_pct(value, digits=1):
+    return f"{value * 100:.{digits}f}%" if _is_finite_number(value) else "—"
+
+
+def _fmt_num(value, digits=1):
+    return f"{value:.{digits}f}" if _is_finite_number(value) else "—"
+
+
+def _optimization_conclusion_line(state):
+    status = state.get("status") or "unknown"
+    rounds = state.get("rounds") or []
+    last_round = rounds[-1] if rounds else None
+    last_outcome = (last_round or {}).get("outcome") or ""
+    stop = state.get("stop_reason")
+    comp_summary = _derive_comparison_summary(state)
+    if status == "running":
+        code, label = "running", "自适应闭环运行中"
+    elif status != "completed" or (last_round and last_round.get("evaluated") is False):
+        code, label = "run_incomplete", "任务未完成或对照中断"
+    elif (last_round or {}).get("reason") == "output_mismatch" or stop == "output_mismatch":
+        code, label = "output_mismatch", "输出不一致，拒绝候选策略"
+    elif last_outcome == "accept":
+        code, label = "adopt_candidate", "已采纳更优配置并更新最佳基线"
+    elif last_outcome == "provisional_accept":
+        code, label = "provisional_adopt", "探索暂优（待正式验证）"
+    else:
+        _, code, label = _classify_baseline_retention(state, last_round, comp_summary, stop, stop)
+    return (
+        f"- 决策结论：{label} (`{code}`)，有效对照 {comp_summary['valid_comparisons']} 轮"
+        f"（已评估 {comp_summary['evaluated_rounds']} 轮，采纳 {comp_summary['accepted_rounds']} 轮，"
+        f"回退 {comp_summary['rollback_rounds']} 轮，证据不足 {comp_summary['inconclusive_rounds']} 轮）"
+    )
+
+
+def _ack_name(ack, *keys):
+    for key in keys:
+        if ack.get(key) not in (None, ""):
+            return ack[key]
+    return "—"
+
+
+def _ack_value(ack, key):
+    value = ack.get(key)
+    return "—" if value in (None, "") else value
+
+
+def _applied_ack_line(applied):
+    """Render flat ({algorithm, version, pid}) or nested ({gpu: {...}, cpu: {...}}) live-switch acks."""
+    if not isinstance(applied, dict) or not applied:
+        return None
+    gpu = applied.get("gpu") if isinstance(applied.get("gpu"), dict) else None
+    cpu = applied.get("cpu") if isinstance(applied.get("cpu"), dict) else None
+    if gpu is None and cpu is None:
+        return (f"- 本轮结束时使用 {_ack_name(applied, 'algorithm', 'gpu_policy', 'policy')}，"
+                f"策略版本 {_ack_value(applied, 'version')}，引擎 PID {_ack_value(applied, 'pid')}。")
+    if gpu is not None and cpu is not None:
+        names = (f"{_ack_name(gpu, 'gpu_policy', 'algorithm', 'policy')} / "
+                 f"{_ack_name(cpu, 'algorithm', 'cpu_policy', 'policy')}")
+        versions = f"GPU v{_ack_value(gpu, 'version')} / CPU v{_ack_value(cpu, 'version')}"
+        pid = gpu.get("pid") if gpu.get("pid") not in (None, "") else cpu.get("pid")
+        return f"- 本轮结束时使用 {names}，策略版本 {versions}，引擎 PID {'—' if pid in (None, '') else pid}。"
+    ack = gpu if gpu is not None else cpu
+    keys = ("gpu_policy", "algorithm", "policy") if gpu is not None else ("algorithm", "cpu_policy", "policy")
+    return (f"- 本轮结束时使用 {_ack_name(ack, *keys)}，"
+            f"策略版本 {_ack_value(ack, 'version')}，引擎 PID {_ack_value(ack, 'pid')}。")
+
+
 def optimization_report(folder, state):
     folder = Path(folder).resolve()
     state = state or {}
@@ -140,12 +219,67 @@ def optimization_report(folder, state):
     )
     lines = ["# TraceKV 自适应优化报告", "", f"- 任务 {state.get('optimization_id', '未知')}",
              f"- 状态 {state.get('status', '未知')}，停止原因 {state.get('stop_reason', '运行中')}",
+             _optimization_conclusion_line(state),
              f"- 正式保留配置 {best.get('gpu_policy', 'gpu_lru')} / {best.get('policy', '未知')}，并发 {best.get('concurrency', 1)}，GPU 块 {best.get('gpu_kv_blocks', '—')}，CPU 块 {best.get('cpu_kv_blocks', '—')}"]
     options = state.get("options") or {}
     lines.append(f"- 已用 {len(state.get('runs') or [])} / {options.get('max_runs', '—')} 次运行，"
                  f"实际完成 {sum(bool(r.get('evaluated')) for r in state.get('rounds', []))} 轮评估。")
     if state.get("best_run_ids"):
         lines.append("- 保留配置的正式运行 " + "、".join(state["best_run_ids"]))
+
+    # Token & output quality summary
+    initial_summary = (state.get("initial") or {}).get("request_summary") or {}
+    avg_prompt = initial_summary.get("avg_prompt_tokens")
+    avg_comp = initial_summary.get("avg_completion_tokens")
+    comp_rate = _output_completeness_rate(initial_summary)
+    cons_rate = _output_consistency_rate(state.get("rounds") or [])
+    lines.append(
+        f"- 负载与输出质量：负载类别 `{workload_category(best.get('workload_path'))}`，"
+        f"平均输入 Token {_fmt_num(avg_prompt)}，平均输出 Token {_fmt_num(avg_comp)}，"
+        f"输出完整率 {_fmt_pct(comp_rate)}，成对输出一致率 {_fmt_pct(cons_rate)}"
+    )
+
+    # Phase timing breakdown
+    root_for_timing = folder.parent.parent if folder.parent.name == ".optimizations" else None
+    timing = _build_optimization_timing_summary(root_for_timing, state.get("runs") or [])
+    lines += [
+        "", "## 阶段耗时拆解", "",
+        "| 模型初始化 | 策略切换 | 预热 | 实际推理测量 | 分析 | 常驻复用次数 | 冷启动次数 |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        f"| {_fmt_sec(timing['total_server_startup_seconds'])} | {_fmt_sec(timing['total_policy_switch_seconds'])} | "
+        f"{_fmt_sec(timing['total_warmup_seconds'])} | {_fmt_sec(timing['total_measurement_seconds'])} | "
+        f"{_fmt_sec(timing['total_analysis_seconds'])} | {timing['reused_server_runs']} | {timing['cold_start_runs']} |",
+        "",
+    ]
+
+    # Offline trace replay ranking summary
+    offline_replays = [r for r in (state.get("offline_replays") or []) if isinstance(r, dict)]
+    if offline_replays:
+        lines += ["## 离线轨迹回放预筛", ""]
+        for replay in offline_replays:
+            lines.append(
+                f"- 来源运行 `{replay.get('source_run_id', '—')}` · 轨迹源 `{replay.get('trace_source', '—')}` · "
+                f"访问 {replay.get('total_accesses', '—')} 次（去重 {replay.get('unique_blocks', '—')} 块）· "
+                f"回放耗时 {_fmt_ms(replay.get('elapsed_ms'), 2)}"
+            )
+            ranked_rows = [
+                ("GPU", row) for row in (replay.get("gpu_results") or []) if isinstance(row, dict)
+            ] + [
+                ("CPU", row) for row in (replay.get("cpu_results") or []) if isinstance(row, dict)
+            ]
+            if ranked_rows:
+                lines += [
+                    "| 类型 | 策略 | 命中率 | 相对基线变化 | 淘汰次数 | 重算块数 |",
+                    "| --- | --- | ---: | ---: | ---: | ---: |",
+                ]
+                for kind_lbl, row in ranked_rows:
+                    delta_hr = row.get("hit_rate_delta_vs_incumbent")
+                    delta_str = f"{delta_hr * 100:+.2f}%" if _is_finite_number(delta_hr) else "—"
+                    lines.append(
+                        f"| {kind_lbl} | {row.get('policy', '—')} | {_fmt_pct(row.get('hit_rate'), 2)} | "
+                        f"{delta_str} | {row.get('evictions', '—')} | {row.get('recomputed_blocks', '—')} |"
+                    )
+        lines.append("")
     if is_exploration:
         p_cfg = provisional if isinstance(provisional, dict) else best
         lines += [
@@ -292,9 +426,9 @@ def optimization_report(folder, state):
                              f"{gpu.get('prefix_block_hits', '—')} | {gpu.get('evicted_blocks', '—')} | {p95_fmt} | "
                              f"{metrics.get('client_e2e_ms_p95', '—')} | {tok_fmt} | {req_fmt} | {match} | "
                              f"{goodput} | {run.get('host_available_mb_min', '—')} |")
-        if isinstance(step.get("applied"), dict):
-            ack = step["applied"]
-            lines += ["", f"- 本轮结束时使用 {ack.get('algorithm', '—')}，策略版本 {ack.get('version', '—')}，引擎 PID {ack.get('pid', '—')}。"]
+        ack_line = _applied_ack_line(step.get("applied"))
+        if ack_line:
+            lines += ["", ack_line]
     unexecuted = [u for u in (state.get("unexecuted_actions") or []) if isinstance(u, dict)]
     if unexecuted:
         lines += ["", "## 尚未完成正式验证的项目", ""]
@@ -402,10 +536,13 @@ def run_report(out, manifest, analysis):
              f"不匹配 {outputs.get('incorrect', '—')} 条。未提供标准答案的请求仅检查完整性与一致性。",
              "- 缓存准备 " + ("常驻服务共享缓存，按窗口预热。" if manifest.get("live_policy") else "新服务启动后执行固定工作负载预热。"),
              f"- 成功/已记录请求: {summary.get('successful_requests', '—')}/{summary.get('requests', '—')}",
-             f"- 计划请求数: {cfg.get('requests', '—')}",
-             f"- TTFT P95 (ms): {summary.get('client_ttft_ms_p95')}",
-             f"- E2E P95 (ms): {summary.get('client_e2e_ms_p95')}",
-             f"- 输出吞吐 (token/s): {summary.get('successful_output_tokens_per_second')}",
+             f"- 计划请求数: {cfg.get('requests', '—')}，负载类别: `{workload_category(cfg.get('workload_path'))}`",
+             f"- TTFT P50 / P95 (ms): {_fmt_num(summary.get('client_ttft_ms_p50'), 2)} / {summary.get('client_ttft_ms_p95')}",
+             f"- E2E P50 / P95 (ms): {_fmt_num(summary.get('client_e2e_ms_p50'), 2)} / {summary.get('client_e2e_ms_p95')}",
+             f"- TPOT 估计 P50 / P95 (ms): {_fmt_num(summary.get('client_tpot_estimate_ms_p50'), 2)} / {_fmt_num(summary.get('client_tpot_estimate_ms_p95'), 2)}",
+             f"- 输出吞吐 (token/s): {summary.get('successful_output_tokens_per_second')}，请求吞吐 (req/s): {_fmt_num(summary.get('successful_requests_per_second'), 3)}",
+             f"- 平均输入 / 输出 Token: {_fmt_num(summary.get('avg_prompt_tokens'))} / {_fmt_num(summary.get('avg_completion_tokens'))}，输出完整率: {_fmt_pct(_output_completeness_rate(summary))}",
+             f"- 阶段耗时: 常驻复用={'是' if manifest.get('reused_server') else '否'}，模型初始化 {_fmt_sec(manifest.get('server_startup_seconds'))}，策略切换 {_fmt_sec(manifest.get('policy_switch_seconds'))}，预热 {_fmt_sec(manifest.get('warmup_seconds'))}，测量 {_fmt_sec(manifest.get('measurement_seconds'))}，分析 {_fmt_sec(manifest.get('analysis_seconds'))}",
              f"- 采集范围: {cfg.get('trace_profile', 'sampling')}",
              f"- SLO 达标请求: {slo.get('passed', '—')}；未知: {slo.get('unknown', '—')}；未配置: {not slo.get('configured', False)}",
              f"- SLO 达标吞吐 (请求/s): {slo.get('goodput_requests_per_second')}",

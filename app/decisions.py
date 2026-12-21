@@ -13,6 +13,7 @@ from policy.interface import STRATEGIES
 from policy.optimization import repeated_contention
 from policy.acceptance import GUARD_REASONS, output_problem
 from app.monitor_data import metadata
+from tools.validation_workloads import workload_category
 
 STRATEGY_NAMES = {item["id"]: item["name"] for item in STRATEGIES}
 
@@ -736,11 +737,13 @@ def format_decision_text(record: dict[str, Any]) -> str:
 def _loop_eval_branch(decision_code: str) -> str:
     if decision_code in ("adopt_candidate", "provisional_adopt"):
         return "accept"
-    if decision_code in ("keep_baseline", "keep", "no_clear_gain", "baseline_only"):
+    if decision_code in ("keep_baseline", "keep", "no_clear_gain", "baseline_only",
+                         "baseline_verified_best", "no_significant_gain"):
         return "keep"
     if decision_code in ("reject_candidate", "output_mismatch"):
         return "regression"
-    if decision_code in ("insufficient_data", "incomparable", "requires_repeated_comparison",
+    if decision_code in ("insufficient_data", "insufficient_evidence_uncompared",
+                         "incomparable", "requires_repeated_comparison",
                          "defer_for_cpu_contention", "telemetry_degraded"):
         return "insufficient_data"
     if decision_code in ("run_incomplete",):
@@ -874,6 +877,7 @@ def find_previous_completed_run(results_root: Path | str, run_id: str) -> Path |
 RUN_PHASE_BANDS: dict[str, tuple[float, float]] = {
     "queued": (1.0, 2.0),
     "starting_server": (4.0, 14.0),
+    "switching_policy": (10.0, 14.0),
     "warmup": (14.0, 18.0),
     "attaching": (18.0, 22.0),
     "measuring": (22.0, 90.0),
@@ -886,6 +890,7 @@ RUN_PHASE_BANDS: dict[str, tuple[float, float]] = {
 RUN_PHASE_NODES: dict[str, str] = {
     "queued": "platform",
     "starting_server": "scheduler",
+    "switching_policy": "scheduler",
     "warmup": "vllm_exp",
     "attaching": "collect",
     "measuring": "collect",
@@ -1104,6 +1109,270 @@ def optimization_progress(
     }
 
 
+def _output_completeness_rate(summary: dict[str, Any] | None) -> float | None:
+    if not isinstance(summary, dict):
+        return None
+    direct = _finite_number(summary.get("output_completeness_rate"))
+    if direct is not None:
+        return round(max(0.0, min(1.0, direct)), 6)
+    comp = summary.get("output_completeness")
+    if isinstance(comp, dict):
+        total = comp.get("total")
+        incomplete = comp.get("incomplete")
+        if isinstance(total, int) and not isinstance(total, bool) and total > 0:
+            inc = incomplete if isinstance(incomplete, int) and not isinstance(incomplete, bool) else 0
+            return round(max(0.0, min(1.0, (total - inc) / total)), 6)
+    return None
+
+
+def _is_short_probe_like(summary: dict[str, Any] | None) -> bool | None:
+    if not isinstance(summary, dict):
+        return None
+    val = summary.get("is_short_probe_like")
+    if isinstance(val, bool):
+        return val
+    avg_comp = _finite_number(summary.get("avg_completion_tokens"))
+    if avg_comp is not None:
+        return avg_comp <= 4
+    return None
+
+
+def _build_run_timing_summary(manifest: dict[str, Any] | None) -> dict[str, Any]:
+    m = manifest or {}
+    return {
+        "reused_server": bool(m.get("reused_server", False)),
+        "server_startup_seconds": _finite_number(m.get("server_startup_seconds")),
+        "policy_switch_seconds": _finite_number(m.get("policy_switch_seconds")),
+        "warmup_seconds": _finite_number(m.get("warmup_seconds")),
+        "measurement_seconds": _finite_number(m.get("measurement_seconds")),
+        "analysis_seconds": _finite_number(m.get("analysis_seconds")),
+    }
+
+
+def _build_optimization_timing_summary(
+    results_root: Path | None,
+    runs: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    run_list = [r for r in (runs or []) if isinstance(r, dict)]
+    run_ids = [r["run_id"] for r in run_list if isinstance(r.get("run_id"), str) and r["run_id"]]
+    manifests = _load_run_manifests(results_root, run_ids)
+    totals = {
+        "server_startup_seconds": 0.0,
+        "policy_switch_seconds": 0.0,
+        "warmup_seconds": 0.0,
+        "measurement_seconds": 0.0,
+        "analysis_seconds": 0.0,
+    }
+    reused_runs = 0
+    cold_runs = 0
+    for run in run_list:
+        rid = run.get("run_id")
+        m = manifests.get(rid) if isinstance(rid, str) else None
+        is_reused = bool(
+            (isinstance(m, dict) and m.get("reused_server"))
+            or run.get("reused_server")
+            or (isinstance(run.get("live_policy"), dict) and run["live_policy"].get("reused"))
+        )
+        if is_reused:
+            reused_runs += 1
+        elif rid:
+            cold_runs += 1
+        if isinstance(m, dict):
+            for key in totals:
+                val = _finite_number(m.get(key))
+                if val is not None:
+                    totals[key] += val
+    return {
+        "total_server_startup_seconds": round(totals["server_startup_seconds"], 4),
+        "total_policy_switch_seconds": round(totals["policy_switch_seconds"], 4),
+        "total_warmup_seconds": round(totals["warmup_seconds"], 4),
+        "total_measurement_seconds": round(totals["measurement_seconds"], 4),
+        "total_analysis_seconds": round(totals["analysis_seconds"], 4),
+        "reused_server_runs": reused_runs,
+        "cold_start_runs": cold_runs,
+    }
+
+
+_OPT_INVALID_COMPARISON_REASONS = frozenset({
+    "output_mismatch",
+    "no_gpu_eviction_observed",
+    "gpu_policy_unverified",
+    "unverified_or_changed_experiment_identity",
+    "pair_configuration_mismatch",
+    "incomplete_successful_requests",
+    "output_incomplete_or_truncated",
+    "incorrect_output",
+    "ttft_unavailable",
+    "key_metrics_unavailable",
+    "performance_evidence_missing",
+    "phase_evidence_missing",
+    "candidate_host_memory_unobserved",
+    "load_change_diagnostic_only",
+    "ebpf_quality_degraded_exploration_only",
+})
+
+_REGRESSION_REASONS = frozenset({
+    "e2e_regression",
+    "ttft_regression",
+    "phase_ttft_regression",
+    "token_throughput_regression",
+    "request_throughput_regression",
+    "candidate_failed_slo",
+    "candidate_host_memory_below_floor",
+})
+
+_UNCOMPARED_REASONS = frozenset({
+    "no_supported_candidate",
+    "insufficient_window_evidence",
+    "no_gpu_eviction_observed",
+    "screen_no_gain",
+    "screen_no_eligible_candidate",
+    "output_incomplete_or_truncated",
+    "output_truncated_incomplete",
+    "incomplete_successful_requests",
+    "insufficient_paired_repeats",
+    "insufficient_successful_requests",
+})
+
+
+def _derive_comparison_summary(state: dict[str, Any]) -> dict[str, int]:
+    saved = state.get("comparison_summary")
+    if isinstance(saved, dict) and "valid_comparisons" in saved:
+        return {
+            "evaluated_rounds": int(saved.get("evaluated_rounds") or 0),
+            "valid_comparisons": int(saved.get("valid_comparisons") or 0),
+            "accepted_rounds": int(saved.get("accepted_rounds") or 0),
+            "rollback_rounds": int(saved.get("rollback_rounds") or 0),
+            "inconclusive_rounds": int(saved.get("inconclusive_rounds") or 0),
+            "reused_server_runs": int(saved.get("reused_server_runs") or 0),
+        }
+    rounds = state.get("rounds") or []
+    runs = state.get("runs") or []
+    evaluated_rounds = 0
+    valid_comparisons = 0
+    accepted_rounds = 0
+    rollback_rounds = 0
+    inconclusive_rounds = 0
+    for step in rounds:
+        if not isinstance(step, dict):
+            continue
+        is_eval = step.get("evaluated")
+        if is_eval is None:
+            is_eval = step.get("outcome") in ("accept", "provisional_accept", "rollback", "inconclusive")
+        if not is_eval:
+            continue
+        evaluated_rounds += 1
+        outcome = step.get("outcome")
+        reason = str(step.get("reason") or "")
+        if outcome in ("accept", "provisional_accept"):
+            accepted_rounds += 1
+        elif outcome == "rollback":
+            rollback_rounds += 1
+        elif outcome == "inconclusive":
+            inconclusive_rounds += 1
+        if (
+            outcome in ("accept", "provisional_accept", "rollback")
+            and not reason.startswith("insufficient_")
+            and reason not in _OPT_INVALID_COMPARISON_REASONS
+        ):
+            valid_comparisons += 1
+    reused_server_runs = sum(
+        1 for run in runs
+        if isinstance(run, dict) and (
+            bool(run.get("reused_server"))
+            or (isinstance(run.get("live_policy"), dict) and bool(run["live_policy"].get("reused")))
+        )
+    )
+    return {
+        "evaluated_rounds": evaluated_rounds,
+        "valid_comparisons": valid_comparisons,
+        "accepted_rounds": accepted_rounds,
+        "rollback_rounds": rollback_rounds,
+        "inconclusive_rounds": inconclusive_rounds,
+        "reused_server_runs": reused_server_runs,
+    }
+
+
+def _output_consistency_rate(rounds: list[dict[str, Any]] | None) -> float | None:
+    rates: list[float] = []
+    for step in rounds or []:
+        if not isinstance(step, dict):
+            continue
+        for pair in step.get("pairs") or []:
+            if not isinstance(pair, dict):
+                continue
+            direct = _finite_number(pair.get("output_consistency_rate"))
+            if direct is not None and 0.0 <= direct <= 1.0:
+                rates.append(direct)
+                continue
+            base = pair.get("baseline") or {}
+            cand = pair.get("candidate") or {}
+            b_dig = base.get("output_digest") if isinstance(base, dict) else None
+            c_dig = cand.get("output_digest") if isinstance(cand, dict) else None
+            if isinstance(b_dig, str) and b_dig and isinstance(c_dig, str) and c_dig:
+                rates.append(1.0 if b_dig == c_dig else 0.0)
+    return round(sum(rates) / len(rates), 6) if rates else None
+
+
+def _extract_paired_gains(step: dict[str, Any] | None) -> list[float]:
+    if not isinstance(step, dict):
+        return []
+    raw = step.get("paired_ttft_p95_gain_pct")
+    if isinstance(raw, list):
+        return [v for v in (_finite_number(x) for x in raw) if v is not None]
+    single = _finite_number(raw)
+    return [single] if single is not None else []
+
+
+def _classify_baseline_retention(
+    state: dict[str, Any],
+    last_round: dict[str, Any] | None,
+    comparison_summary: dict[str, int],
+    stop: str | None,
+    stop_text: str | None,
+) -> tuple[str, str, str]:
+    """Return (eval_st, decision_code, label) distinguishing the 3 baseline-retention conclusions."""
+    valid_comparisons = comparison_summary.get("valid_comparisons", 0)
+    last_reason = str((last_round or {}).get("reason") or stop or "")
+    last_outcome = (last_round or {}).get("outcome") or ""
+
+    if (
+        valid_comparisons == 0
+        or not last_round
+        or last_outcome == "inconclusive"
+        or last_reason in _UNCOMPARED_REASONS
+    ):
+        label = "证据不足，尚未完成对照"
+        if state.get("scoring") == "balanced_v1" and stop in ("screen_no_gain", "screen_no_eligible_candidate") and stop_text:
+            label = f"证据不足，尚未完成对照（{stop_text}）"
+        return "insufficient_data", "insufficient_evidence_uncompared", label
+
+    if last_reason in _REGRESSION_REASONS:
+        return "keep", "baseline_verified_best", "当前基线表现最佳（已完成对照验证）"
+
+    median_score = _finite_number((last_round or {}).get("median_score_pct"))
+    if median_score is not None:
+        if median_score <= 0.0:
+            return "keep", "baseline_verified_best", "当前基线表现最佳（已完成对照验证）"
+        return "keep", "no_significant_gain", "暂无显著收益（已完成对照，差异未达门槛）"
+
+    gains = _extract_paired_gains(last_round)
+    if gains and all(g <= 0.0 for g in gains):
+        return "keep", "baseline_verified_best", "当前基线表现最佳（已完成对照验证）"
+
+    if last_reason in (
+        "composite_below_threshold",
+        "composite_unstable",
+        "paired_ttft_gain_below_threshold",
+        "exploration_gain_below_threshold",
+    ):
+        return "keep", "no_significant_gain", "暂无显著收益（已完成对照，差异未达门槛）"
+
+    if last_outcome == "rollback":
+        return "keep", "baseline_verified_best", "当前基线表现最佳（已完成对照验证）"
+    return "keep", "no_significant_gain", "暂无显著收益（已完成对照，差异未达门槛）"
+
+
 def _load_run_manifests(results_root: Path | None, run_ids: list[str]) -> dict[str, dict[str, Any]]:
     found: dict[str, dict[str, Any]] = {}
     if results_root is None:
@@ -1247,6 +1516,7 @@ def build_run_report_view(
     phase_labels = {
         "queued": "队列准备中",
         "starting_server": "加载模型中…",
+        "switching_policy": "切换缓存策略中…",
         "warmup": "预热请求中…",
         "attaching": "正在启动内核探针…",
         "measuring": f"采集中 {recorded_reqs}/{planned_reqs}",
@@ -1324,10 +1594,20 @@ def build_run_report_view(
             "successful_requests": summary.get("successful_requests"),
             "planned_requests": cfg.get("requests"),
             "failed_requests": failed_reqs,
+            "ttft_p50_ms": _finite_number(summary.get("client_ttft_ms_p50")),
             "ttft_p95_ms": _finite_number(summary.get("client_ttft_ms_p95")),
+            "e2e_p50_ms": _finite_number(summary.get("client_e2e_ms_p50")),
             "e2e_p95_ms": _finite_number(summary.get("client_e2e_ms_p95")),
+            "tpot_p50_ms": _finite_number(summary.get("client_tpot_estimate_ms_p50")),
             "tpot_p95_ms": _finite_number(summary.get("client_tpot_estimate_ms_p95")),
             "throughput_tok_s": _finite_number(summary.get("successful_output_tokens_per_second")),
+            "throughput_req_s": _finite_number(summary.get("successful_requests_per_second")),
+            "avg_prompt_tokens": _finite_number(summary.get("avg_prompt_tokens")),
+            "avg_completion_tokens": _finite_number(summary.get("avg_completion_tokens")),
+            "output_completeness_rate": _output_completeness_rate(summary),
+            "output_consistency_rate": None,
+            "is_short_probe_like": _is_short_probe_like(summary),
+            "workload_category": workload_category(cfg.get("workload_path")),
             "slo_configured": bool(slo.get("configured")),
             "slo_ttft_ms": _finite_number(cfg.get("slo_ttft_ms")),
             "slo_e2e_ms": _finite_number(cfg.get("slo_e2e_ms")),
@@ -1337,6 +1617,7 @@ def build_run_report_view(
             "process_trace": process_trace,
             "final_decision": decision,
         },
+        "timing_summary": _build_run_timing_summary(manifest),
         "issues": issues,
         "loop_stages": loop_stages,
         "diff_mode": diff_mode,
@@ -1596,6 +1877,8 @@ def build_optimization_report_view(
         "incomplete_successful_requests": "存在失败或未完成的请求，不采纳该候选",
         "pair_configuration_mismatch": "成对实验的模型、负载、请求数或思考设置不一致，无法比较",
         "key_metrics_unavailable": "缺少有效的 TTFT 或吞吐指标",
+        "REPLAY_PRESCREEN": "离线轨迹回放零成本预筛候选",
+        "output_protection_blocked": "模型输出保护已阻止自动修改推理参数",
     }
     reasons.update(GUARD_REASONS)
     if state.get("scoring") == "balanced_v1":
@@ -1608,6 +1891,7 @@ def build_optimization_report_view(
                            candidate_label=reasons.get(r.get("candidate_reason"), r.get("candidate_reason")))
                       for r in rounds]
 
+    comparison_summary = _derive_comparison_summary(state)
     opt_trace_profile = (state.get("best_config") or {}).get("trace_profile", "sampling")
     opt_channels = _member_channels(runs, [opt_trace_profile], is_running)
     if is_running:
@@ -1700,21 +1984,19 @@ def build_optimization_report_view(
                 and (last_round.get("paired_ttft_p95_gain_pct") is not None or state.get("schema_version") == 1)
             )
         pending_screen = bool(state.get("screens") and state["screens"][-1]["round"] > current_round)
+        last_accepted = next(
+            (r for r in reversed(rounds) if isinstance(r, dict) and r.get("evaluated") is not False and r.get("outcome") in ("accept", "provisional_accept")),
+            None,
+        )
         if opt_status_str != "completed" or (last_round and not last_round_evaluated):
             status_label = {"cancelled": "已取消", "failed": "执行失败", "paused": "已暂停",
                             "interrupted": "已中断"}.get(opt_status_str, stop_text or "未完成")
             stage = "未执行对照" if not last_round else ("任务停止" if last_round_evaluated else "对照未完成")
             eval_st, dec_code, dec_label = "warning", "run_incomplete", f"{stage} · {status_label}"
-        elif stop in ("screen_no_gain", "screen_no_eligible_candidate"):
-            eval_st, dec_code, dec_label = "insufficient_data", "insufficient_data", stop_text
         elif pending_screen or (runs and not last_round and stop in ("experiment_budget_reached", "time_budget_reached")):
             eval_st, dec_code, dec_label = "warning", "run_incomplete", stop_text or "未完成正式对照"
-        elif not last_round:
-            eval_st, dec_code, dec_label = "insufficient_data", "insufficient_data", "未执行对照"
-        elif (last_round or {}).get("reason") == "output_mismatch":
+        elif (last_round or {}).get("reason") == "output_mismatch" or stop == "output_mismatch":
             eval_st, dec_code, dec_label = "regression", "output_mismatch", "输出不一致，拒绝候选策略"
-        elif (last_round or {}).get("reason") == "no_gpu_eviction_observed":
-            eval_st, dec_code, dec_label = "insufficient_data", "insufficient_data", "对照中未触发 GPU 淘汰，保留基线"
         elif last_outcome == "accept":
             eval_st = "accept"
             dec_code = "adopt_candidate"
@@ -1723,24 +2005,24 @@ def build_optimization_report_view(
             eval_st = "accept"
             dec_code = "provisional_adopt"
             dec_label = "探索暂优（待正式验证）"
-        elif last_outcome == "rollback":
-            eval_st = "regression"
-            dec_code = "reject_candidate"
-            dec_label = "候选退化或无显著收益，已自动回退"
-        elif last_outcome == "inconclusive":
-            eval_st = "insufficient_data"
-            dec_code = "insufficient_data"
-            dec_label = "统计证据不足，建议补充样本"
+        elif last_accepted is not None:
+            win_round = last_accepted.get("round")
+            if last_accepted.get("outcome") == "accept":
+                eval_st = "accept"
+                dec_code = "adopt_candidate"
+                dec_label = f"已采纳更优配置并更新最佳基线（第 {win_round} 轮胜出）"
+            else:
+                eval_st = "accept"
+                dec_code = "provisional_adopt"
+                dec_label = f"探索暂优（第 {win_round} 轮胜出，待正式验证）"
         else:
-            eval_st = "keep"
-            dec_code = "keep_baseline"
-            dec_label = "保留当前基线"
+            eval_st, dec_code, dec_label = _classify_baseline_retention(
+                state, last_round, comparison_summary, stop, stop_text,
+            )
 
         guard = GUARD_REASONS.get(last_round.get("reason") if last_round else stop)
         if state.get("scoring") == "balanced_v1" and stop in ("screen_no_gain", "screen_no_eligible_candidate"):
             guard = stop_text
-        if guard and opt_status_str == "completed" and dec_code != "run_incomplete":
-            dec_label = guard
         sel_note = None
         if isinstance(selected, dict) and selected.get("id"):
             sel_reason = selected.get("reason")
@@ -1772,12 +2054,35 @@ def build_optimization_report_view(
     best_cfg = state.get("best_config") or {}
     opt_dir = hist_file.parent
 
-    def _mean_summary(summaries: list[dict[str, Any]]) -> dict[str, float | None]:
-        out: dict[str, float | None] = {}
-        for key in ("client_ttft_ms_p95", "client_e2e_ms_p95", "successful_output_tokens_per_second", "successful_requests_per_second"):
+    def _mean_summary(summaries: list[dict[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        numeric_keys = (
+            "client_ttft_ms_p50",
+            "client_ttft_ms_p95",
+            "client_e2e_ms_p50",
+            "client_e2e_ms_p95",
+            "client_tpot_estimate_ms_p50",
+            "client_tpot_estimate_ms_p95",
+            "successful_output_tokens_per_second",
+            "successful_requests_per_second",
+            "avg_prompt_tokens",
+            "avg_completion_tokens",
+        )
+        for key in numeric_keys:
             vals = [_finite_number(s.get(key)) for s in summaries if isinstance(s, dict)]
             vals = [v for v in vals if v is not None]
             out[key] = sum(vals) / len(vals) if vals else None
+        comp_rates = [_output_completeness_rate(s) for s in summaries if isinstance(s, dict)]
+        comp_rates = [v for v in comp_rates if v is not None]
+        out["output_completeness_rate"] = round(sum(comp_rates) / len(comp_rates), 6) if comp_rates else None
+        short_flags = [_is_short_probe_like(s) for s in summaries if isinstance(s, dict)]
+        short_flags = [v for v in short_flags if v is not None]
+        if short_flags:
+            out["is_short_probe_like"] = all(short_flags)
+        elif out["avg_completion_tokens"] is not None:
+            out["is_short_probe_like"] = out["avg_completion_tokens"] <= 4
+        else:
+            out["is_short_probe_like"] = None
         return out
 
     baseline_metrics: dict[str, float | None] | None = None
@@ -1855,6 +2160,21 @@ def build_optimization_report_view(
                                  reason=t.get("screening_reason"), source=t.get("reason"),
                                  run_id=(t.get("candidate") or {}).get("run_id"))
                             for t in g["trials"]]) for g in state.get("screens", [])]
+    timing_summary = _build_optimization_timing_summary(Path(results_root), runs)
+    decision_mode = (
+        state.get("decision_mode")
+        or (state.get("options") or {}).get("decision_mode")
+        or "active_explore"
+    )
+    diagnostics_list = state.get("diagnostics") or []
+    output_protection = {
+        "enforced": True,
+        "auto_mutation_disabled": True,
+        "blocked_diagnostics": sum(
+            1 for d in diagnostics_list
+            if isinstance(d, dict) and d.get("kind") == "output_protection_blocked"
+        ),
+    }
     return {
         "kind": "optimization",
         "screens": screens,
@@ -1865,6 +2185,11 @@ def build_optimization_report_view(
         "progress": progress,
         "quick_explore": is_exploration,
         "exploration": is_exploration,
+        "decision_mode": decision_mode,
+        "comparison_summary": comparison_summary,
+        "offline_replays": state.get("offline_replays") or [],
+        "output_protection": output_protection,
+        "timing_summary": timing_summary,
         "basic": {
             "id": task_id,
             "status": opt_status_str,
@@ -1876,10 +2201,20 @@ def build_optimization_report_view(
             "trace_profile": shown_cfg.get("trace_profile", "sampling"),
             "gpu_kv_blocks": shown_cfg.get("gpu_kv_blocks"),
             "cpu_kv_blocks": shown_cfg.get("cpu_kv_blocks"),
+            "ttft_p50_ms": display_metrics.get("client_ttft_ms_p50"),
             "ttft_p95_ms": display_metrics.get("client_ttft_ms_p95"),
+            "e2e_p50_ms": display_metrics.get("client_e2e_ms_p50"),
             "e2e_p95_ms": display_metrics.get("client_e2e_ms_p95"),
+            "tpot_p50_ms": display_metrics.get("client_tpot_estimate_ms_p50"),
+            "tpot_p95_ms": display_metrics.get("client_tpot_estimate_ms_p95"),
             "throughput_tok_s": display_metrics.get("successful_output_tokens_per_second"),
             "throughput_req_s": display_metrics.get("successful_requests_per_second"),
+            "avg_prompt_tokens": display_metrics.get("avg_prompt_tokens"),
+            "avg_completion_tokens": display_metrics.get("avg_completion_tokens"),
+            "output_completeness_rate": display_metrics.get("output_completeness_rate"),
+            "output_consistency_rate": _output_consistency_rate(rounds),
+            "is_short_probe_like": display_metrics.get("is_short_probe_like"),
+            "workload_category": workload_category(shown_cfg.get("workload_path")),
             "final_decision": decision,
         },
         "round_progress": {
@@ -1923,13 +2258,14 @@ def _comparability_group(cfg: dict[str, Any]) -> tuple[str, str]:
     """Build a comparability group key and readable label for fair historical ranking."""
     model_name = Path(str(cfg.get("model_path") or "")).name or "unknown"
     workload_name = Path(str(cfg.get("workload_path") or "")).name or "unknown"
+    category = workload_category(cfg.get("workload_path"))
     req = cfg.get("requests")
     conc = cfg.get("concurrency")
     max_tok = cfg.get("max_tokens")
     max_len = cfg.get("max_model_len")
     gpu_blk = cfg.get("gpu_kv_blocks")
-    key = f"{model_name}|{workload_name}|req={req}|conc={conc}|tok={max_tok}|len={max_len}|gpu={gpu_blk}"
-    label = f"{model_name} · {workload_name} · req={req} · conc={conc} · gpu={gpu_blk} · tok={max_tok}/len={max_len}"
+    key = f"{model_name}|{workload_name}|cat={category}|req={req}|conc={conc}|tok={max_tok}|len={max_len}|gpu={gpu_blk}"
+    label = f"{model_name} · {workload_name} [{category}] · req={req} · conc={conc} · gpu={gpu_blk} · tok={max_tok}/len={max_len}"
     if cfg.get("disable_thinking"):
         key += "|thinking=off"
         label += " · 关闭思考"
@@ -2031,6 +2367,7 @@ def build_recent_trend(
                 continue
             cfg = manifest.get("config") or {}
             comp_key, comp_label = _comparability_group(cfg)
+            wl_cat = workload_category(cfg.get("workload_path"))
             total_rec = summary.get("requests") or 0
             succ_rec = summary.get("successful_requests") or 0
             success_rate = (succ_rec / total_rec) if total_rec > 0 else 1.0
@@ -2043,6 +2380,7 @@ def build_recent_trend(
                 "gpu_policy": cfg.get("gpu_policy", "gpu_lru"),
                 "strategy_name": strategy_display_name(cfg.get("policy")),
                 "trace_profile": cfg.get("trace_profile", "sampling"),
+                "workload_category": wl_cat,
                 "gpu_kv_blocks": cfg.get("gpu_kv_blocks"),
                 "cpu_kv_blocks": cfg.get("cpu_kv_blocks"),
                 "requests": cfg.get("requests"),
@@ -2085,6 +2423,7 @@ def build_recent_trend(
         {
             "key": key,
             "label": rows[-1]["comparability_label"],
+            "workload_category": rows[-1]["workload_category"],
             "count": len(rows),
             "latest_run_id": rows[-1]["run_id"],
             "latest_at_utc": rows[-1]["created_at_utc"],
@@ -2151,6 +2490,7 @@ def build_recent_trend(
             "gpu_policy": row["gpu_policy"],
             "strategy_name": row["strategy_name"],
             "trace_profile": row["trace_profile"],
+            "workload_category": row["workload_category"],
             "gpu_kv_blocks": row["gpu_kv_blocks"],
             "cpu_kv_blocks": row["cpu_kv_blocks"],
             "requests": row["requests"],
@@ -2223,13 +2563,16 @@ def _default_optimization_options() -> dict[str, Any]:
     return {
         "max_runs": 12,
         "screen_candidates": 2,
-        "auto_token_limit": 128,
+        "auto_token_limit": 0,
         "max_rounds": 3,
         "repetitions": 3,
         "budgets": [72, 96],
         "threshold": 5,
         "strategy": "adaptive_multi",
         "window_seconds": 60,
+        "live": True,
+        "decision_mode": "active_explore",
+        "use_offline_replay": True,
     }
 
 

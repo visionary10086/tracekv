@@ -67,8 +67,9 @@ class WindowOptimizerTests(unittest.TestCase):
                    gpu_cache=dict(gpu_policy=cfg["gpu_policy"], evicted_blocks=8)))
 
     def task(self, **kwargs):
-        # Preview parity tests exercise the explicit recommendation-only mode.
-        opts = dict(strategy="adaptive_multi", screen_candidates=0, max_rounds=1, budgets=[72], window_seconds=8,
+        # Preview parity tests exercise the explicit recommendation-only (conservative) mode.
+        opts = dict(strategy="adaptive_multi", decision_mode="conservative", use_offline_replay=False,
+                    screen_candidates=0, max_rounds=1, budgets=[72], window_seconds=8,
                     gpu_policies=["gpu_clock", "gpu_slru", "gpu_lfu"], policies=["cpu_lru"])
         return read_json(optimize(self.base, self.root, runner=self.run_fixture, **dict(opts, **kwargs)))
 
@@ -122,7 +123,8 @@ class WindowOptimizerTests(unittest.TestCase):
         self.assertEqual(state["rounds"], [])
         self.assertEqual(state["stop_reason"], "insufficient_window_evidence")
         view = build_optimization_report_view(self.root, state["optimization_id"])
-        self.assertEqual(view["basic"]["final_decision"]["label"], "未执行对照")
+        self.assertEqual(view["basic"]["final_decision"]["decision"], "insufficient_evidence_uncompared")
+        self.assertEqual(view["basic"]["final_decision"]["label"], "证据不足，尚未完成对照")
         with self.assertRaises(ValueError):
             Options(window_seconds=0)
 

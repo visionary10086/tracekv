@@ -72,34 +72,36 @@ class DiagnosticWorkloadTests(unittest.TestCase):
 
         state = read_json(optimize(
             self.base, self.root, runner=runner,
-            strategy="adaptive_multi", quick_explore=True, max_rounds=1, window_seconds=8,
+            strategy="adaptive_multi", quick_explore=True, decision_mode="conservative",
+            max_rounds=1, window_seconds=8,
             gpu_policies=["gpu_lfu"], policies=["cpu_lru"], budgets=[72],
         ))
         self.assertEqual(len(state["rounds"]), 1)
         self.assertEqual([d["kind"] for d in state["diagnostics"]], ["resample_window"])
         self.assertEqual(state["rounds"][0]["outcome"], "provisional_accept")
 
-    def test_missing_reuse_triggers_pressure_probe_then_returns_to_original_workload(self):
+    def test_missing_reuse_never_triggers_pressure_probe_and_explores_original_workload(self):
         pressure_file = str((ROOT / "workloads" / "kv-reuse-pressure.jsonl").resolve())
+        seen_workloads = []
 
         def runner(out: Path):
             cfg = read_json(out / "manifest.json")["config"]
-            is_pressure = str(Path(cfg["workload_path"]).resolve()) == pressure_file
+            seen_workloads.append(str(Path(cfg["workload_path"]).resolve()))
             ttft = 900.0 if cfg["policy"] == "cpu_lru" else 1000.0
-            self._write_run(out, samples_n=11, reuse=is_pressure, ttft=ttft, tok_s=40.0)
+            self._write_run(out, samples_n=11, reuse=False, ttft=ttft, tok_s=40.0)
 
         state = read_json(optimize(
             self.base, self.root, runner=runner,
-            strategy="adaptive_multi", quick_explore=True, max_rounds=1, window_seconds=8,
+            strategy="adaptive_multi", quick_explore=True, decision_mode="active_explore",
+            max_rounds=1, window_seconds=8,
             gpu_policies=["gpu_lfu"], policies=["cpu_lru"], budgets=[72],
         ))
-        self.assertEqual([d["kind"] for d in state["diagnostics"]], ["pressure_probe"])
+        self.assertFalse(any(d.get("kind") == "pressure_probe" for d in state["diagnostics"]))
+        self.assertTrue(all(wl != pressure_file for wl in seen_workloads))
         self.assertEqual(len(state["rounds"]), 1)
         step = state["rounds"][0]
-        # Candidate was picked from pressure probe, but actual paired comparison ran on ORIGINAL workload!
-        self.assertNotEqual(str(Path(step["baseline_config"]["workload_path"]).resolve()), pressure_file)
         self.assertEqual(step["candidate_config"]["workload_path"], step["baseline_config"]["workload_path"])
-        self.assertIsNotNone(step.get("diagnostic_probe_run_id"))
+        self.assertIsNone(step.get("diagnostic_probe_run_id"))
 
     def test_persistent_gap_stops_after_at_most_one_supplement(self):
         calls = {"n": 0}
@@ -110,7 +112,8 @@ class DiagnosticWorkloadTests(unittest.TestCase):
 
         state = read_json(optimize(
             self.base, self.root, runner=runner,
-            strategy="adaptive_multi", quick_explore=True, max_rounds=2, window_seconds=8,
+            strategy="adaptive_multi", quick_explore=True, decision_mode="conservative",
+            max_rounds=2, window_seconds=8,
             gpu_policies=["gpu_lfu"], policies=["cpu_lru"], budgets=[72],
         ))
         self.assertEqual(state["rounds"], [])

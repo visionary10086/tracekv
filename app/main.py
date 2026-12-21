@@ -7,7 +7,7 @@ from pathlib import Path
 import threading
 import time
 
-from fastapi import FastAPI, HTTPException, Request, Query
+from fastapi import Body, FastAPI, HTTPException, Request, Query
 from fastapi.responses import HTMLResponse, FileResponse, RedirectResponse, StreamingResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -293,6 +293,66 @@ def telemetry_batch(run_id: str, source: str, batch_id: str):
         raise HTTPException(404, "Batch not found") from exc
 
 
+@app.post("/api/v1/runs/{run_id}/replay", tags=["Cache strategy"])
+def replay_run(run_id: str, payload: dict | None = Body(default=None)):
+    from policy.replay import replay_candidates
+    try:
+        out = jobs.resolve(run_id)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(404, "Experiment not found") from exc
+
+    if payload is None:
+        body: dict = {}
+    elif isinstance(payload, dict):
+        body = payload
+    else:
+        raise HTTPException(422, "Replay payload must be a JSON object")
+
+    gpu_policies = body.get("gpu_policies")
+    cpu_policies = body.get("cpu_policies")
+    gpu_capacity = body.get("gpu_capacity")
+    cpu_capacity = body.get("cpu_capacity")
+
+    if gpu_policies is not None and (
+        not isinstance(gpu_policies, list) or not all(isinstance(p, str) for p in gpu_policies)
+    ):
+        raise HTTPException(422, "gpu_policies must be a list of strings")
+    if cpu_policies is not None and (
+        not isinstance(cpu_policies, list) or not all(isinstance(p, str) for p in cpu_policies)
+    ):
+        raise HTTPException(422, "cpu_policies must be a list of strings")
+    for field_name, cap_val in (("gpu_capacity", gpu_capacity), ("cpu_capacity", cpu_capacity)):
+        if cap_val is not None and (isinstance(cap_val, bool) or not isinstance(cap_val, int) or cap_val < 0):
+            raise HTTPException(422, f"{field_name} must be a non-negative integer or null")
+
+    manifest_path = out / "manifest.json"
+    manifest = metadata(manifest_path) if manifest_path.is_file() else {}
+    cfg = manifest.get("config") if isinstance(manifest, dict) and isinstance(manifest.get("config"), dict) else {}
+    if gpu_capacity is None:
+        raw_gpu = cfg.get("gpu_kv_blocks")
+        if isinstance(raw_gpu, int) and not isinstance(raw_gpu, bool) and raw_gpu > 1:
+            gpu_capacity = raw_gpu - 1
+    if cpu_capacity is None:
+        raw_cpu = cfg.get("cpu_kv_blocks")
+        if isinstance(raw_cpu, int) and not isinstance(raw_cpu, bool) and raw_cpu > 0:
+            cpu_capacity = raw_cpu
+
+    try:
+        result = replay_candidates(
+            out,
+            gpu_policies=gpu_policies or (),
+            cpu_policies=cpu_policies or (),
+            gpu_capacity=gpu_capacity,
+            cpu_capacity=cpu_capacity,
+            incumbent_gpu=cfg.get("gpu_policy", "gpu_lru"),
+            incumbent_cpu=cfg.get("policy", "gpu_only"),
+            seed=cfg.get("seed", 0) if isinstance(cfg.get("seed"), int) and not isinstance(cfg.get("seed"), bool) else 0,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return {"run_id": run_id, **result}
+
+
 @app.post("/api/v1/runs/{run_id}/analyze", tags=["Integration contracts"])
 def reanalyze(run_id: str, profile: MonitoringProfile | None = None):
     from tools.run_experiment import analyze
@@ -369,7 +429,7 @@ def monitor_overview():
 
 def _live_progress_fields(active_run: dict, active_comp: dict, active_opt: dict) -> dict:
     """Additive SSE heartbeat fields: numeric progress plus request / round counters."""
-    from app.decisions import comparison_progress, optimization_progress, run_progress
+    from app.decisions import _finite_number, comparison_progress, optimization_progress, run_progress
 
     fields = {
         "progress_pct": None,
@@ -380,8 +440,20 @@ def _live_progress_fields(active_run: dict, active_comp: dict, active_opt: dict)
         "round": None,
         "max_rounds": None,
         "last_round_outcome": None,
+        "active_run_reused_server": None,
+        "active_run_timing": None,
     }
     try:
+        if active_run.get("run_id"):
+            reused = active_run.get("reused_server")
+            fields["active_run_reused_server"] = bool(reused) if reused is not None else None
+            fields["active_run_timing"] = {
+                "server_startup_seconds": _finite_number(active_run.get("server_startup_seconds")),
+                "policy_switch_seconds": _finite_number(active_run.get("policy_switch_seconds")),
+                "warmup_seconds": _finite_number(active_run.get("warmup_seconds")),
+                "measurement_seconds": _finite_number(active_run.get("measurement_seconds")),
+                "analysis_seconds": _finite_number(active_run.get("analysis_seconds")),
+            }
         if active_opt.get("optimization_id"):
             state = optimization_status(history_path(jobs.root, active_opt["optimization_id"]), listing=True)
             sub = active_run if active_run and not active_run.get("comparison_id") else None

@@ -565,7 +565,14 @@ def execute(out, cfg, live=None):
     manifest["loopback_host"] = host
     stop = threading.Event()
     server = live["server"] if live else None
+    reused_server = bool(live and server is not None)
     trace_dir = live["dir"] if live else out / "server"
+    manifest["reused_server"] = reused_server
+    manifest["server_startup_seconds"] = 0.0
+    manifest["policy_switch_seconds"] = 0.0
+    manifest["warmup_seconds"] = 0.0
+    manifest["measurement_seconds"] = 0.0
+    manifest["analysis_seconds"] = 0.0
     offsets = {}
     collector = None
     lease = PortLease(cfg["port"])
@@ -612,6 +619,8 @@ def execute(out, cfg, live=None):
     measurement_start = None
     log = None
     manifest_lock = threading.Lock()
+    from collector.async_writer import AsyncJsonlWriter
+    sample_writer = AsyncJsonlWriter()
     try:
         if gguf and live:
             raise ValueError("GGUF requires an isolated experiment")
@@ -701,18 +710,30 @@ def execute(out, cfg, live=None):
             "OMP_NUM_THREADS", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "VLLM_BATCH_INVARIANT",
             "XDG_CACHE_HOME", "HF_HOME", "TRITON_CACHE_DIR", "VLLM_CACHE_ROOT", "CUDA_CACHE_PATH") if key in env}
         env.pop("TRACEKV_POLICY_SOCKET", None)
+        env.pop("TRACEKV_GPU_POLICY_SOCKET", None)
         if live:
-            env["TRACEKV_POLICY_SOCKET"] = live["socket"]
-            manifest["cache_preparation"] = "resident model, shared warm cache, cyclic warmup"
+            if cfg["policy"] in CPU_POLICIES and live.get("socket"):
+                env["TRACEKV_POLICY_SOCKET"] = live["socket"]
+            if not gguf and live.get("gpu_socket"):
+                env["TRACEKV_GPU_POLICY_SOCKET"] = live["gpu_socket"]
+            if reused_server:
+                manifest["cache_preparation"] = "resident model, isolated reset cache, runtime policy switch"
+            else:
+                manifest["cache_preparation"] = (
+                    "resident model, fresh server, cyclic warmup"
+                    if cfg["warmup"] else "resident model, fresh server"
+                )
             manifest["server_command"] = live.setdefault("command", command)
+        startup_t0 = None
         if server is None:
+            startup_t0 = time.monotonic()
             server = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
                                       start_new_session=True, env=env)
             if live:
                 live["server"] = server
         manifest["server_pid"] = server.pid
         manifest["server_identity"] = identity(server.pid)
-        manifest["phase"] = "starting_server"
+        manifest["phase"] = "switching_policy" if reused_server else "starting_server"
         write_json(out / "manifest.json", manifest)
         base = f"http://{host}:{cfg['port']}"
         deadline = time.monotonic() + cfg["startup_timeout"]
@@ -728,21 +749,46 @@ def execute(out, cfg, live=None):
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Inference server startup timed out")
                 stop.wait(1)
+        if startup_t0 is not None:
+            manifest["server_startup_seconds"] = round(time.monotonic() - startup_t0, 6)
+        gpu_ack = None
+        if live:
+            from tools.live_cache import switch, switch_gpu
+            switch_t0 = time.monotonic()
+            manifest["phase"] = "switching_policy"
+            write_json(out / "manifest.json", manifest)
+            if reused_server and not gguf and live.get("gpu_socket"):
+                gpu_ack = switch_gpu(live["gpu_socket"], cfg["gpu_policy"], reset_cache=True)
+            if cfg["policy"] in CPU_POLICIES and live.get("socket"):
+                manifest["live_policy"] = switch(live["socket"], cfg["policy"], reset_cache=reused_server)
+            manifest["policy_switch_seconds"] = round(time.monotonic() - switch_t0, 6)
         if not gguf:
             receipt = json.loads((trace_dir / "gpu_policy.json").read_text(encoding="utf-8"))
             if receipt["gpu_policy"] != cfg["gpu_policy"] or receipt["blocks"] != cfg["gpu_kv_blocks"]:
                 raise RuntimeError("vLLM GPU cache policy or block budget differs from the scheduled configuration")
+            if gpu_ack is not None:
+                for key in ("previous", "version", "cache_reset"):
+                    if key in gpu_ack:
+                        receipt[key] = gpu_ack[key]
             manifest["gpu_cache"] = receipt
+            if live and cfg["policy"] == "gpu_only":
+                manifest["live_policy"] = dict(
+                    receipt,
+                    policy="gpu_only",
+                    cache_reset=bool((gpu_ack or {}).get("cache_reset", False)),
+                )
         if live:
-            from tools.live_cache import switch
-            manifest["live_policy"] = switch(live["socket"], cfg["policy"])
-            for filename in ("kv_transfers.jsonl", "kv_cpu_occupancy.jsonl", "kv_block_events.jsonl"):
-                source = trace_dir / filename
-                offsets[filename] = source.stat().st_size if source.exists() else 0
-            append_json(out / "kv_cpu_occupancy.jsonl", dict(run_id=out.name, operation="window_start",
-                        monotonic_ns=time.monotonic_ns(), capacity_blocks=cfg["cpu_kv_blocks"],
-                        occupied_blocks=manifest["live_policy"]["occupied_blocks"], evicted_blocks=0,
-                        eviction_policy=manifest["live_policy"]["algorithm"]))
+            if cfg["policy"] in CPU_POLICIES:
+                for filename in ("kv_transfers.jsonl", "kv_cpu_occupancy.jsonl", "kv_block_events.jsonl"):
+                    source = trace_dir / filename
+                    offsets[filename] = source.stat().st_size if source.exists() else 0
+                append_json(out / "kv_cpu_occupancy.jsonl", dict(run_id=out.name, operation="window_start",
+                            monotonic_ns=time.monotonic_ns(), capacity_blocks=cfg["cpu_kv_blocks"],
+                            occupied_blocks=manifest["live_policy"]["occupied_blocks"], evicted_blocks=0,
+                            eviction_policy=manifest["live_policy"]["algorithm"]))
+            if not gguf:
+                gpu_events_source = trace_dir / "gpu_block_events.jsonl"
+                offsets["gpu_block_events.jsonl"] = gpu_events_source.stat().st_size if gpu_events_source.exists() else 0
         manifest["phase"] = "warmup"
         write_json(out / "manifest.json", manifest)
         def send_request(i, *, warming=False):
@@ -757,6 +803,7 @@ def execute(out, cfg, live=None):
                 row["expected_match"] = row.get("output_text") == case["expected_output"]
             return row
 
+        warmup_t0 = time.monotonic()
         for i in range(cfg["warmup"]):
             if stop.is_set():
                 raise InterruptedError("Experiment cancelled")
@@ -764,6 +811,7 @@ def execute(out, cfg, live=None):
             append_json(out / "warmup.jsonl", dict(result, run_id=out.name))
             if not result["success"]:
                 raise RuntimeError("Warmup request failed; inspect warmup.jsonl")
+        manifest["warmup_seconds"] = round(time.monotonic() - warmup_t0, 6)
 
         if cfg["trace_profile"] == "ebpf":
             if not manifest.get("server_identity") or server.poll() is not None:
@@ -784,10 +832,10 @@ def execute(out, cfg, live=None):
                     ("status", "phase", "probe_set", "target_observed", "event_count", "error")}
             else:
                 value["source_status"]["sched"] = manifest["sources"]["sched"]
-            append_json(out / "snapshots.jsonl", value)
+            sample_writer.write(out / "snapshots.jsonl", value)
             for domain, filename in (("kv", "kv_samples.jsonl"), ("gpu", "gpu_samples.jsonl"), ("system", "system_samples.jsonl")):
-                append_json(out / filename, dict(value[domain], run_id=out.name, timestamp=value["timestamp"],
-                                                window_ms=value["window_ms"], source=value["sources"][domain]))
+                sample_writer.write(out / filename, dict(value[domain], run_id=out.name, timestamp=value["timestamp"],
+                                                         window_ms=value["window_ms"], source=value["sources"][domain]))
             for source, state in value["source_status"].items():
                 if source == "sched":
                     continue
@@ -942,21 +990,30 @@ def execute(out, cfg, live=None):
                 except Exception as exc:
                     with manifest_lock:
                         manifest["final_sample_error"] = str(exc)
+            sample_writer.close()
             # A live session keeps the server and reads only this window.
             try:
                 if not live:
                     stop_server(server)
                 elif server and manifest["status"] == "completed":
-                    ack = switch(live["socket"], cfg["policy"])
-                    if ack["version"] != manifest["live_policy"]["version"]:
-                        raise RuntimeError("Policy changed during measurement")
+                    if cfg["policy"] in CPU_POLICIES and live.get("socket"):
+                        from tools.live_cache import switch
+                        ack = switch(live["socket"], cfg["policy"], reset_cache=False)
+                        if ack["version"] != manifest["live_policy"]["version"]:
+                            raise RuntimeError("Policy changed during measurement")
+                    if not gguf and live.get("gpu_socket"):
+                        from tools.live_cache import gpu_status
+                        gack = gpu_status(live["gpu_socket"])
+                        expected_ver = (manifest.get("gpu_cache") or {}).get("version")
+                        if expected_ver is not None and gack.get("version") != expected_ver:
+                            raise RuntimeError("GPU policy changed during measurement")
             except Exception as exc:
                 with manifest_lock:
                     manifest.update(status="failed", error="Server cleanup failed: " + str(exc))
             if log:
                 log.close()
                 log = None
-            for filename in ("kv_transfers.jsonl", "kv_cpu_occupancy.jsonl", "kv_block_events.jsonl"):
+            for filename in ("kv_transfers.jsonl", "kv_cpu_occupancy.jsonl", "kv_block_events.jsonl", "gpu_block_events.jsonl"):
                 source = trace_dir / filename
                 if source.exists() and (not live or filename in offsets):
                     try:
@@ -990,6 +1047,7 @@ def execute(out, cfg, live=None):
                 manifest["phase"] = "analyzing"
                 analyzing_snapshot = dict(manifest, status="running", phase="analyzing", finished_at_utc=None)
                 final_for_analyze = dict(manifest, phase="finished")
+            analysis_t0 = time.monotonic()
             try:
                 # Reports need the final outcome. Publish it only after all artifacts exist.
                 write_json(out / "manifest.json", analyzing_snapshot)
@@ -1011,7 +1069,14 @@ def execute(out, cfg, live=None):
                         error=f"Analysis interrupted: {exc}" if str(exc) else "Analysis interrupted",
                     )
                 raise
+            finally:
+                with manifest_lock:
+                    manifest["analysis_seconds"] = round(time.monotonic() - analysis_t0, 6)
         finally:
+            try:
+                sample_writer.close()
+            except Exception:
+                pass
             if log:
                 try:
                     log.close()

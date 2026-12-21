@@ -1795,6 +1795,27 @@
           "title": "Explore Candidates",
           "type": "boolean"
         },
+        "decision_mode": {
+          "anyOf": [
+            {
+              "enum": [
+                "conservative",
+                "active_explore"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Decision Mode"
+        },
+        "use_offline_replay": {
+          "default": true,
+          "title": "Use Offline Replay",
+          "type": "boolean"
+        },
         "screen_candidates": {
           "default": 2,
           "maximum": 4,
@@ -1803,7 +1824,7 @@
           "type": "integer"
         },
         "auto_token_limit": {
-          "default": 128,
+          "default": 0,
           "maximum": 512,
           "minimum": 0,
           "title": "Auto Token Limit",
@@ -1812,6 +1833,11 @@
         "quick_explore": {
           "default": false,
           "title": "Quick Explore",
+          "type": "boolean"
+        },
+        "allow_dirty_worktree": {
+          "default": false,
+          "title": "Allow Dirty Worktree",
           "type": "boolean"
         },
         "window_seconds": {
