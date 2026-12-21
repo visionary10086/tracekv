@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import signal
 import socket
 import subprocess
@@ -227,6 +228,60 @@ def create_run(config, result_root, origin="cli", comparison_id=None, recommenda
         })
     write_json(out / "manifest.json", manifest)
     return out, manifest
+
+_ROOT_CAUSE_RE = re.compile(
+    r"(?:RuntimeError|OutOfMemoryError|CUDA out of memory|ValueError|OSError|ImportError|"
+    r"ModuleNotFoundError|MemoryError|FileNotFoundError|PermissionError|EngineDeadError|"
+    r"AssertionError|Failed to find C compiler|No such file or directory|Address already in use)",
+    re.IGNORECASE,
+)
+_GENERIC_ERROR_RE = re.compile(r"(?:\bERROR\b|\bFATAL\b|\bCRITICAL\b|Exception:|Failed to\b)", re.IGNORECASE)
+
+
+def _extract_server_error_summary(out, trace_dir=None, *, max_lines=3, max_chars=400):
+    """Extract concise root-cause lines from the tail of server/launcher logs."""
+    out_path = Path(out)
+    candidates = []
+    if trace_dir is not None:
+        candidates.append(Path(trace_dir) / "server.log")
+    default_server_log = out_path / "server" / "server.log"
+    if default_server_log not in candidates:
+        candidates.append(default_server_log)
+    candidates.append(out_path / "logs" / "server-launcher.log")
+
+    strong_matches = []
+    generic_matches = []
+    tail_fallback = []
+    for log_path in candidates:
+        if not log_path.is_file():
+            continue
+        try:
+            text = log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        lines = [line.strip() for line in text.splitlines()[-120:] if line.strip()]
+        if not lines:
+            continue
+        for line in lines:
+            if _ROOT_CAUSE_RE.search(line):
+                if line not in strong_matches:
+                    strong_matches.append(line)
+            elif _GENERIC_ERROR_RE.search(line):
+                if line not in generic_matches:
+                    generic_matches.append(line)
+        if lines[-1] not in tail_fallback:
+            tail_fallback.append(lines[-1])
+
+    selected = strong_matches[-max_lines:] if strong_matches else (
+        generic_matches[-max_lines:] if generic_matches else tail_fallback[-1:]
+    )
+    if not selected:
+        return None
+    summary = " | ".join(selected)
+    if len(summary) > max_chars:
+        summary = summary[: max_chars - 3].rstrip() + "..."
+    return summary
+
 
 def stop_server(server):
     if server is None:
@@ -741,7 +796,13 @@ def execute(out, cfg, live=None):
             if stop.is_set():
                 raise InterruptedError("Experiment cancelled")
             if server.poll() is not None:
-                raise RuntimeError("Inference server exited; inspect logs/server-launcher.log and server/server.log")
+                if log:
+                    log.flush()
+                detail = _extract_server_error_summary(out, trace_dir)
+                msg = "Inference server exited; inspect logs/server-launcher.log and server/server.log"
+                if detail:
+                    msg = f"{msg} | {detail}"
+                raise RuntimeError(msg)
             try:
                 get_resource(base + "/health", 1)
                 break
@@ -895,7 +956,13 @@ def execute(out, cfg, live=None):
                     server = None
                     raise InterruptedError("Experiment cancelled")
                 if server.poll() is not None:
-                    raise RuntimeError("Inference server exited during measurement")
+                    if log:
+                        log.flush()
+                    detail = _extract_server_error_summary(out, trace_dir)
+                    msg = "Inference server exited during measurement"
+                    if detail:
+                        msg = f"{msg} | {detail}"
+                    raise RuntimeError(msg)
                 if collector is not None and collector.error:
                     raise RuntimeError("Required collector failed: " + collector.error)
                 while next_index < cfg["requests"] and len(pending) < cfg["concurrency"]:

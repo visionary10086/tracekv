@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import shutil
 import threading
 import time
 
@@ -404,12 +405,29 @@ def kv_capacity(config: dict):
         raise HTTPException(422, str(exc)) from exc
 
 
+def _detect_c_compiler() -> str | None:
+    return shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+
+
+def _require_c_compiler_for_batch_invariant(cfg) -> None:
+    if not isinstance(cfg, dict) or not cfg.get("batch_invariant"):
+        return
+    if os.environ.get("TRACEKV_SKIP_C_COMPILER_CHECK") in ("1", "true", "TRUE"):
+        return
+    if _detect_c_compiler() is None:
+        raise ValueError(
+            "当前系统未检测到 C 编译器（gcc/cc/clang），无法启用 batch_invariant"
+            "（Triton JIT 编译依赖 C 编译器）；请先安装 gcc 或关闭 batch_invariant。"
+        )
+
+
 @app.get("/api/v1/environment")
 def environment():
     root = Path(__file__).resolve().parents[1]
     model_roots = jobs.model_roots()
     models = jobs.models(model_roots)
     primary_root = str(model_roots[0]) if model_roots else "/opt/tracekv/models"
+    c_compiler = _detect_c_compiler()
     return {
         "platform": os.uname().sysname if hasattr(os, "uname") else os.name,
         "models": models,
@@ -418,6 +436,8 @@ def environment():
         "model_root_hint": None if models else f"未在 {primary_root} 检测到包含 config.json 的模型目录或 GGUF 文件；可设置 TRACEKV_MODEL_ROOT 或放入本地 models/ 目录。",
         "workloads": [str(p.relative_to(root)) for p in sorted((root / "workloads").glob("*.jsonl"))],
         "metrics_url": os.environ.get("TRACEKV_VLLM_METRICS_URL", "http://127.0.0.1:8000/metrics"),
+        "c_compiler": c_compiler,
+        "c_compiler_available": bool(c_compiler),
         "limitations": ["eBPF 自动采集取决于本机 bpftrace 与权限；能力检查不代表探针已挂载", "整卡 GPU / 整机内存指标", "单进程单实验运行"],
     }
 
@@ -632,6 +652,7 @@ def schedule_optimization(config, options=None, task=None):
 def start_optimization(config: dict, options: Options | None = None):
     try:
         cfg = validate_config(config, check_paths=False)
+        _require_c_compiler_for_batch_invariant(cfg)
         jobs.validate_paths(cfg)
         return schedule_optimization(validate_config(cfg), options or Options())
     except RuntimeError as exc:
@@ -649,6 +670,7 @@ def control_optimization(task: str, action: str):
                 raise HTTPException(409, "Only paused, failed or interrupted tasks can resume")
             if not isinstance(state.get("best_config"), dict):
                 raise ValueError("Missing optimizer configuration")
+            _require_c_compiler_for_batch_invariant(state["best_config"])
             return schedule_optimization(validate_config(state["best_config"]), task=state["optimization_id"])
         return control(jobs.root, task, action)
     except FileNotFoundError as exc:
@@ -667,6 +689,8 @@ def list_comparisons(optimization_id: str | None = None):
 @app.post("/api/v1/comparisons",status_code=202)
 def start_comparison(config: dict):
     try:
+        if isinstance(config, dict):
+            _require_c_compiler_for_batch_invariant(config.get("base_config"))
         return comparisons.start(config)
     except RuntimeError as exc:
         raise HTTPException(409,str(exc)) from exc
@@ -757,6 +781,7 @@ def start_run(config: dict):
     try:
         from app.recommendations import resolve
         config = dict(config)
+        _require_c_compiler_for_batch_invariant(config)
         recommendation_id = config.pop("recommendation_id",None)
         recommendation = resolve(jobs,recommendation_id,config) if recommendation_id else None
         return jobs.start(config,recommendation=recommendation)

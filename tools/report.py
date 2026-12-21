@@ -4,6 +4,7 @@ from html import escape
 import json
 import math
 from pathlib import Path
+import re
 import tempfile
 from urllib.parse import quote
 
@@ -13,6 +14,7 @@ from app.decisions import (
     _build_optimization_timing_summary,
     _classify_baseline_retention,
     _derive_comparison_summary,
+    _load_manual_decisions,
     _output_completeness_rate,
     _output_consistency_rate,
     render_decision_markdown,
@@ -103,7 +105,7 @@ def publish(folder, lines, bars, chart_title="请求延迟（ms）", links=()):
     if values:
         maximum = max(1, max(v for _, v in values))
         content.insert(1, "<figure><figcaption>" + escape(chart_title) + "</figcaption>" + "".join(
-            f"<div>{escape(label)} <meter min='0' max='{maximum}' value='{v}'></meter> {v:.2f}</div>"
+            f"<div>{escape(label)} <meter min='0' max='{maximum:.2f}' value='{v:.2f}'></meter> {v:.2f}</div>"
             for label, v in values) + "</figure>")
     files = [(name, name) for name in ("manifest.json", "analysis.json", "summary.json", "history.json",
              "diagnosis_record.json", "requests.jsonl") if (folder / name).is_file()]
@@ -146,6 +148,74 @@ def _fmt_pct(value, digits=1):
 
 def _fmt_num(value, digits=1):
     return f"{value:.{digits}f}" if _is_finite_number(value) else "—"
+
+
+def _fmt_opt(value):
+    return "—" if value in (None, "") else str(value)
+
+
+def _fmt_cell_text(value):
+    if value in (None, ""):
+        return "—"
+    return str(value).replace("|", "\\|").replace("\r\n", " ").replace("\n", " ").strip() or "—"
+
+
+def _format_monitoring_lines(lines):
+    formatted = []
+    for line in lines or ():
+        text = str(line)
+        text = re.sub(r"(?<=[A-Za-z0-9_])=None\b", "=—", text)
+        text = re.sub(
+            r"(?<=[A-Za-z0-9_])=(-?\d+\.\d{3,})\b",
+            lambda m: f"={float(m.group(1)):.2f}",
+            text,
+        )
+        formatted.append(text)
+    return formatted
+
+
+def _pair_strict_output(base, candidate):
+    for run in (base, candidate):
+        if not isinstance(run, dict):
+            continue
+        if (run.get("config") or {}).get("batch_invariant"):
+            return True
+        if ((run.get("output_completeness") or {}).get("checked") or 0) > 0:
+            return True
+    return False
+
+
+def _format_pair_output_match(pair, base, candidate):
+    base = base if isinstance(base, dict) else {}
+    candidate = candidate if isinstance(candidate, dict) else {}
+    same_digest = bool(
+        base.get("output_digest")
+        and candidate.get("output_digest")
+        and base["output_digest"] == candidate["output_digest"]
+    )
+    sim = pair.get("output_similarity_rate")
+    cons = pair.get("output_consistency_rate")
+    acceptable = pair.get("output_acceptable")
+    if isinstance(acceptable, bool):
+        if acceptable:
+            if not same_digest and _is_finite_number(sim):
+                return f"是 (相似度 {sim * 100:.1f}%)"
+            return "是"
+        return "否"
+    if same_digest:
+        return "是"
+    if not _pair_strict_output(base, candidate):
+        if _is_finite_number(cons) and cons >= 0.95:
+            if _is_finite_number(sim):
+                return f"是 (相似度 {sim * 100:.1f}%)"
+            return "是"
+        if _is_finite_number(cons) and cons >= 0.80 and _is_finite_number(sim) and sim >= 0.92:
+            return f"是 (相似度 {sim * 100:.1f}%)"
+    if base.get("output_digest") and candidate.get("output_digest"):
+        return "否"
+    if _is_finite_number(cons) or _is_finite_number(sim):
+        return "否"
+    return "—"
 
 
 def _optimization_conclusion_line(state):
@@ -355,7 +425,7 @@ def optimization_report(folder, state):
         tc = step.get("telemetry_confidence", "ok")
         gains = step.get("paired_ttft_p95_gain_pct") or []
         gain_str = (
-            "，配对 TTFT P95 改善 " + ", ".join(f"{g:+.2f}%" if _is_finite_number(g) else str(g) for g in gains)
+            "，配对 TTFT P95 改善 " + ", ".join(f"{g:+.2f}%" if _is_finite_number(g) else "—" for g in gains)
             if gains else ""
         )
         lines += ["", f"## 第 {step.get('round', '—')} 轮", "", f"- 建议来源 {step.get('source_run_id', '—')}"]
@@ -413,19 +483,20 @@ def optimization_report(folder, state):
                 goodput = (metrics.get("slo") or {}).get("goodput_requests_per_second")
                 match = "—"
                 if role == "candidate":
-                    base = pair.get("baseline") or {}
-                    if base.get("output_digest") and run.get("output_digest"):
-                        match = "是" if run["output_digest"] == base["output_digest"] else "否"
+                    match = _format_pair_output_match(pair, pair.get("baseline"), run)
                 gpu = run.get("gpu_cache") or {}
-                p95_fmt = f"{p95:.2f}" if _is_finite_number(p95) else str(p95)
-                tok_fmt = f"{tok_s:.2f}" if _is_finite_number(tok_s) else str(tok_s)
-                req_fmt = f"{req_s:.2f}" if _is_finite_number(req_s) else str(req_s)
-                lines.append(f"| {pair.get('repeat', '—')} | {role} | {run.get('run_id', '—')} | "
-                             f"{(run.get('config') or {}).get('concurrency', 1)} | "
-                             f"{(run.get('config') or {}).get('gpu_policy', 'gpu_lru')} | "
-                             f"{gpu.get('prefix_block_hits', '—')} | {gpu.get('evicted_blocks', '—')} | {p95_fmt} | "
-                             f"{metrics.get('client_e2e_ms_p95', '—')} | {tok_fmt} | {req_fmt} | {match} | "
-                             f"{goodput} | {run.get('host_available_mb_min', '—')} |")
+                p95_fmt = _fmt_num(p95, 2)
+                e2e_fmt = _fmt_num(metrics.get("client_e2e_ms_p95"), 2)
+                tok_fmt = _fmt_num(tok_s, 2)
+                req_fmt = _fmt_num(req_s, 2)
+                goodput_fmt = _fmt_num(goodput, 2)
+                mem_fmt = _fmt_num(run.get("host_available_mb_min"), 1)
+                lines.append(f"| {_fmt_opt(pair.get('repeat'))} | {role} | {_fmt_opt(run.get('run_id'))} | "
+                             f"{_fmt_opt((run.get('config') or {}).get('concurrency', 1))} | "
+                             f"{_fmt_opt((run.get('config') or {}).get('gpu_policy', 'gpu_lru'))} | "
+                             f"{_fmt_opt(gpu.get('prefix_block_hits'))} | {_fmt_opt(gpu.get('evicted_blocks'))} | {p95_fmt} | "
+                             f"{e2e_fmt} | {tok_fmt} | {req_fmt} | {match} | "
+                             f"{goodput_fmt} | {mem_fmt} |")
         ack_line = _applied_ack_line(step.get("applied"))
         if ack_line:
             lines += ["", ack_line]
@@ -528,24 +599,24 @@ def run_report(out, manifest, analysis):
              f"- 状态: {manifest.get('status', '未知')}", f"- 策略: {cfg.get('policy', '未知')}",
              ("- llama.cpp · GGUF 原生缓存，按每个并发槽的上下文长度分配，不应用 vLLM 块预算或淘汰算法。"
               if cfg.get("backend") == "llama_cpp" else
-              f"- GPU 淘汰算法 {cfg.get('gpu_policy', 'gpu_lru')}，引擎 PID {gpu.get('pid', '未记录')}"),
-             f"- 正式测量窗口内 GPU 前缀命中 {gpu.get('prefix_block_hits', '—')} 块次，"
-             f"分配 {gpu.get('allocated_blocks', '—')} 块次，淘汰 {gpu.get('evicted_blocks', '—')} 块次",
-             f"- 调度器记录的在用 KV 峰值 {gpu.get('peak_active_blocks') or '—'} 块。定时采样可能漏过短峰值。",
-             f"- 截断 {outputs.get('truncated', '—')} 条，标准答案校验 {outputs.get('checked', '—')} 条，"
-             f"不匹配 {outputs.get('incorrect', '—')} 条。未提供标准答案的请求仅检查完整性与一致性。",
+              f"- GPU 淘汰算法 {cfg.get('gpu_policy', 'gpu_lru')}，引擎 PID {gpu.get('pid') if gpu.get('pid') is not None else '未记录'}"),
+             f"- 正式测量窗口内 GPU 前缀命中 {_fmt_opt(gpu.get('prefix_block_hits'))} 块次，"
+             f"分配 {_fmt_opt(gpu.get('allocated_blocks'))} 块次，淘汰 {_fmt_opt(gpu.get('evicted_blocks'))} 块次",
+             f"- 调度器记录的在用 KV 峰值 {_fmt_opt(gpu.get('peak_active_blocks'))} 块。定时采样可能漏过短峰值。",
+             f"- 截断 {_fmt_opt(outputs.get('truncated'))} 条，标准答案校验 {_fmt_opt(outputs.get('checked'))} 条，"
+             f"不匹配 {_fmt_opt(outputs.get('incorrect'))} 条。未提供标准答案的请求仅检查完整性与一致性。",
              "- 缓存准备 " + ("常驻服务共享缓存，按窗口预热。" if manifest.get("live_policy") else "新服务启动后执行固定工作负载预热。"),
-             f"- 成功/已记录请求: {summary.get('successful_requests', '—')}/{summary.get('requests', '—')}",
-             f"- 计划请求数: {cfg.get('requests', '—')}，负载类别: `{workload_category(cfg.get('workload_path'))}`",
-             f"- TTFT P50 / P95 (ms): {_fmt_num(summary.get('client_ttft_ms_p50'), 2)} / {summary.get('client_ttft_ms_p95')}",
-             f"- E2E P50 / P95 (ms): {_fmt_num(summary.get('client_e2e_ms_p50'), 2)} / {summary.get('client_e2e_ms_p95')}",
+             f"- 成功/已记录请求: {_fmt_opt(summary.get('successful_requests'))}/{_fmt_opt(summary.get('requests'))}",
+             f"- 计划请求数: {_fmt_opt(cfg.get('requests'))}，负载类别: `{workload_category(cfg.get('workload_path'))}`",
+             f"- TTFT P50 / P95 (ms): {_fmt_num(summary.get('client_ttft_ms_p50'), 2)} / {_fmt_num(summary.get('client_ttft_ms_p95'), 2)}",
+             f"- E2E P50 / P95 (ms): {_fmt_num(summary.get('client_e2e_ms_p50'), 2)} / {_fmt_num(summary.get('client_e2e_ms_p95'), 2)}",
              f"- TPOT 估计 P50 / P95 (ms): {_fmt_num(summary.get('client_tpot_estimate_ms_p50'), 2)} / {_fmt_num(summary.get('client_tpot_estimate_ms_p95'), 2)}",
-             f"- 输出吞吐 (token/s): {summary.get('successful_output_tokens_per_second')}，请求吞吐 (req/s): {_fmt_num(summary.get('successful_requests_per_second'), 3)}",
+             f"- 输出吞吐 (token/s): {_fmt_num(summary.get('successful_output_tokens_per_second'), 2)}，请求吞吐 (req/s): {_fmt_num(summary.get('successful_requests_per_second'), 2)}",
              f"- 平均输入 / 输出 Token: {_fmt_num(summary.get('avg_prompt_tokens'))} / {_fmt_num(summary.get('avg_completion_tokens'))}，输出完整率: {_fmt_pct(_output_completeness_rate(summary))}",
              f"- 阶段耗时: 常驻复用={'是' if manifest.get('reused_server') else '否'}，模型初始化 {_fmt_sec(manifest.get('server_startup_seconds'))}，策略切换 {_fmt_sec(manifest.get('policy_switch_seconds'))}，预热 {_fmt_sec(manifest.get('warmup_seconds'))}，测量 {_fmt_sec(manifest.get('measurement_seconds'))}，分析 {_fmt_sec(manifest.get('analysis_seconds'))}",
              f"- 采集范围: {cfg.get('trace_profile', 'sampling')}",
-             f"- SLO 达标请求: {slo.get('passed', '—')}；未知: {slo.get('unknown', '—')}；未配置: {not slo.get('configured', False)}",
-             f"- SLO 达标吞吐 (请求/s): {slo.get('goodput_requests_per_second')}",
+             f"- SLO 达标请求: {_fmt_opt(slo.get('passed'))}；未知: {_fmt_opt(slo.get('unknown'))}；未配置: {not slo.get('configured', False)}",
+             f"- SLO 达标吞吐 (请求/s): {_fmt_num(slo.get('goodput_requests_per_second'), 2)}",
              "- 客户端 TPOT 为内容块粒度估计；内容块间隔不解释为逐 token ITL。",
              f"- 错误: {manifest.get('error') or '无'}",
              "- 短负载结果仅用于链路验收；小样本分位数不能作为性能收益结论。", "", "## 数据与限制", ""]
@@ -606,7 +677,7 @@ def run_report(out, manifest, analysis):
               "- 平台不会根据单次短负载宣称建议有效。"]
 
     if monitoring:
-        lines += report_lines(monitoring)
+        lines += _format_monitoring_lines(report_lines(monitoring))
     lines += cross_layer_lines(diagnosis.get("cross_layer", {}))
     if analysis.get("decision_record"):
         lines += render_decision_markdown(analysis["decision_record"])
@@ -623,19 +694,59 @@ def comparison_report(folder, manifest, summary):
            "| 策略/采集范围 | 完成/失败或中断 | 成功请求 | 观察结论 |","| --- | --- | --- | --- |"]
     for key,cell in cells.items():
         cell = cell or {}
-        lines.append(f"| {key} | {cell.get('completed', '—')}/{cell.get('failed_or_interrupted', '—')} | {cell.get('successful_requests', '—')} | {cell.get('comparison_result', '—')} |")
+        lines.append(
+            f"| {key} | {_fmt_opt(cell.get('completed'))}/{_fmt_opt(cell.get('failed_or_interrupted'))} | "
+            f"{_fmt_opt(cell.get('successful_requests'))} | {_fmt_opt(cell.get('comparison_result'))} |"
+        )
     lines+=["","## 各组合描述统计","",
             "| 组合 | TTFT P95 均值 ms | E2E P95 均值 ms | 客户端 TPOT 估计 P95 均值 ms | SLO 达标吞吐均值 请求/s |",
-            "| --- | --- | --- | --- | --- |"]
+            "| --- | ---: | ---: | ---: | ---: |"]
     for key,cell in cells.items():
         cell = cell or {}
         stats = cell.get("descriptive_statistics") or {}
         lines.append(
-            f"| {key} | {(stats.get('client_ttft_ms_p95') or {}).get('mean')} | "
-            f"{(stats.get('client_e2e_ms_p95') or {}).get('mean')} | "
-            f"{(stats.get('client_tpot_estimate_ms_p95') or {}).get('mean')} | {cell.get('slo_goodput_mean')} |"
+            f"| {key} | {_fmt_num((stats.get('client_ttft_ms_p95') or {}).get('mean'), 2)} | "
+            f"{_fmt_num((stats.get('client_e2e_ms_p95') or {}).get('mean'), 2)} | "
+            f"{_fmt_num((stats.get('client_tpot_estimate_ms_p95') or {}).get('mean'), 2)} | "
+            f"{_fmt_num(cell.get('slo_goodput_mean'), 2)} |"
         )
-    lines+=["","## 采集开销对照（描述性结果）",""]+["- "+json.dumps(row,ensure_ascii=False) for row in overhead]
+    lines += ["", "## 采集开销对照（描述性结果）", ""]
+    if overhead:
+        lines += [
+            "| 策略 | 采集模式 | 相对 off 变化 (%) | 基线 E2E P95 (ms) | 当前 E2E P95 (ms) |",
+            "| --- | --- | ---: | ---: | ---: |",
+        ]
+        for row in overhead:
+            if not isinstance(row, dict):
+                continue
+            policy = row.get("policy")
+            profile = row.get("profile")
+            rel = row.get("e2e_p95_relative_change_pct")
+            rel_str = f"{rel:+.2f}%" if _is_finite_number(rel) else "—"
+            base_e2e = row.get("baseline_e2e_p95_ms")
+            if base_e2e is None and policy:
+                base_e2e = (((cells.get(f"{policy}/off") or {}).get("descriptive_statistics") or {}).get("client_e2e_ms_p95") or {}).get("mean")
+            curr_e2e = row.get("current_e2e_p95_ms")
+            if curr_e2e is None and policy and profile:
+                curr_e2e = (((cells.get(f"{policy}/{profile}") or {}).get("descriptive_statistics") or {}).get("client_e2e_ms_p95") or {}).get("mean")
+            lines.append(
+                f"| {_fmt_opt(policy)} | {_fmt_opt(profile)} | {rel_str} | "
+                f"{_fmt_num(base_e2e, 2)} | {_fmt_num(curr_e2e, 2)} |"
+            )
+    else:
+        lines.append("- 暂无采集开销对照数据。")
+    manual_decisions = _load_manual_decisions(summary, folder)
+    if manual_decisions:
+        lines += [
+            "", "## 人工决策记录", "",
+            "| 采集档位 | 决策结果 | 原因 | 记录时间 (UTC) |",
+            "| --- | --- | --- | --- |",
+        ]
+        for profile, dec in sorted(manual_decisions.items()):
+            lines.append(
+                f"| {_fmt_cell_text(profile)} | {_fmt_cell_text(dec.get('outcome'))} | "
+                f"{_fmt_cell_text(dec.get('reason'))} | {_fmt_cell_text(dec.get('recorded_at_utc'))} |"
+            )
     lines+=["","## 可比性核验",""]+["- "+key+": "+json.dumps(value,ensure_ascii=False) for key,value in source_sets.items()]
     lines+=["","## 执行配置","",json.dumps(manifest.get("config", {}),ensure_ascii=False,indent=2)]
     lines+=["","## 原始实验",""]+["- 第 "+str(m.get("repeat", "—"))+" 轮 "+str(m.get("policy", "—"))+"/"+str(m.get("trace_profile", "—"))+" "+str(m.get("run_id") or "未启动")+"："+str(m.get("status", "未知"))+("；"+str(m["error"]) if m.get("error") else "") for m in (manifest.get("members") or []) if isinstance(m, dict)]

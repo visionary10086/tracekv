@@ -28,6 +28,7 @@ from contracts.cache import CPU_POLICIES, GPU_POLICIES, GpuPolicy
 from contracts.platform import Contract, WindowStrategyRequest
 from contracts.schema import utc_now
 from policy.optimization import (
+    _pair_outputs_acceptable, _same_capacity_gpu_cache_gain,
     diagnostic_action, evaluate_pairs, evaluate_quick_pair, monitors, nondeterministic_drift_acceptable, score_pair,
     strategies, strict_output_required,
 )
@@ -292,6 +293,38 @@ def _mean_metric(runs, key):
 
 def _finite_positive(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
+
+def _record_pair_cache_gain(target):
+    """Record GPU prefix cache hit/eviction delta on a paired run or screening trial."""
+    base, cand = target.get("baseline"), target.get("candidate")
+    if not isinstance(base, dict) or not isinstance(cand, dict):
+        return
+    b_cache = base.get("gpu_cache")
+    c_cache = cand.get("gpu_cache")
+    if not isinstance(b_cache, dict) or not isinstance(c_cache, dict):
+        return
+    b_hits = b_cache.get("prefix_block_hits")
+    c_hits = c_cache.get("prefix_block_hits")
+    b_evict = b_cache.get("evicted_blocks")
+    c_evict = c_cache.get("evicted_blocks")
+    hit_gain_pct = None
+    if (_finite_positive(b_hits)
+            and isinstance(c_hits, (int, float)) and not isinstance(c_hits, bool) and math.isfinite(c_hits)):
+        hit_gain_pct = round((c_hits - b_hits) / b_hits * 100.0, 4)
+    evict_reduction = None
+    if (isinstance(b_evict, (int, float)) and not isinstance(b_evict, bool) and math.isfinite(b_evict)
+            and isinstance(c_evict, (int, float)) and not isinstance(c_evict, bool) and math.isfinite(c_evict)):
+        evict_reduction = b_evict - c_evict
+    if hit_gain_pct is not None or evict_reduction is not None:
+        target["gpu_cache_gain"] = {
+            "baseline_prefix_block_hits": b_hits,
+            "candidate_prefix_block_hits": c_hits,
+            "prefix_hit_gain_pct": hit_gain_pct,
+            "baseline_evicted_blocks": b_evict,
+            "candidate_evicted_blocks": c_evict,
+            "eviction_reduction": evict_reduction,
+        }
 
 
 def _relative_delta(ref_summary, cand_runs):
@@ -830,6 +863,9 @@ class Controller:
         self.state["rounds"].append(step)
         if selection is not None:
             step["selection"] = selection
+            if isinstance(selection, dict) and selection.get("screen_skipped_by_offline_replay"):
+                step["prescreen_source"] = selection.get("prescreen_source", "offline_replay")
+                step["screen_skipped_by_offline_replay"] = True
         elif "gpu_policy" not in changes and block_reuse:
             step["block_reuse"] = block_reuse
         self.save()
@@ -839,6 +875,77 @@ class Controller:
         o = self.options
         return (o.strategy == "adaptive_multi" and not o.quick_explore
                 and o.explore_candidates and o.screen_candidates > 0)
+
+    def _has_positive_replay_recommendation(self, best, analysis):
+        """Return True when offline replay produced an untested positive candidate inside the allowed search space."""
+        if not self.options.use_offline_replay:
+            return False
+        replay = analysis.get("offline_replay")
+        if not isinstance(replay, dict) or replay.get("status") != "ok":
+            return False
+        search = analysis.get("search") if isinstance(analysis.get("search"), dict) else {}
+        gpu_policies = set(search.get("gpu_policies") or ())
+        policies = set(search.get("policies") or ())
+        tested_gpu = search.get("tested_gpu") or set()
+        tested = search.get("tested") or set()
+        mismatched = search.get("mismatched") or set()
+        incumbent_gpu = best.get("gpu_policy", "gpu_lru")
+        incumbent_cpu = best.get("policy", "gpu_only")
+
+        monitoring = analysis.get("kv_monitoring") if isinstance(analysis.get("kv_monitoring"), dict) else {}
+        metrics = monitoring.get("metrics") if isinstance(monitoring.get("metrics"), dict) else {}
+        host_metric = metrics.get("host_available_mb_min") if isinstance(metrics.get("host_available_mb_min"), dict) else {}
+        free = host_metric.get("value")
+        profile = monitoring.get("profile") if isinstance(monitoring.get("profile"), dict) else {}
+        thresholds = profile.get("thresholds") if isinstance(profile.get("thresholds"), dict) else {}
+        offload_floor = thresholds.get("host_available_mb_for_offload")
+        host_blocked = free is None or offload_floor is None or free < offload_floor
+
+        gpu_rows = [r for r in (replay.get("gpu_results") or []) if isinstance(r, dict) and r.get("policy")]
+        gpu_by_pol = {r["policy"]: r for r in gpu_rows}
+        rec_gpu = [p for p in (replay.get("recommended_gpu") or []) if isinstance(p, str)]
+        for pol in rec_gpu:
+            if pol not in gpu_policies or pol == incumbent_gpu or pol in tested_gpu:
+                continue
+            if host_blocked and incumbent_cpu != "gpu_only":
+                continue
+            if gpu_by_pol:
+                row = gpu_by_pol.get(pol)
+                if row is None or float(row.get("hit_rate_delta_vs_incumbent") or 0.0) <= 0.0:
+                    continue
+            return True
+
+        cpu_rows = [r for r in (replay.get("cpu_results") or []) if isinstance(r, dict) and r.get("policy")]
+        cpu_by_pol = {r["policy"]: r for r in cpu_rows}
+        incumbent_gpu_row = gpu_by_pol.get(incumbent_gpu)
+        gpu_had_evictions = any((r.get("evictions") or 0) > 0 for r in gpu_rows)
+        rec_cpu = [p for p in (replay.get("recommended_cpu") or []) if isinstance(p, str)]
+        budgets = list(self.options.budgets or ())
+        if not host_blocked and budgets:
+            for pol in rec_cpu:
+                if pol not in policies or pol == incumbent_cpu or pol in mismatched:
+                    continue
+                if not any((pol, b) not in tested for b in budgets):
+                    continue
+                if cpu_by_pol:
+                    row = cpu_by_pol.get(pol)
+                    if row is None:
+                        continue
+                    hit = float(row.get("hit_rate") or 0.0)
+                    raw_delta = float(row.get("hit_rate_delta_vs_incumbent") or 0.0)
+                    if incumbent_cpu == "gpu_only" and gpu_rows:
+                        if not gpu_had_evictions:
+                            eff_delta = 0.0
+                        elif incumbent_gpu_row is not None:
+                            eff_delta = round(hit - float(incumbent_gpu_row.get("hit_rate") or 0.0), 6)
+                        else:
+                            eff_delta = raw_delta
+                    else:
+                        eff_delta = raw_delta
+                    if eff_delta <= 0.0:
+                        continue
+                return True
+        return False
 
     def _balanced(self):
         return self.state.get("scoring") == "balanced_v1"
@@ -857,8 +964,9 @@ class Controller:
                     if (not step.get("evaluated") or step.get("evaluation_mode") != "formal"
                             or step["baseline_config"] != source["config"]
                             or step["pairs"][0]["baseline"]["identities"] != source["identities"]
-                            or step["reason"] not in ("composite_passed", "composite_below_threshold",
-                                                      "composite_unstable", "paired_ttft_gain_above_threshold",
+                            or step["reason"] not in ("composite_passed", "composite_passed_with_cache_hit_gain",
+                                                      "composite_below_threshold", "composite_unstable",
+                                                      "paired_ttft_gain_above_threshold",
                                                       "paired_ttft_gain_below_threshold")):
                         continue
                     cfg = step["candidate_config"]
@@ -959,10 +1067,11 @@ class Controller:
                     self.save()
             a, b = trial["baseline"], trial["candidate"]
             self._record_output_similarity(trial, a, b)
+            _record_pair_cache_gain(trial)
             _, reason, metrics = evaluate_quick_pair([trial], self.options.threshold)
             problem = None
             dirty_bad = (not self.options.allow_dirty_worktree) and (a["identities"]["git_worktree_dirty"] is not False)
-            if reason not in ("exploration_balanced_gain", "exploration_gain_below_threshold"):
+            if reason not in ("exploration_balanced_gain", "exploration_cache_hit_gain", "exploration_gain_below_threshold"):
                 problem = reason
             elif (a["identities"] != b["identities"] or a["identities"] != source["identities"]
                   or dirty_bad or None in a["identities"].values()):
@@ -979,7 +1088,14 @@ class Controller:
                 trial["score_pct"] = trial["components"]["score"]
                 problem = None if math.isfinite(trial["score_pct"]) else "performance_evidence_missing"
             if not problem and (gain is None or trial.get("score_pct", gain) <= 1e-9):
-                problem = "screen_no_gain"
+                hit_gain_pct, eviction_reduction = _same_capacity_gpu_cache_gain(a, b)
+                eff_score = trial.get("score_pct", gain)
+                if (hit_gain_pct is not None and eviction_reduction is not None
+                        and hit_gain_pct >= 15.0 - 1e-9 and eviction_reduction > 0
+                        and eff_score is not None and math.isfinite(eff_score) and eff_score >= -10.0 - 1e-9):
+                    trial["screen_cache_hit_rescued"] = True
+                else:
+                    problem = "screen_no_gain"
             trial.update(eligible=problem is None, screening_reason=problem or "eligible", gain_pct=gain)
             self.save()
         eligible = [t for t in group["trials"] if t["eligible"]]
@@ -1131,10 +1247,23 @@ class Controller:
                     if "kv_usage_peak" in metrics or best["trace_profile"] == "off":
                         self.state["last_window"] = {"source_run_id": evidence_source["run_id"], "reason": str(exc)}
                         raise StopTask("completed", "insufficient_window_evidence") from exc
-        if self._screen_enabled() and "window_advice" in analysis and not ebpf_degraded:
+        replay_prescreened = (
+            self._screen_enabled()
+            and "window_advice" in analysis
+            and not ebpf_degraded
+            and self._has_positive_replay_recommendation(best, analysis)
+        )
+        if self._screen_enabled() and "window_advice" in analysis and not ebpf_degraded and not replay_prescreened:
             candidate, reason = self._screen(source, best, analysis)
         else:
             candidate, reason = self.policy.propose(deepcopy(best), analysis, list(self.options.budgets))
+            if replay_prescreened and candidate is not None and isinstance(analysis.get("selection"), dict):
+                sel = analysis["selection"]
+                sel["prescreen_source"] = "offline_replay"
+                sel["screen_skipped_by_offline_replay"] = True
+                note = "已由离线轨迹回放完成预筛，跳过短样本在线试跑，直接进入独立正式对照。"
+                if note not in str(sel.get("reason") or ""):
+                    sel["reason"] = (str(sel.get("reason") or "").rstrip() + " " + note).strip()
         if candidate is None:
             if "selection" in analysis:
                 self.state["last_window"] = analysis["selection"]
@@ -1219,10 +1348,11 @@ class Controller:
             return self.propose(resampled)
 
     def _record_output_similarity(self, target, base, cand):
-        """Store verbatim/similarity rates on a pair or trial; returns the similarity dict."""
+        """Store verbatim/similarity rates and output_acceptable on a pair or trial; returns the similarity dict."""
         if base.get("output_digest") and base.get("output_digest") == cand.get("output_digest"):
             target["output_consistency_rate"] = 1.0
             target["output_similarity_rate"] = 1.0
+            target["output_acceptable"] = True
             return {"verbatim_rate": 1.0, "mean_similarity": 1.0, "min_similarity": 1.0,
                     "compared": base.get("output_count")}
         try:
@@ -1235,6 +1365,7 @@ class Controller:
         if sim is not None:
             target["output_consistency_rate"] = sim["verbatim_rate"]
             target["output_similarity_rate"] = sim["mean_similarity"]
+        target["output_acceptable"] = bool(_pair_outputs_acceptable(target, base, cand))
         return sim
 
     def loop(self):
@@ -1306,10 +1437,15 @@ class Controller:
                     break
                 if "baseline" in pair and "candidate" in pair:
                     self._record_output_similarity(pair, pair["baseline"], pair["candidate"])
+                    _record_pair_cache_gain(pair)
             if live_mismatch:
                 # Candidate rejected for output mismatch; keep exploring other candidates.
                 continue
             self.check()
+            for pair in step["pairs"]:
+                if "baseline" in pair and "candidate" in pair:
+                    pair["output_acceptable"] = bool(_pair_outputs_acceptable(pair, pair["baseline"], pair["candidate"]))
+                    _record_pair_cache_gain(pair)
             if self.options.allow_dirty_worktree and state["initial"]["identities"].get("git_worktree_dirty"):
                 state["worktree_dirty_warning"] = True
             if self.options.quick_explore:

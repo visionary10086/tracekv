@@ -108,10 +108,8 @@ def workload_category(workload_path, cases=None) -> str:
         if short_probe_count * 2 >= total:
             return "short_probe"
 
-    if any(token in stem for token in ("handbook", "verify-hot", "verify-distinct", "verify-shift")):
+    if any(token in stem for token in ("smoke", "handbook", "verify-hot", "verify-distinct", "verify-shift")):
         return "short_probe"
-    if stem == "smoke":
-        return "normal_generation"
     return "general"
 
 

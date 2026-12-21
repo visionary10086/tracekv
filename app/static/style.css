@@ -834,9 +834,10 @@
   .field-check {
     flex-direction: row;
     align-items: center;
+    flex-wrap: wrap;
     gap: var(--s2);
     align-self: end;
-    height: 36px;
+    min-height: 36px;
   }
 
   .field-check input[type="checkbox"] {
@@ -2409,4 +2410,51 @@
   .break-all { word-break: break-all; }
   .scroll-x { overflow-x: auto; }
   .nowrap { white-space: nowrap; }
+
+  .manual-decision-panel {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s3);
+    padding: var(--s3);
+    border-radius: var(--r-md, 12px);
+    background: var(--surface-2, rgba(248, 250, 252, 0.72));
+    border: 1px solid var(--border, rgba(15, 23, 42, 0.08));
+  }
+
+  .manual-decision-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s2);
+  }
+
+  .manual-decision-item {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: var(--s2) var(--s3);
+    border-radius: var(--r-sm, 8px);
+    background: var(--surface, #ffffff);
+    border: 1px solid var(--border, rgba(15, 23, 42, 0.08));
+  }
+
+  .manual-decision-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--s2);
+  }
+
+  .manual-decision-form .glass-select {
+    width: auto;
+    min-width: 120px;
+  }
+
+  .manual-decision-form .manual-decision-reason {
+    flex: 1 1 220px;
+    min-width: 180px;
+  }
+
+  .manual-decision-status {
+    margin-top: 2px;
+  }
 }

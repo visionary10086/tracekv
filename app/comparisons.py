@@ -13,9 +13,31 @@ from contracts.cache import CPU_POLICIES
 from app.runtime import identity, alive
 from app.collectors import capability, require_profile
 from collector.quality import comparable
-from app.provenance import build_decision, read_json, output_digest, output_completeness
+from app.provenance import build_decision, read_json, output_digest, output_completeness, pair_output_similarity
 from policy.acceptance import output_problem, performance_problem
+from policy.optimization import nondeterministic_drift_acceptable, strict_output_required
 from tools.run_experiment import validate_config, write_json, analyze
+
+
+def load_manual_decisions(folder) -> dict[str, dict]:
+    """Load all persisted decision-{profile}.json records inside a comparison directory."""
+    comp_dir = Path(folder)
+    decisions: dict[str, dict] = {}
+    if not comp_dir.is_dir():
+        return decisions
+    for path in sorted(comp_dir.glob("decision-*.json")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        profile = path.stem.removeprefix("decision-")
+        if not profile:
+            continue
+        try:
+            data = read_json(path)
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            decisions[profile] = data
+    return decisions
 
 
 def validate_request(data, *, preset=False):
@@ -68,7 +90,7 @@ def schedule(config):
 
 def summarize_comparison(folder, result_root):
     manifest = json.loads((folder/"manifest.json").read_text())
-    cells, outputs, run_info = {}, {}, []
+    cells, outputs, run_meta, run_info = {}, {}, {}, []
     for member in manifest["members"]:
         key = member["policy"]+"/"+member["trace_profile"]
         cell = cells.setdefault(key,{"policy":member["policy"],"trace_profile":member["trace_profile"],"members":[],"completed":0,"failed_or_interrupted":0,"pending":0})
@@ -90,6 +112,11 @@ def summarize_comparison(folder, result_root):
                     item["output_problem"] = output_problem(item["output_completeness"], run_manifest["config"]["requests"])
                     if digest and digest[1] == run_manifest["config"]["requests"] == item["summary"]["successful_requests"]:
                         outputs[(member["repeat"], key)] = digest
+                        run_meta[(member["repeat"], key)] = {
+                            "config": run_manifest["config"],
+                            "output_completeness": item["output_completeness"],
+                            "requests_path": out / "requests.jsonl",
+                        }
                 run_info.append(item)
             except (OSError, ValueError, KeyError) as exc:
                 item["error"]=str(exc)
@@ -118,13 +145,43 @@ def summarize_comparison(folder, result_root):
         if cell["policy"] in CPU_POLICIES:
             baseline=cells.get("gpu_only/"+cell["trace_profile"])
             consistency=[]
+            verbatim_rates=[]
+            similarity_rates=[]
             for m in cell["members"]:
-                ours=outputs.get((m["repeat"],key))
-                theirs=outputs.get((m["repeat"],"gpu_only/"+cell["trace_profile"]))
+                cand_key=(m["repeat"],key)
+                base_key=(m["repeat"],"gpu_only/"+cell["trace_profile"])
+                ours=outputs.get(cand_key)
+                theirs=outputs.get(base_key)
                 if ours is not None and theirs is not None:
-                    consistency.append(bool(ours) and ours==theirs)
+                    if bool(ours) and ours==theirs:
+                        consistency.append(True)
+                        verbatim_rates.append(1.0)
+                        similarity_rates.append(1.0)
+                    else:
+                        cand_info=run_meta.get(cand_key) or {}
+                        base_info=run_meta.get(base_key) or {}
+                        sim=None
+                        if base_info.get("requests_path") and cand_info.get("requests_path"):
+                            try:
+                                sim=pair_output_similarity(base_info["requests_path"],cand_info["requests_path"])
+                            except (OSError,ValueError,KeyError):
+                                sim=None
+                        if sim is not None:
+                            verbatim_rates.append(sim["verbatim_rate"])
+                            similarity_rates.append(sim["mean_similarity"])
+                        if strict_output_required(base_info,cand_info):
+                            consistency.append(False)
+                        elif sim is not None and nondeterministic_drift_acceptable(
+                                sim["verbatim_rate"],sim["mean_similarity"]):
+                            consistency.append(True)
+                        else:
+                            consistency.append(False)
             cell["output_consistency"] = (False if False in consistency else
                                           True if consistency and len(consistency) == len(cell["members"]) else None)
+            if verbatim_rates:
+                cell["output_consistency_rate"] = round(statistics.mean(verbatim_rates), 6)
+            if similarity_rates:
+                cell["output_similarity_rate"] = round(statistics.mean(similarity_rates), 6)
             paired_complete=bool(baseline and cell["completed"]>=3 and baseline["completed"]>=3
                 and not cell["failed_or_interrupted"] and not baseline["failed_or_interrupted"]
                 and not cell["pending"] and not baseline["pending"])
@@ -181,6 +238,7 @@ def summarize_comparison(folder, result_root):
                              "interpretation":"Descriptive instrumentation comparison; negative values may reflect noise or workload variability."})
     summary={"comparison_id":manifest["comparison_id"],"status":manifest["status"],"config":manifest["config"],
              "cells":cells,"identity_checks":source_sets,"instrumentation_comparisons":overhead,
+             "manual_decisions":load_manual_decisions(folder),
              "evaluation_rule":{"minimum_completed_rounds":3,"minimum_successful_requests_per_round":100,
                                 "effect_threshold_pct":manifest["config"]["effect_threshold_pct"],
                                 "primary_observation":"client E2E P95; also inspect SLO goodput, TTFT, failures and resource cost",
@@ -321,15 +379,18 @@ class Comparisons:
     def get(self, name):
         folder = self.resolve(name)
         manifest = self._read_manifest(folder, cached=True)
+        manual_decisions = load_manual_decisions(folder)
         result = {"manifest": manifest, "decisions": {
             profile: f"/api/v1/comparisons/{name}/decisions/{profile}"
             for profile in ("off", "sampling", "ebpf")
             if (folder / f"decision-{profile}.json").is_file()
-        }}
+        }, "manual_decisions": manual_decisions}
         summary = None
         summary_path = folder / "summary.json"
         if summary_path.exists():
             summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            if isinstance(summary, dict):
+                summary["manual_decisions"] = manual_decisions
             result["summary"] = summary
         from app.decisions import load_comparison_decision_record
         decision = load_comparison_decision_record(folder, manifest=manifest, summary=summary)
@@ -355,6 +416,19 @@ class Comparisons:
             with self.jobs.lock:
                 record = build_decision(self.jobs, folder, profile, request)
                 write_json(path, record)
+                summary_path = folder / "summary.json"
+                if summary_path.is_file():
+                    manifest = read_json(folder / "manifest.json")
+                    summary = read_json(summary_path)
+                    if isinstance(summary, dict):
+                        summary["manual_decisions"] = load_manual_decisions(folder)
+                        from app.decisions import build_comparison_decision_record, write_decision_record
+                        decision_record = build_comparison_decision_record(manifest, summary)
+                        summary["decision_record"] = decision_record
+                        write_decision_record(folder, decision_record)
+                        write_json(summary_path, summary)
+                        from tools.report import comparison_report
+                        comparison_report(folder, manifest, summary)
             return record
 
     def list(self, optimization_id=None):

@@ -354,11 +354,22 @@ def build_run_decision_record(
         next_action = f"compare_{next_policy}" if next_policy else "run_comparison"
         apply_mode = "next_run"
     else:
-        decision_code = "keep_baseline"
-        decision_label = "维持当前基线配置"
-        decision_summary = "当前观测未要求切换缓存策略，建议保持基线或在需要时执行多轮对照。"
-        next_action = "observe"
-        apply_mode = "next_run"
+        slo = (summary or {}).get("slo") or {}
+        if slo.get("configured") and (slo.get("violation") or 0) > 0:
+            decision_code = "single_run_slo_violation"
+            decision_label = "SLO 越限，需调整配置"
+            decision_summary = (
+                f"本次实验存在 {slo['violation']} / {slo.get('planned_requests', slo['violation'])} "
+                f"条请求超出 SLO 阈值（达标 {slo.get('passed', 0)} 条），建议调整并发度或缓存配置后复测。"
+            )
+            next_action = "tune_for_slo"
+            apply_mode = "next_run"
+        else:
+            decision_code = "single_run_observed"
+            decision_label = "单次观测完成（未进行策略对照）"
+            decision_summary = "已完成单次实验指标与资源观测，未触发告警规则；单次实验不包含策略对照，如需判断最优策略请启动自动优化或固定对照。"
+            next_action = "observe"
+            apply_mode = "next_run"
 
     limitations = list((monitoring or {}).get("limitations") or [])
     if not limitations:
@@ -412,9 +423,35 @@ def build_run_decision_record(
     return DecisionRecord.model_validate(record).model_dump()
 
 
+def _load_manual_decisions(
+    summary: dict[str, Any] | None = None,
+    folder: Path | str | None = None,
+) -> dict[str, dict[str, Any]]:
+    decisions: dict[str, dict[str, Any]] = {}
+    raw = (summary or {}).get("manual_decisions")
+    if isinstance(raw, dict):
+        for profile, item in raw.items():
+            if isinstance(item, dict):
+                decisions[str(profile)] = dict(item)
+    if folder is not None:
+        comp_dir = Path(folder)
+        if comp_dir.is_dir():
+            for path in sorted(comp_dir.glob("decision-*.json")):
+                if path.is_symlink() or not path.is_file():
+                    continue
+                profile = path.stem.removeprefix("decision-")
+                if not profile or profile in decisions:
+                    continue
+                data = _read_json(path)
+                if isinstance(data, dict):
+                    decisions[profile] = data
+    return decisions
+
+
 def build_comparison_decision_record(
     manifest: dict[str, Any],
     summary: dict[str, Any],
+    folder: Path | str | None = None,
 ) -> dict[str, Any]:
     cfg = manifest.get("config") or {}
     base_cfg = cfg.get("base_config") or {}
@@ -565,11 +602,17 @@ def build_comparison_decision_record(
             "reasons": [result_code.upper()],
         },
     }
-    return DecisionRecord.model_validate(record).model_dump()
+    validated = DecisionRecord.model_validate(record).model_dump()
+    validated["manual_decisions"] = _load_manual_decisions(summary, folder)
+    return validated
 
 
 def write_decision_record(folder: Path | str, record: dict[str, Any]) -> Path:
-    validated = DecisionRecord.model_validate(record).model_dump()
+    manual_decisions = record.get("manual_decisions") if isinstance(record, dict) else None
+    core = {k: v for k, v in record.items() if k != "manual_decisions"} if isinstance(record, dict) else record
+    validated = DecisionRecord.model_validate(core).model_dump()
+    if manual_decisions is not None:
+        validated["manual_decisions"] = manual_decisions
     target = Path(folder) / "decision_record.json"
     _write_json(target, validated)
     return target
@@ -615,7 +658,12 @@ def load_comparison_decision_record(
     comp_dir = Path(folder)
     saved = _read_json(comp_dir / "decision_record.json", cached=cached)
     if saved is not None:
-        return saved
+        result = dict(saved)
+        merged = dict(result.get("manual_decisions") or {})
+        for profile, item in _load_manual_decisions(summary, comp_dir).items():
+            merged.setdefault(profile, item)
+        result["manual_decisions"] = merged
+        return result
     if manifest is None:
         manifest = _read_json(comp_dir / "manifest.json", cached=cached)
     if summary is None:
@@ -624,7 +672,7 @@ def load_comparison_decision_record(
         return None
     if not manifest.get("comparison_id"):
         manifest = dict(manifest, comparison_id=comp_dir.name)
-    return build_comparison_decision_record(manifest, summary)
+    return build_comparison_decision_record(manifest, summary, folder=comp_dir)
 
 
 def _fmt_val(value: Any) -> str:
@@ -738,9 +786,10 @@ def _loop_eval_branch(decision_code: str) -> str:
     if decision_code in ("adopt_candidate", "provisional_adopt"):
         return "accept"
     if decision_code in ("keep_baseline", "keep", "no_clear_gain", "baseline_only",
-                         "baseline_verified_best", "no_significant_gain"):
+                         "baseline_verified_best", "no_significant_gain",
+                         "single_run_observed"):
         return "keep"
-    if decision_code in ("reject_candidate", "output_mismatch"):
+    if decision_code in ("reject_candidate", "output_mismatch", "single_run_slo_violation"):
         return "regression"
     if decision_code in ("insufficient_data", "insufficient_evidence_uncompared",
                          "incomparable", "requires_repeated_comparison",
@@ -1125,15 +1174,28 @@ def _output_completeness_rate(summary: dict[str, Any] | None) -> float | None:
     return None
 
 
-def _is_short_probe_like(summary: dict[str, Any] | None) -> bool | None:
+def _is_short_probe_like(
+    summary: dict[str, Any] | None,
+    *,
+    workload_cat: str | None = None,
+    max_tokens: Any = None,
+) -> bool | None:
+    if workload_cat == "short_probe":
+        return True
     if not isinstance(summary, dict):
         return None
+    max_tok = _finite_number(max_tokens)
+    comp_rate = _output_completeness_rate(summary)
+    if max_tok is not None and max_tok <= 32 and comp_rate == 0.0:
+        return True
+    avg_comp = _finite_number(summary.get("avg_completion_tokens"))
+    if avg_comp is not None and avg_comp <= 4:
+        return True
     val = summary.get("is_short_probe_like")
     if isinstance(val, bool):
         return val
-    avg_comp = _finite_number(summary.get("avg_completion_tokens"))
     if avg_comp is not None:
-        return avg_comp <= 4
+        return False
     return None
 
 
@@ -1430,8 +1492,19 @@ def build_run_report_view(
     if unrecorded > 0:
         issues.append(_issue("warning", "requests", f"有 {unrecorded} 条计划请求未记录", "实际记录请求数少于计划数量。", unrecorded))
     if slo.get("configured"):
-        if (slo.get("violation") or 0) > 0:
-            issues.append(_issue("warning", "slo", f"SLO 违约 {slo['violation']} 条", f"共达标 {slo.get('passed', 0)} / {slo.get('planned_requests', 0)}。", slo["violation"]))
+        violations = slo.get("violation") or 0
+        if violations > 0:
+            passed = slo.get("passed") or 0
+            planned = slo.get("planned_requests") or (passed + violations)
+            violation_ratio = (violations / planned) if planned > 0 else 1.0
+            slo_sev = "critical" if (passed == 0 or violation_ratio >= 0.5) else "warning"
+            issues.append(_issue(
+                slo_sev,
+                "slo",
+                f"SLO 违约 {violations} 条",
+                f"共达标 {passed} / {slo.get('planned_requests', 0)}。",
+                violations,
+            ))
         if (slo.get("unknown") or 0) > 0:
             issues.append(_issue("info", "slo", f"SLO 未知 {slo['unknown']} 条", "缺少延迟或 token usage 统计。", slo["unknown"]))
 
@@ -1574,6 +1647,7 @@ def build_run_report_view(
     if status == "running" and (out / "cancel.flag").exists():
         progress_phase = "stopping"
     progress = dict(run_progress(dict(manifest, phase=progress_phase)), mode="single")
+    run_workload_cat = workload_category(cfg.get("workload_path"))
 
     return {
         "kind": "run",
@@ -1606,8 +1680,12 @@ def build_run_report_view(
             "avg_completion_tokens": _finite_number(summary.get("avg_completion_tokens")),
             "output_completeness_rate": _output_completeness_rate(summary),
             "output_consistency_rate": None,
-            "is_short_probe_like": _is_short_probe_like(summary),
-            "workload_category": workload_category(cfg.get("workload_path")),
+            "is_short_probe_like": _is_short_probe_like(
+                summary,
+                workload_cat=run_workload_cat,
+                max_tokens=cfg.get("max_tokens"),
+            ),
+            "workload_category": run_workload_cat,
             "slo_configured": bool(slo.get("configured")),
             "slo_ttft_ms": _finite_number(cfg.get("slo_ttft_ms")),
             "slo_e2e_ms": _finite_number(cfg.get("slo_e2e_ms")),
@@ -1653,6 +1731,7 @@ def build_comparison_report_view(
         record = build_comparison_decision_record(
             manifest if manifest.get("comparison_id") else dict(manifest, comparison_id=folder.name),
             summary,
+            folder=folder,
         )
     else:
         record = load_comparison_decision_record(folder, manifest=manifest, summary=summary, cached=True)
@@ -1740,9 +1819,16 @@ def build_comparison_report_view(
     )
     progress = comparison_progress(manifest, member_runs)
 
+    manual_decisions = _load_manual_decisions(summary, folder)
+    if isinstance(record.get("manual_decisions"), dict):
+        for profile, item in record["manual_decisions"].items():
+            if isinstance(item, dict) and profile not in manual_decisions:
+                manual_decisions[profile] = dict(item)
+
     return {
         "kind": "comparison",
         "id": cid,
+        "manual_decisions": manual_decisions,
         "progress_pct": progress["pct"],
         "progress": progress,
         "basic": {
@@ -2167,16 +2253,39 @@ def build_optimization_report_view(
         or "active_explore"
     )
     diagnostics_list = state.get("diagnostics") or []
+    blocked_diags = [
+        d for d in diagnostics_list
+        if isinstance(d, dict) and d.get("kind") == "output_protection_blocked"
+    ]
     output_protection = {
         "enforced": True,
         "auto_mutation_disabled": True,
-        "blocked_diagnostics": sum(
-            1 for d in diagnostics_list
-            if isinstance(d, dict) and d.get("kind") == "output_protection_blocked"
-        ),
+        "blocked_diagnostics": len(blocked_diags),
     }
+    opt_issues: list[dict[str, Any]] = []
+    if blocked_diags or stop == "output_incomplete_or_truncated":
+        comp_rate = display_metrics.get("output_completeness_rate")
+        if comp_rate is None:
+            comp_rate = _output_completeness_rate(initial.get("request_summary"))
+        if comp_rate is None:
+            for d in blocked_diags:
+                val = _finite_number(d.get("output_completeness_rate") if "output_completeness_rate" in d else d.get("completeness_rate"))
+                if val is not None:
+                    comp_rate = val
+                    break
+        prot_sev = "critical" if (comp_rate is not None and comp_rate < 0.5) else "warning"
+        comp_desc = f"当前输出完整率为 {comp_rate * 100:.1f}%" if comp_rate is not None else "检测到模型输出不完整或被截断"
+        opt_issues.append(_issue(
+            prot_sev,
+            "output_protection",
+            "模型输出保护已拦截（输出不完整或被截断）",
+            f"{comp_desc}，优化流程已停止推进。系统未自动改写任何推理参数，请手动调大 max_tokens 或关闭思考模式（disable_thinking）后重试。",
+            comp_rate,
+        ))
+    opt_workload_cat = workload_category(shown_cfg.get("workload_path"))
     return {
         "kind": "optimization",
+        "issues": opt_issues,
         "screens": screens,
         "retained_run_ids": [r["run_id"] for r in retained if r.get("run_id")],
         "run_budget": {"used": len(runs), "limit": (state.get("options") or {}).get("max_runs")},
@@ -2213,8 +2322,12 @@ def build_optimization_report_view(
             "avg_completion_tokens": display_metrics.get("avg_completion_tokens"),
             "output_completeness_rate": display_metrics.get("output_completeness_rate"),
             "output_consistency_rate": _output_consistency_rate(rounds),
-            "is_short_probe_like": display_metrics.get("is_short_probe_like"),
-            "workload_category": workload_category(shown_cfg.get("workload_path")),
+            "is_short_probe_like": _is_short_probe_like(
+                display_metrics,
+                workload_cat=opt_workload_cat,
+                max_tokens=shown_cfg.get("max_tokens"),
+            ),
+            "workload_category": opt_workload_cat,
             "final_decision": decision,
         },
         "round_progress": {

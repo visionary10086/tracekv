@@ -37,7 +37,11 @@ function renderers(events = [], custom = {}) {
       querySelectorAll() { return []; },
       querySelector() { return null; },
       cloneNode() { return { ...this, children: [], options: [] }; },
-      addEventListener() {},
+      addEventListener(type, fn) {
+        if (!this._listeners) this._listeners = {};
+        if (!this._listeners[type]) this._listeners[type] = [];
+        this._listeners[type].push(fn);
+      },
       replaceChildren(...children) {
         this.children = children;
         if (this.tagName === "SELECT") this.options = children.filter(c => c?.tagName === "OPTION");
@@ -57,7 +61,11 @@ function renderers(events = [], custom = {}) {
       querySelectorAll: () => [],
       createElement: node,
       createTextNode: text => ({ textContent: text }),
-      addEventListener() {},
+      addEventListener(type, fn) {
+        if (!this._listeners) this._listeners = {};
+        if (!this._listeners[type]) this._listeners[type] = [];
+        this._listeners[type].push(fn);
+      },
     },
     window: {
       devicePixelRatio: 1,
@@ -66,7 +74,11 @@ function renderers(events = [], custom = {}) {
       setInterval,
       clearInterval,
       matchMedia: () => ({ matches: false }),
-      addEventListener() {},
+      addEventListener(type, fn) {
+        if (!this._listeners) this._listeners = {};
+        if (!this._listeners[type]) this._listeners[type] = [];
+        this._listeners[type].push(fn);
+      },
     },
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
     AbortController,
@@ -76,7 +88,7 @@ function renderers(events = [], custom = {}) {
   };
   const app = fs.readFileSync(path.join(__dirname, "../app/static/app.js"), "utf8");
   vm.runInNewContext(app.replace("// ---------- Bootstrap ----------",
-    "globalThis.render = { state, collectOptimizationOptions, applyPresetToForm, applyLaunchPreset, renderTrials, drawReportChart, renderHomeDeltaStrip, refreshHomeTimeline, cacheLabel, fmtNum, fmtSignedPct, drawLineSeriesChart, drawEvents, drawTrendChart, enqueueLoopSteps, runMonitorTick, openRunDetailDrawer, isCacheableStatus, withButtonBusy, runPhaseLabel, decisionBadgeMeta, decisionLabel, toneForDecision, applyDecisionBadge, renderTimingSummary, renderOfflineReplays, renderReportMetricsPanel };"), context);
+    "globalThis.render = { state, collectRunFormConfig, collectOptimizationOptions, applyPresetToForm, applyLaunchPreset, applyEnvironmentCapabilities, syncWorkbenchModeUi, renderTrials, evaluatePairOutputConsistency, resolveEndedTaskNotice, buildDecisionSubText, handleMonitorSsePayload, findComparabilityGroupForRun, normalizeManualDecisions, renderManualDecisionsPanel, renderLoopStages, drawReportChart, renderHomeDeltaStrip, refreshHomeTimeline, cacheLabel, fmtNum, fmtSignedPct, fmtDurationSec, drawLineSeriesChart, drawEvents, drawTrendChart, enqueueLoopSteps, runMonitorTick, openRunDetailDrawer, isCacheableStatus, withButtonBusy, runPhaseLabel, decisionBadgeMeta, decisionLabel, toneForDecision, applyDecisionBadge, renderTimingSummary, renderReuseBadge, renderOfflineReplays, renderReportMetricsPanel };"), context);
   return { nodes, context, ...context.render };
 }
 
@@ -625,4 +637,370 @@ test("renderReportMetricsPanel handles short_probe badge and missing/null metric
   assert.equal(nodes["#rpt-timing-strip"].hidden, false);
   assert.match(JSON.stringify(nodes["#rpt-metrics-badges"].children), /模型输出保护已生效/);
   assert.match(JSON.stringify(nodes["#rpt-metrics-badges"].children), /常驻复用 · 免重载/);
+});
+
+test("BUG-UI-01: SSE null heartbeat does not hide timing strip or reuse badge and fmtDurationSec renders ms", () => {
+  let stripRebuilds = 0;
+  const makeTrackedBox = () => ({
+    hidden: true,
+    dataset: {},
+    className: "",
+    textContent: "",
+    children: [],
+    replaceChildren(...c) { stripRebuilds++; this.children = c; },
+  });
+  const strip = makeTrackedBox();
+  const badge = { hidden: true, dataset: {}, className: "", textContent: "" };
+  const phaseEl = { textContent: "" };
+  const { renderTimingSummary, renderReuseBadge, handleMonitorSsePayload, fmtDurationSec } = renderers([], {
+    nodes: { "#monitor-timing-strip": strip, "#home-reuse-badge": badge, "#home-run-phase": phaseEl },
+  });
+
+  // Millisecond formatting for 0 < val < 0.1
+  assert.equal(fmtDurationSec(0.0008), "0.8ms");
+  assert.equal(fmtDurationSec(0.013), "13ms");
+  assert.equal(fmtDurationSec(0.0054), "5.4ms");
+  assert.equal(fmtDurationSec(0), "0.0s");
+  assert.equal(fmtDurationSec(0.6), "0.6s");
+
+  // Render completed run timing summary & reuse badge
+  const doneTiming = {
+    total_server_startup_seconds: 12.4,
+    total_policy_switch_seconds: 0.0008,
+    total_warmup_seconds: 1.5,
+    total_measurement_seconds: 24.0,
+    total_analysis_seconds: 0.013,
+    reused_server_runs: 3,
+    cold_start_runs: 1,
+  };
+  renderReuseBadge("#home-reuse-badge", doneTiming, null);
+  renderTimingSummary("#monitor-timing-strip", doneTiming, { title: "最近运行阶段耗时拆解" });
+  assert.equal(strip.hidden, false);
+  assert.equal(badge.hidden, false);
+  assert.equal(stripRebuilds, 1);
+  assert.match(JSON.stringify(strip.children), /0\.8ms/);
+  assert.match(JSON.stringify(strip.children), /13ms/);
+
+  // Re-rendering identical timing skips redundant DOM rebuild (zero jitter)
+  renderTimingSummary("#monitor-timing-strip", doneTiming, { title: "最近运行阶段耗时拆解" });
+  assert.equal(stripRebuilds, 1);
+
+  // Idle SSE heartbeat with explicit null timing MUST NOT hide or clear strip/badge
+  const hadActive = handleMonitorSsePayload({
+    overview: { runs: [], comparisons: [], optimizations: [] },
+    active_run_id: null,
+    active_comparison_id: null,
+    active_optimization_id: null,
+    active_run_phase: null,
+    active_run_reused_server: null,
+    active_run_timing: null,
+  });
+  assert.equal(hadActive, false);
+  assert.equal(strip.hidden, false);
+  assert.equal(badge.hidden, false);
+  assert.equal(stripRebuilds, 1);
+  assert.match(badge.textContent, /常驻复用 3 次/);
+
+  // Active SSE payload with valid timing updates live strip; subsequent null timing keeps it visible
+  handleMonitorSsePayload({
+    active_run_id: "run-live-1",
+    active_run_phase: "measuring",
+    active_run_reused_server: true,
+    active_run_timing: { server_startup_seconds: 0, policy_switch_seconds: 0.002, measurement_seconds: 5.2, reused_server: true },
+  });
+  assert.equal(strip.hidden, false);
+  assert.equal(badge.hidden, false);
+  assert.match(badge.textContent, /常驻复用 · 免重载/);
+  const rebuildsBeforeNull = stripRebuilds;
+  handleMonitorSsePayload({
+    active_run_id: "run-live-1",
+    active_run_phase: "measuring",
+    active_run_reused_server: null,
+    active_run_timing: null,
+  });
+  assert.equal(strip.hidden, false);
+  assert.equal(badge.hidden, false);
+  assert.equal(stripRebuilds, rebuildsBeforeNull);
+});
+
+test("BUG-B-07: completed loop status forces 100% progress bar and pill", () => {
+  const pill = { textContent: "" };
+  const bar = { style: {}, classList: { toggle() {} } };
+  const svg = {
+    setAttribute() {},
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    classList: { toggle() {}, add() {}, remove() {} },
+  };
+  const { renderLoopStages } = renderers([], {
+    nodes: { "#loop-flow": svg, "#loop-progress-pill": pill, "#loop-progress-bar": bar },
+  });
+  renderLoopStages({}, {
+    mode: "static",
+    isRunning: false,
+    isCompleted: true,
+    decisionCode: "provisional_adopt",
+    progressPct: 98,
+    round: 1,
+    maxRounds: 1,
+  });
+  assert.equal(pill.textContent, "100% 完成");
+  assert.equal(bar.style.width, "100.0%");
+});
+
+test("BUG-B-01: WP-9 pair output consistency and exploration balanced criteria render without false mismatch", () => {
+  const { evaluatePairOutputConsistency, renderTrials } = renderers();
+
+  // Direct backend output_acceptable flag wins even with differing digests
+  const accepted = evaluatePairOutputConsistency({
+    baseline: { output_digest: "aaa", output_count: 48 },
+    candidate: { output_digest: "bbb", output_count: 48 },
+    output_acceptable: true,
+    output_consistency_rate: 0.875,
+    output_similarity_rate: 0.981,
+  });
+  assert.equal(accepted.acceptable, true);
+  assert.match(accepted.label, /通过（一致率 87\.5% · 相似度 98\.1%）/);
+
+  // Non-batch_invariant WP-9 rate fallback passes when >= 0.80 consistency & >= 0.92 similarity
+  const wp9Pass = evaluatePairOutputConsistency({
+    baseline: { output_digest: "aaa", config: { batch_invariant: false } },
+    candidate: { output_digest: "bbb", config: { batch_invariant: false } },
+    output_consistency_rate: 0.875,
+    output_similarity_rate: 0.981,
+  });
+  assert.equal(wp9Pass.acceptable, true);
+
+  // Strict batch_invariant still rejects mismatched digests
+  const strictFail = evaluatePairOutputConsistency({
+    baseline: { output_digest: "aaa", config: { batch_invariant: true } },
+    candidate: { output_digest: "bbb", config: { batch_invariant: true } },
+    output_consistency_rate: 0.875,
+    output_similarity_rate: 0.981,
+  });
+  assert.equal(strictFail.acceptable, false);
+  assert.equal(strictFail.label, "不一致");
+
+  // renderTrials in exploration mode uses balanced_pass and shows 1/1 passed without false mismatch
+  const body = { replaceChildren(...n) { this.serialized = JSON.stringify(n); } };
+  const box = { dataset: { task: "opt-wp9" }, querySelector: (sel) => (sel === ".collapse-body" ? body : null) };
+  renderTrials(box, {
+    kind: "optimization",
+    id: "opt-wp9",
+    quick_explore: true,
+    basic: { status: "completed", final_decision: { decision: "provisional_adopt" } },
+    round_progress: { minimum_ttft_gain_pct: 5 },
+    rounds: [{
+      round: 1,
+      evaluated: true,
+      outcome: "provisional_accept",
+      evaluation_mode: "exploration",
+      baseline_config: { policy: "gpu_only", gpu_policy: "gpu_lru", batch_invariant: false },
+      candidate_config: { policy: "gpu_only", gpu_policy: "gpu_lfu", batch_invariant: false },
+      exploration_metrics: { pairs: [{ repeat: 1, balanced_pass: true }] },
+      pairs: [{
+        repeat: 1,
+        output_consistency_rate: 0.875,
+        output_similarity_rate: 0.981,
+        baseline: { output_digest: "d1", request_summary: { client_ttft_ms_p95: 25.0, client_e2e_ms_p95: 200.0, successful_requests_per_second: 5.0 } },
+        candidate: { output_digest: "d2", request_summary: { client_ttft_ms_p95: 24.5, client_e2e_ms_p95: 195.0, successful_requests_per_second: 5.3 } },
+      }],
+    }],
+  });
+  assert.match(body.serialized, /通过（一致率 87\.5% · 相似度 98\.1%）/);
+  assert.match(body.serialized, /探索模式（均衡门槛 \/ 缓存命中联合达标），当前 1\/1 组达标/);
+  assert.doesNotMatch(body.serialized, /首 token P95 改善率须每组 > 5%/);
+});
+
+test("BUG-B-04 & BUG-B-05: live_multi and adaptive_lru allow quick_explore and live_multi locks single CPU budget", () => {
+  const r = renderers([], {
+    nodes: {
+      "#opt-strategy": { value: "live_multi" },
+      "#opt-window": { value: "60" },
+      "#cpu-candidates": { value: "cpu_lru,cpu_sieve,cpu_lfu" },
+      "#cpu-kv-blocks": { value: "72" },
+      "#opt-budgets": { value: "72,96" },
+      "#opt-exploration": { checked: true },
+      "#opt-repetitions": { value: "3" },
+      "#opt-live": { checked: true },
+      "#opt-token-limit": { value: "0" },
+    },
+  });
+  const liveOpt = r.collectOptimizationOptions();
+  assert.equal(liveOpt.quick_explore, true);
+  assert.equal(liveOpt.repetitions, 1);
+  assert.deepEqual(Array.from(liveOpt.budgets), [72]);
+
+  // adaptive_lru also supports quick_explore while keeping live=false
+  r.nodes["#opt-strategy"].value = "adaptive_lru";
+  const lruOpt = r.collectOptimizationOptions();
+  assert.equal(lruOpt.strategy, "adaptive_lru");
+  assert.equal(lruOpt.quick_explore, true);
+  assert.equal(lruOpt.repetitions, 1);
+  assert.equal(lruOpt.live, false);
+  assert.deepEqual(Array.from(lruOpt.budgets), [72, 96]);
+});
+
+test("BUG-B-03: buildDecisionSubText avoids duplicating identical decision label and summary", () => {
+  const { buildDecisionSubText } = renderers();
+  const sub = buildDecisionSubText(
+    {
+      kind: "optimization",
+      basic: { policy: "gpu_only", gpu_policy: "gpu_lru", status: "completed" },
+      round_progress: { current_round: 0, max_rounds: 1, completed_runs: 5, total_runs: 5, stop_reason: "screen_no_gain", stop_label: "试跑综合得分未超过零，保留基线" },
+    },
+    { summary: "试跑综合得分未超过零，保留基线" },
+    { label: "试跑综合得分未超过零，保留基线" }
+  );
+  assert.notEqual(sub, "试跑综合得分未超过零，保留基线");
+  assert.match(sub, /GPU-LRU/);
+  assert.match(sub, /第 0\/1 轮/);
+  assert.match(sub, /screen_no_gain/);
+});
+
+test("BUG-A-02 & BUG-A-07: missing C compiler disables batch_invariant and fixed_comparison reveals batch launch button", () => {
+  const cb = { checked: true, disabled: false, title: "" };
+  const hint = { hidden: true, textContent: "", classList: { add() {}, remove() {} } };
+  const launchBtn = { hidden: true, textContent: "" };
+  const r = renderers([], {
+    nodes: {
+      "#batch-invariant": cb,
+      "#batch-invariant-hint": hint,
+      "#batch-launch-btn": launchBtn,
+      "#start-button": { textContent: "" },
+    },
+  });
+
+  // Missing C compiler unchecks, disables, and displays clear alert hint
+  r.applyEnvironmentCapabilities({ c_compiler_available: false });
+  assert.equal(cb.checked, false);
+  assert.equal(cb.disabled, true);
+  assert.equal(hint.hidden, false);
+  assert.match(hint.textContent, /未检测到 C 编译器/);
+  assert.equal(r.collectRunFormConfig().batch_invariant, false);
+
+  // Undefined c_compiler_available preserves compatibility (enabled)
+  cb.disabled = false;
+  cb.checked = true;
+  r.applyEnvironmentCapabilities({});
+  assert.equal(cb.disabled, false);
+  assert.equal(cb.checked, true);
+  assert.equal(hint.hidden, true);
+  assert.equal(r.collectRunFormConfig().batch_invariant, true);
+
+  // BUG-A-07: fixed_comparison unhides #batch-launch-btn; single hides it
+  r.syncWorkbenchModeUi("fixed_comparison");
+  assert.equal(launchBtn.hidden, false);
+  assert.equal(launchBtn.textContent, "立即启动批次对照");
+  r.syncWorkbenchModeUi("single");
+  assert.equal(launchBtn.hidden, true);
+});
+
+test("BUG-A-06: resolveEndedTaskNotice distinguishes completed, failed, and cancelled across run/comparison/optimization", () => {
+  const { resolveEndedTaskNotice } = renderers();
+  const lists = {
+    runs: [
+      { run_id: "r-ok", status: "completed" },
+      { run_id: "r-fail", status: "failed" },
+    ],
+    comparisons: [
+      { comparison_id: "cmp-ok", status: "completed" },
+      { comparison_id: "cmp-stop", status: "interrupted" },
+    ],
+    optimizations: [
+      { optimization_id: "opt-cancel", status: "cancelled" },
+    ],
+  };
+  assert.equal(resolveEndedTaskNotice({ kind: "comparison", id: "cmp-ok" }, lists).text, "任务已完成 · cmp-ok");
+  assert.equal(resolveEndedTaskNotice({ kind: "comparison", id: "cmp-stop" }, lists).text, "任务已停止运行 · cmp-stop");
+  assert.equal(resolveEndedTaskNotice({ kind: "run", id: "r-ok" }, lists).text, "任务已完成 · r-ok");
+  assert.equal(resolveEndedTaskNotice({ kind: "run", id: "r-fail" }, lists).text, "任务执行失败 · r-fail");
+  assert.equal(resolveEndedTaskNotice({ kind: "optimization", id: "opt-cancel" }, lists).text, "任务已停止运行 · opt-cancel");
+});
+
+test("BUG-A-10 & Fix-2 badges: trend comparability group matches run_id and single_run badges render distinct classes", () => {
+  const { findComparabilityGroupForRun, decisionBadgeMeta, toneForDecision } = renderers();
+
+  const groups = [
+    { key: "Qwen2.5-0.5B|smoke.jsonl|cat=normal|req=24|conc=1|tok=32|len=1024|gpu=65", latest_run_id: "run-24", count: 4 },
+    { key: "Qwen2.5-0.5B|kv-hotspot-revisit.jsonl|cat=kv_reuse|req=48|conc=1|tok=64|len=512|gpu=33", latest_run_id: "run-48-latest", count: 2 },
+  ];
+  const matched = findComparabilityGroupForRun(
+    groups,
+    {
+      run_id: "run-48-older",
+      config: {
+        model_path: "/models/Qwen2.5-0.5B",
+        workload_path: "workloads/kv-hotspot-revisit.jsonl",
+        requests: 48,
+        concurrency: 1,
+        max_tokens: 64,
+        max_model_len: 512,
+        gpu_kv_blocks: 33,
+      },
+    },
+    [{ run_id: "run-24" }]
+  );
+  assert.equal(matched, groups[1].key);
+
+  const slo = decisionBadgeMeta("single_run_slo_violation");
+  assert.equal(slo.pillClass, "pill-alert");
+  assert.equal(slo.label, "SLO 越限，需调整配置");
+  assert.equal(toneForDecision("single_run_slo_violation"), "pill-alert");
+
+  const obs = decisionBadgeMeta("single_run_observed");
+  assert.equal(obs.pillClass, "pill-info");
+  assert.equal(obs.label, "单次观测完成（未进行策略对照）");
+  assert.equal(toneForDecision("single_run_observed"), "pill-info");
+});
+
+test("BUG-A-05 & BUG-A-08: manual decisions panel displays saved decisions and submits PUT request", async () => {
+  const calls = [];
+  const container = { hidden: true, children: [], replaceChildren(...c) { this.children = c; } };
+  const { normalizeManualDecisions, renderManualDecisionsPanel } = renderers([], {
+    fetch: async (url, opts) => {
+      calls.push({ url, method: opts.method, body: JSON.parse(opts.body) });
+      return { ok: true, text: async () => JSON.stringify({ trace_profile: "sampling", outcome: "rollback", reason: "吞吐回归", recorded_at_utc: "2026-12-21T13:20:00Z" }) };
+    },
+  });
+
+  const savedList = normalizeManualDecisions({
+    manual_decisions: {
+      sampling: { outcome: "rollback", reason: "延迟抖动", recorded_at_utc: "2026-12-21T13:15:00Z", candidate_policy: "cpu_lru" },
+    },
+  });
+  assert.equal(savedList.length, 1);
+  assert.equal(savedList[0].profile, "sampling");
+  assert.equal(savedList[0].outcome, "rollback");
+
+  let onSavedCalled = false;
+  renderManualDecisionsPanel(container, {
+    comparisonId: "cmp-123",
+    decisions: savedList,
+    profiles: ["off", "sampling"],
+    candidatePolicies: ["cpu_lru"],
+    onSaved: async () => { onSavedCalled = true; },
+  });
+  assert.equal(container.hidden, false);
+  const serialized = JSON.stringify(container.children);
+  assert.match(serialized, /延迟抖动/);
+  assert.match(serialized, /2026-12-21T13:15:00Z/);
+  assert.match(serialized, /保存人工决策/);
+
+  // Simulate submitting the manual decision form and verify PUT request + onSaved callback
+  const formEl = container.children.find((c) => c.tagName === "FORM");
+  assert.ok(formEl && formEl._listeners?.submit?.length);
+  const profileSel = formEl.children.find((c) => c["data-role"] === "md-profile");
+  const outcomeSel = formEl.children.find((c) => c["data-role"] === "md-outcome");
+  const reasonInp = formEl.children.find((c) => c["data-role"] === "md-reason");
+  profileSel.value = "sampling";
+  outcomeSel.value = "rollback";
+  reasonInp.value = "吞吐回归";
+  formEl._listeners.submit[0]({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "/api/v1/comparisons/cmp-123/decisions/sampling");
+  assert.equal(calls[0].method, "PUT");
+  assert.deepEqual(calls[0].body, { outcome: "rollback", reason: "吞吐回归", candidate_policy: "cpu_lru" });
+  assert.equal(onSavedCalled, true);
 });

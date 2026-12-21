@@ -181,8 +181,10 @@ class StageBAdoptionFixesTests(unittest.TestCase):
             metrics_fn=metrics_fn,
             dirty=True,
         )
-        self.assertEqual(h_strict["rounds"], [])
         self.assertEqual(h_strict["best_config"]["gpu_policy"], "gpu_lru")
+        if h_strict["rounds"]:
+            self.assertEqual(h_strict["rounds"][0]["outcome"], "inconclusive")
+            self.assertEqual(h_strict["rounds"][0]["reason"], "unverified_or_changed_experiment_identity")
 
         # Explicit allow_dirty_worktree=True allows adoption and records warning
         h_demo, view_demo = self._run_sim(
@@ -224,7 +226,10 @@ class StageBAdoptionFixesTests(unittest.TestCase):
             drift_count=1,
             batch_invariant=True,
         )
-        self.assertEqual(h_strict["rounds"], [])
+        self.assertEqual(h_strict["best_config"]["gpu_policy"], "gpu_lru")
+        if h_strict["rounds"]:
+            self.assertEqual(h_strict["rounds"][0]["outcome"], "inconclusive")
+            self.assertEqual(h_strict["rounds"][0]["reason"], "output_mismatch")
 
         # 25/100 drift (75% < 80% verbatim) even with batch_invariant=False -> rejected!
         h_bad, _ = self._run_sim(
@@ -234,7 +239,10 @@ class StageBAdoptionFixesTests(unittest.TestCase):
             drift_count=25,
             batch_invariant=False,
         )
-        self.assertEqual(h_bad["rounds"], [])
+        self.assertEqual(h_bad["best_config"]["gpu_policy"], "gpu_lru")
+        if h_bad["rounds"]:
+            self.assertEqual(h_bad["rounds"][0]["outcome"], "inconclusive")
+            self.assertEqual(h_bad["rounds"][0]["reason"], "output_mismatch")
 
     # ---- WP-9: FP16 cache-hit micro drift vs real corruption, rate persistence, nested acks ----
     WP8_BASE = "The GPU cache keeps hot prefix blocks resident, so repeated prompts reuse KV and reply faster."

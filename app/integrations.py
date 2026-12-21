@@ -285,13 +285,26 @@ def summarize(run_dir):
                 metric["total_duration_ns"] = sum(values) if values else None
                 if not metric.pop("bytes_known"):
                     metric["bytes"] = None
+        collector_statuses = sorted({status for _, status, _ in real if status is not None})
+        errors = [error for _, _, error in real if error]
+        group_list = list(groups.values())
+        no_dropped = bool(group_list) and all(g.get("dropped_events") == 0 for g in group_list)
+        live_verified = bool(
+            real
+            and synthetic == 0
+            and event_count > 0
+            and no_dropped
+            and not errors
+            and collector_statuses == ["ok"]
+            and all(status == "ok" for _, status, _ in real)
+        )
         result["sources"][source] = {
             "status": "received" if real else "unavailable", "batch_count": len(real),
             "synthetic_batch_count": synthetic, "event_count": event_count,
             "last_received_at_utc": max((stamp for stamp, _, _ in real if stamp is not None), default=None),
-            "collector_statuses": sorted({status for _, status, _ in real if status is not None}),
-            "errors": [error for _, _, error in real if error],
-            "groups": list(groups.values()), "live_collection_verified": False,
+            "collector_statuses": collector_statuses,
+            "errors": errors,
+            "groups": group_list, "live_collection_verified": live_verified,
         }
     result["revision"] = hashlib.sha256(json.dumps(revisions, sort_keys=True).encode()).hexdigest()
     with cache["lock"]:

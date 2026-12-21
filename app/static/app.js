@@ -37,6 +37,8 @@
     lastReportView: null,
     lastReportViewKey: "",
     reportKind: "run",
+    cCompilerAvailable: true,
+    userPickedTrendGroup: false,
     caches: {
       runHistory: new Map(),
       reportView: new Map(),
@@ -394,6 +396,8 @@
     baseline_verified_best: { label: "当前基线表现最佳 · 已验证", pillClass: "pill-info", kind: "keep" },
     no_significant_gain: { label: "暂无显著收益 · 已对照", pillClass: "pill-indigo", kind: "keep" },
     insufficient_evidence_uncompared: { label: "证据不足 · 尚未完成对照", pillClass: "pill-warn", kind: "insufficient" },
+    single_run_slo_violation: { label: "SLO 越限，需调整配置", pillClass: "pill-alert", kind: "regression" },
+    single_run_observed: { label: "单次观测完成（未进行策略对照）", pillClass: "pill-info", kind: "keep" },
     output_mismatch: { label: "输出不一致 · 拒绝候选", pillClass: "pill-alert", kind: "regression" },
     run_incomplete: { label: "运行未完成", pillClass: "pill-warn", kind: "insufficient" },
     running: { label: "运行中", pillClass: "pill-running", kind: "running" },
@@ -466,8 +470,21 @@
   function fmtDurationSec(value, nullText = "--") {
     const n = toFiniteNum(value);
     if (n === null) return nullText;
+    if (n > 0 && n < 0.1) {
+      const ms = n * 1000;
+      if (ms < 0.1) return "<0.1ms";
+      if (ms < 10) return `${ms.toFixed(1)}ms`;
+      return `${Math.round(ms)}ms`;
+    }
     if (n >= 100) return `${n.toFixed(0)}s`;
     return `${n.toFixed(1)}s`;
+  }
+
+  function hasValidTimingSummary(timing) {
+    const t = normalizeTimingSummary(timing);
+    return Boolean(
+      t && (t.hasAnyTiming || t.reusedRuns !== null || t.coldStartRuns !== null || t.reusedServer !== null)
+    );
   }
 
   function normalizeTimingSummary(timing) {
@@ -527,6 +544,9 @@
     const node = typeof selectorOrEl === "string" ? qs(selectorOrEl) : selectorOrEl;
     if (!node) return;
     const info = reuseBadgeInfo(timing, reusedOverride);
+    const sig = info ? `${info.pillClass}|${info.text}` : "";
+    if (node.dataset && node.dataset.reuseSig === sig && node.hidden === !info) return;
+    if (node.dataset) node.dataset.reuseSig = sig;
     if (!info) {
       node.hidden = true;
       return;
@@ -542,10 +562,26 @@
     const t = normalizeTimingSummary(timing);
     const reuse = reuseBadgeInfo(timing, opts.reusedServer ?? null);
     if (!t || (!t.hasAnyTiming && !reuse)) {
+      if (container.dataset && container.dataset.timingSig === "" && container.hidden === true) return;
+      if (container.dataset) container.dataset.timingSig = "";
       container.hidden = true;
       container.replaceChildren?.();
       return;
     }
+    const sig = JSON.stringify([
+      opts.title || "阶段耗时拆解",
+      opts.phase || "",
+      reuse ? `${reuse.pillClass}|${reuse.text}` : "",
+      t.startup,
+      t.switchSec,
+      t.warmup,
+      t.measurement,
+      t.analysis,
+    ]);
+    if (container.dataset && container.dataset.timingSig === sig && container.hidden === false) {
+      return;
+    }
+    if (container.dataset) container.dataset.timingSig = sig;
     container.hidden = false;
     const segments = [
       { key: "startup", label: "模型初始化", val: t.startup, cls: "timing-seg-startup" },
@@ -1468,7 +1504,10 @@
 
     const { doneCount, runningCount } = countStageStates(stageMap);
 
-    const clampedPct = Math.max(0, Math.min(100, Number.isFinite(Number(pct)) ? Number(pct) : 0));
+    const isTerminalCompleted = !isRunning && Boolean(snapshot.isCompletedStatus || snapshot.isCompleted);
+    const clampedPct = isTerminalCompleted
+      ? 100
+      : Math.max(0, Math.min(100, Number.isFinite(Number(pct)) ? Number(pct) : 0));
     const displayPct = Math.round(clampedPct);
 
     const bar = qs("#loop-progress-bar");
@@ -1478,6 +1517,7 @@
     }
 
     const pillParts = [isRunning ? `运行中 · ${displayPct}%` :
+      isTerminalCompleted ? "100% 完成" :
       snapshot.decisionCode === "run_incomplete" ? `已停止 · ${displayPct}%` : `${displayPct}% 完成`];
     if (isRunning && plannedRequests && plannedRequests > 0) {
       pillParts.push(`采集 ${recordedRequests ?? 0}/${plannedRequests}`);
@@ -1987,7 +2027,8 @@
       opts.lastRoundDecisionCode : opts.decisionCode;
     const decisionKind = classifyDecision(decisionCode);
     const isRunning = Boolean(opts.isRunning);
-    const isCompleted = Boolean(opts.isCompleted) && decisionCode !== "run_incomplete";
+    const isCompletedStatus = Boolean(opts.isCompleted) && !isRunning;
+    const isCompleted = isCompletedStatus && decisionCode !== "run_incomplete";
     const activePhase = String(opts.activePhase || "").toLowerCase();
     const mode = opts.mode || "static";
 
@@ -2023,9 +2064,10 @@
       : doneCount === 0
       ? 0
       : Math.round((doneCount / stageLen) * 100);
-    const pct = opts.progressPct != null && Number.isFinite(Number(opts.progressPct))
+    const rawPct = opts.progressPct != null && Number.isFinite(Number(opts.progressPct))
       ? Number(opts.progressPct)
       : fallbackPct;
+    const pct = isCompletedStatus ? 100 : rawPct;
 
     const evaluatedCount = (Array.isArray(opts.rounds) ? opts.rounds : []).filter((r) => r && r.evaluated).length;
     const snapshot = {
@@ -2035,6 +2077,7 @@
       decisionKind,
       isRunning,
       isCompleted,
+      isCompletedStatus,
       activeNode: opts.activeNode || (isRunning ? "collect" : "report"),
       pulseEdge: "",
       visitedNodes: null,
@@ -2783,6 +2826,141 @@
     return p;
   }
 
+  function evaluatePairOutputConsistency(pair, round = null) {
+    const a = pair?.baseline;
+    const b = pair?.candidate;
+    const hasDigests = Boolean(a?.output_digest && b?.output_digest);
+    const exactDigest = hasDigests && a.output_digest === b.output_digest;
+    const exactLabel = a?.output_count > 0 && a.output_count === b?.output_count
+      ? `${a.output_count} 对一致`
+      : "一致";
+    const consRate = toFiniteNum(pair?.output_consistency_rate);
+    const simRate = toFiniteNum(pair?.output_similarity_rate);
+    const formatPassRates = () => {
+      const parts = [
+        consRate !== null ? `一致率 ${fmtRatioPct(consRate, 1)}` : null,
+        simRate !== null ? `相似度 ${fmtRatioPct(simRate, 1)}` : null,
+      ].filter(Boolean);
+      return parts.length ? `通过（${parts.join(" · ")}）` : "通过";
+    };
+
+    if (pair?.output_acceptable === false) {
+      return { checked: true, acceptable: false, exact: false, label: "不一致" };
+    }
+    if (pair?.output_acceptable === true) {
+      return {
+        checked: true,
+        acceptable: true,
+        exact: exactDigest,
+        label: exactDigest ? exactLabel : formatPassRates(),
+      };
+    }
+    if (exactDigest) {
+      return { checked: true, acceptable: true, exact: true, label: exactLabel };
+    }
+    const strictInvariant = Boolean(
+      pair?.batch_invariant ||
+      a?.config?.batch_invariant ||
+      b?.config?.batch_invariant ||
+      round?.baseline_config?.batch_invariant ||
+      round?.candidate_config?.batch_invariant
+    );
+    const wp9Pass = !strictInvariant && (
+      (consRate !== null && consRate >= 0.95) ||
+      (consRate !== null && consRate >= 0.80 && simRate !== null && simRate >= 0.92)
+    );
+    if (wp9Pass) {
+      return { checked: true, acceptable: true, exact: false, label: formatPassRates() };
+    }
+    if (!hasDigests) {
+      return { checked: false, acceptable: false, exact: false, label: a && b ? "缺少摘要" : "待核对" };
+    }
+    return { checked: true, acceptable: false, exact: false, label: "不一致" };
+  }
+
+  function resolveEndedTaskNotice(previous, { runs = [], comparisons = [], optimizations = [] } = {}) {
+    if (!previous || !previous.id) return null;
+    let ended = null;
+    if (previous.kind === "optimization") {
+      ended = optimizations.find((o) => o.optimization_id === previous.id) || null;
+    } else if (previous.kind === "comparison") {
+      ended = comparisons.find((c) => c.comparison_id === previous.id) || null;
+    } else if (previous.kind === "run") {
+      ended = runs.find((r) => r.run_id === previous.id) || null;
+    }
+    const status = String(ended?.status || "").toLowerCase();
+    const labelMap = {
+      completed: "已完成",
+      failed: "执行失败",
+      paused: "已暂停",
+      cancelled: "已停止运行",
+      interrupted: "已停止运行",
+    };
+    const statusText = labelMap[status] || "已停止运行";
+    return {
+      status,
+      text: `任务${statusText} · ${previous.id}`,
+    };
+  }
+
+  function buildDecisionSubText(activeRv, dec, decMeta) {
+    const label = String(decMeta?.label || "").trim();
+    const rawSummary = String(dec?.summary || "").trim();
+    if (rawSummary && rawSummary !== label) return rawSummary;
+    const basic = activeRv?.basic || {};
+    const parts = [];
+    const strat = cacheLabel(basic);
+    if (strat && strat !== label) parts.push(strat);
+    if (activeRv?.kind === "optimization") {
+      const rp = activeRv.round_progress || {};
+      if (rp.max_rounds) parts.push(`第 ${rp.current_round ?? 0}/${rp.max_rounds} 轮`);
+      if (rp.total_runs) parts.push(`子实验 ${rp.completed_runs ?? 0}/${rp.total_runs}`);
+      if (rp.stop_label && rp.stop_label !== label) parts.push(rp.stop_label);
+      else if (rp.stop_reason && rp.stop_reason !== label) parts.push(`停止原因：${rp.stop_reason}`);
+    } else if (activeRv?.kind === "comparison") {
+      if (basic.total_rounds) parts.push(`完成 ${basic.completed_rounds ?? 0}/${basic.total_rounds} 轮对照`);
+      if (basic.status && basic.status !== label) parts.push(`状态 ${basic.status}`);
+    } else if (basic.status && basic.status !== label) {
+      parts.push(`状态 ${basic.status}`);
+    }
+    return parts.length ? parts.join(" · ") : "最近一次闭环判定";
+  }
+
+  function handleMonitorSsePayload(data) {
+    if (!data || typeof data !== "object") return false;
+    const activeId = data.active_optimization_id || data.active_comparison_id || data.active_run_id || "";
+    const hasActiveTask = Boolean(activeId);
+    const hasValidTiming = hasValidTimingSummary(data.active_run_timing);
+    const hasReusedFlag = typeof data.active_run_reused_server === "boolean";
+    if (hasActiveTask) {
+      const prev = state.sseLiveRun && state.sseLiveRun.activeId === activeId ? state.sseLiveRun : null;
+      const nextPhase = data.active_run_phase || prev?.phase || "";
+      const nextReused = hasReusedFlag ? data.active_run_reused_server : (prev?.reusedServer ?? null);
+      const nextTiming = hasValidTiming ? data.active_run_timing : (prev?.timing || null);
+      if (nextPhase || hasValidTiming || hasReusedFlag) {
+        state.sseLiveRun = {
+          activeId,
+          phase: nextPhase,
+          reusedServer: nextReused,
+          timing: nextTiming,
+        };
+      }
+      if (nextPhase) {
+        setText("#home-run-phase", `正在运行 ${activeId} (${runPhaseLabel(nextPhase, "执行中")})`);
+      }
+      if (hasValidTiming || hasReusedFlag) {
+        renderReuseBadge("#home-reuse-badge", state.sseLiveRun.timing, state.sseLiveRun.reusedServer);
+        renderTimingSummary("#monitor-timing-strip", state.sseLiveRun.timing, {
+          title: "当前运行阶段耗时",
+          phase: state.sseLiveRun.phase,
+          reusedServer: state.sseLiveRun.reusedServer,
+        });
+      }
+      if (data.progress_pct != null) feedLoopSseHint(data);
+    }
+    return hasActiveTask;
+  }
+
   function renderTrials(box, rv, latestOnly = false) {
     if (!box) return;
     box.hidden = rv?.kind !== "optimization";
@@ -2864,42 +3042,71 @@
       if (pairs.length) {
         const head = ["组次","首 token P95 (ms)","改善率","输出核对","端到端 P95 (ms)","吞吐 (请求/s)"];
         const body = el("tbody");
+        const isExploration = Boolean(
+          rv.quick_explore || rv.exploration || r.evaluation_mode === "exploration" || r.exploration_metrics
+        );
+        const pairDetails = Array.isArray(r.pair_details)
+          ? r.pair_details
+          : Array.isArray(r.exploration_metrics?.pairs)
+          ? r.exploration_metrics.pairs
+          : [];
         let passed = 0;
-        pairs.forEach(({baseline:a,candidate:b,repeat},idx)=>{
+        pairs.forEach((pair, idx) => {
+          const { baseline: a, candidate: b, repeat } = pair;
           const before = a?.request_summary, after = b?.request_summary;
           const compare = (key, n=1) => [before,after].map(x=>x?.[key] == null ? "—" : fmtNum(x[key],n)).join(" → ");
           const x = toFiniteNum(before?.client_ttft_ms_p95);
           const y = toFiniteNum(after?.client_ttft_ms_p95);
           const gain = x !== null && x > 0 && y !== null ? ((x - y) / x) * 100 : null;
-          const checked = !!(a?.output_digest && b?.output_digest);
-          const equal = checked && a.output_digest === b.output_digest;
-          const match = !checked ? (a && b ? "缺少摘要" : "待核对") : !equal ? "不一致" :
-            a.output_count > 0 && a.output_count === b.output_count ? a.output_count + " 对一致" : "数量待核对";
-          const ok = equal && !mismatch && gain != null && threshold != null && gain > threshold;
+          const outCheck = evaluatePairOutputConsistency(pair, r);
+          const detail = pairDetails.find((d) => d && d.repeat != null && d.repeat === repeat) || pairDetails[idx] || null;
+          const scoreVal = toFiniteNum(pair?.components?.score);
+          let ok = false;
+          if (!mismatch && outCheck.acceptable) {
+            if (typeof pair?.balanced_pass === "boolean") {
+              ok = pair.balanced_pass;
+            } else if (isExploration) {
+              if (typeof detail?.balanced_pass === "boolean") ok = detail.balanced_pass;
+              else if (r.outcome === "provisional_accept" || r.outcome === "accept") ok = Boolean(a && b);
+              else ok = gain != null && threshold != null && gain > threshold;
+            } else if (rp.minimum_score_pct != null || scoreVal !== null) {
+              if (typeof detail?.balanced_pass === "boolean") ok = detail.balanced_pass;
+              else if (scoreVal !== null) ok = scoreVal > 0;
+              else ok = r.outcome === "accept" && Boolean(a && b);
+            } else {
+              ok = gain != null && threshold != null && gain > threshold;
+            }
+          }
           if (ok) passed++;
+          const gainClass = gain == null || !outCheck.acceptable || mismatch ? "" : ok ? "text-ok" : "text-alert";
+          const outClass = outCheck.checked && !outCheck.acceptable ? "text-alert" : outCheck.acceptable ? "text-ok" : "";
           body.append(el("tr",{},[
             el("th",{scope:"row",text:repeat || idx+1}),
             el("td",{class:"num",text:compare("client_ttft_ms_p95")}),
-            el("td",{class:"num"},[el("span",{class:gain == null || threshold == null || !equal || mismatch ? "" : ok ? "text-ok" : "text-alert",
-              text:gain == null ? "—" : fmtSignedPct(gain)})]),
-            el("td",{class:"num"},[el("span",{class:checked && !equal ? "text-alert" : "",text:match})]),
+            el("td",{class:"num"},[el("span",{class:gainClass, text:gain == null ? "—" : fmtSignedPct(gain)})]),
+            el("td",{class:"num"},[el("span",{class:outClass, text:outCheck.label})]),
             el("td",{class:"num",text:compare("client_e2e_ms_p95")}),
             el("td",{class:"num",text:compare("successful_requests_per_second",2)}),
           ]));
         });
         card.append(el("div",{class:"scroll-x mt-3 mb-2"},[el("table",{class:"glass-table nowrap"},[
           el("thead",{},[el("tr",{},head.map((text,i)=>el("th",{scope:"col",class:i ? "num" : "",text})))]),body])]));
-        if (rp.minimum_score_pct != null) {
+        if (!isExploration && rp.minimum_score_pct != null) {
           card.append(note("首 Token P95、端到端 P95、吞吐各占 1/3。综合中位数须超过 " +
             rp.minimum_score_pct + "%，至少 2/3 组正收益。"));
           if (r.median_score_pct != null) card.append(note("各组综合 " +
             pairs.map(p => p.components ? fmtSignedPct(p.components.score) : "—").join(" / ") +
             " · 中位数 " + fmtSignedPct(r.median_score_pct) + " · 正收益 " + r.positive_pairs + "/" + pairs.length));
         }
-        card.append(note("基线 → 候选 · 已完成 " + completed + "/" + pairs.length + " 组" +
-          (mismatch ? " · 输出核对失败，性能数据仅供参考" :
-            (threshold == null ? "" : " · 首 token P95 改善率须每组 > " + threshold + "%，当前 " + passed + " 组达标") +
-            " · 采纳还需通过一致性与运行条件检查")));
+        const modeSummary = mismatch
+          ? " · 输出核对失败，性能数据仅供参考"
+          : isExploration
+          ? ` · 探索模式（均衡门槛 / 缓存命中联合达标），当前 ${passed}/${pairs.length} 组达标 · 仅更新暂优配置，正式采纳需另行验证`
+          : rp.minimum_score_pct != null
+          ? ` · 正式模式（综合得分门槛 > ${rp.minimum_score_pct}%），当前 ${passed}/${pairs.length} 组达标 · 采纳还需通过一致性与运行条件检查`
+          : (threshold == null ? "" : ` · 正式模式（首 token P95 改善率须每组 > ${threshold}%），当前 ${passed} 组达标`) +
+            " · 采纳还需通过一致性与运行条件检查";
+        card.append(note("基线 → 候选 · 已完成 " + completed + "/" + pairs.length + " 组" + modeSummary));
       }
       if (r.reason_label) card.append(el("div",{class:"mt-2",text:r.reason_label}));
       if (!latestOnly) card.append(note([s.source_run_id || r.source_run_id,
@@ -2960,10 +3167,13 @@
       if (previous && !isRunning) {
         state.caches.runHistory.delete(previous.id);
         state.caches.reportView.delete(`${previous.kind}:${previous.id}`);
-        const ended = previous.kind === "optimization" && optimizations.find(o => o.optimization_id === previous.id);
-        const label = {cancelled:"已取消", paused:"已暂停", interrupted:"已中断", failed:"执行失败", completed:"已完成"};
+        const notice = resolveEndedTaskNotice(previous, {
+          runs: state.runs,
+          comparisons: state.comparisons,
+          optimizations,
+        });
         showToast("#home-action-toast", [
-          el("span", { text: `任务${label[ended?.status] || "已停止运行"} · ${previous.id} ` }),
+          el("span", { text: `${notice?.text || `任务已停止运行 · ${previous.id}`} ` }),
           el("a", {
             href: `/report?${previous.kind}_id=${encodeURIComponent(previous.id)}`,
             class: "text-strong ml-2",
@@ -3023,8 +3233,9 @@
       if (!isRunning) state.sseLiveRun = null;
       const liveTiming = isRunning ? (state.sseLiveRun?.timing || runningRun?.timing_summary || null) : null;
       const liveReused = isRunning ? (state.sseLiveRun?.reusedServer ?? runningRun?.reused_server ?? null) : null;
-      renderReuseBadge("#home-reuse-badge", liveTiming, liveReused);
-      if (isRunning && (liveTiming || liveReused !== null)) {
+      const hasLiveTiming = isRunning && (hasValidTimingSummary(liveTiming) || typeof liveReused === "boolean");
+      if (hasLiveTiming) {
+        renderReuseBadge("#home-reuse-badge", liveTiming, liveReused);
         renderTimingSummary("#monitor-timing-strip", liveTiming, {
           title: "当前运行阶段耗时",
           phase: activePhase,
@@ -3178,9 +3389,19 @@
 
       const activeRv = rv || (state.lastReportViewKey === loopRunKey ? state.lastReportView : null);
       if (!refreshReport && !cachedReport && !isRunning && state.monitorReportKey === reportKey) {
-        if (activeRv && m.kvPct == null && m.gpuMemPct == null && activeRv.basic?.e2e_p95_ms != null) {
-          setKpiWithUnit("#kpi-kv", activeRv.basic.e2e_p95_ms, 1, "ms");
-          setText("#kpi-kv-sub", `待命 · 最近 E2E P95 (TTFT ${fmtNum(activeRv.basic.ttft_p95_ms, 1, "ms")})`);
+        if (activeRv) {
+          if (hasValidTimingSummary(activeRv.timing_summary)) {
+            renderReuseBadge("#home-reuse-badge", activeRv.timing_summary, null);
+            renderTimingSummary("#monitor-timing-strip", activeRv.timing_summary, {
+              title: "最近运行阶段耗时拆解",
+              phase: "",
+              reusedServer: null,
+            });
+          }
+          if (m.kvPct == null && m.gpuMemPct == null && activeRv.basic?.e2e_p95_ms != null) {
+            setKpiWithUnit("#kpi-kv", activeRv.basic.e2e_p95_ms, 1, "ms");
+            setText("#kpi-kv-sub", `待命 · 最近 E2E P95 (TTFT ${fmtNum(activeRv.basic.ttft_p95_ms, 1, "ms")})`);
+          }
         }
         return isRunning;
       }
@@ -3194,14 +3415,22 @@
           kpiDecEl.textContent = decMeta.label;
           kpiDecEl.classList.toggle("is-muted", decMeta.label === "待评估");
         }
-        setText("#kpi-decision-sub", dec.summary || "--");
-        const reportTiming = liveTiming || activeRv.timing_summary || null;
-        renderReuseBadge("#home-reuse-badge", reportTiming, liveReused);
-        renderTimingSummary("#monitor-timing-strip", reportTiming, {
-          title: isRunning ? "当前运行阶段耗时" : "最近运行阶段耗时拆解",
-          phase: isRunning ? activePhase : "",
-          reusedServer: liveReused,
-        });
+        setText("#kpi-decision-sub", buildDecisionSubText(activeRv, dec, decMeta));
+        const reportTiming = (isRunning && hasValidTimingSummary(liveTiming))
+          ? liveTiming
+          : (hasValidTimingSummary(activeRv.timing_summary) ? activeRv.timing_summary : (isRunning ? liveTiming : null));
+        const effectiveReused = isRunning ? liveReused : null;
+        if (hasValidTimingSummary(reportTiming) || typeof effectiveReused === "boolean") {
+          renderReuseBadge("#home-reuse-badge", reportTiming, effectiveReused);
+          renderTimingSummary("#monitor-timing-strip", reportTiming, {
+            title: isRunning ? "当前运行阶段耗时" : "最近运行阶段耗时拆解",
+            phase: isRunning ? activePhase : "",
+            reusedServer: effectiveReused,
+          });
+        } else if (!isRunning) {
+          renderReuseBadge("#home-reuse-badge", null, null);
+          renderTimingSummary("#monitor-timing-strip", null);
+        }
         if (m.kvPct == null && m.gpuMemPct == null && activeRv.basic?.e2e_p95_ms != null) {
           setKpiWithUnit("#kpi-kv", activeRv.basic.e2e_p95_ms, 1, "ms");
           setText("#kpi-kv-sub", `待命 · 最近 E2E P95 (TTFT ${fmtNum(activeRv.basic.ttft_p95_ms, 1, "ms")})`);
@@ -3461,25 +3690,8 @@
             const data = JSON.parse(ev.data);
             if (!data.overview) return;
             armFallback(7500);
-            if (data.active_run_phase !== undefined || data.active_run_reused_server !== undefined || data.active_run_timing !== undefined) {
-              state.sseLiveRun = {
-                phase: data.active_run_phase || "",
-                reusedServer: typeof data.active_run_reused_server === "boolean" ? data.active_run_reused_server : null,
-                timing: data.active_run_timing || null,
-              };
-              const activeId = data.active_optimization_id || data.active_comparison_id || data.active_run_id || state.activeJob?.id;
-              if (activeId && state.sseLiveRun.phase) {
-                setText("#home-run-phase", `正在运行 ${activeId} (${runPhaseLabel(state.sseLiveRun.phase, "执行中")})`);
-              }
-              renderReuseBadge("#home-reuse-badge", state.sseLiveRun.timing, state.sseLiveRun.reusedServer);
-              renderTimingSummary("#monitor-timing-strip", state.sseLiveRun.timing, {
-                title: "当前运行阶段耗时",
-                phase: state.sseLiveRun.phase,
-                reusedServer: state.sseLiveRun.reusedServer,
-              });
-            }
-            if (data.progress_pct != null) feedLoopSseHint(data);
-            if (!data.active_run_id && !data.active_comparison_id && !data.active_optimization_id && !state.activeJob) {
+            const hasActiveSseTask = handleMonitorSsePayload(data);
+            if (!hasActiveSseTask && !state.activeJob) {
               if (Date.now() - lastIdleRefresh < 10000) return;
               lastIdleRefresh = Date.now();
             }
@@ -3498,12 +3710,269 @@
 
   // ---------- Trend & Report Page ----------
 
-  async function loadTrendSection() {
+  function findComparabilityGroupForRun(groups, run, currentItems = []) {
+    if (!Array.isArray(groups) || !groups.length || !run) return "";
+    const runId = typeof run === "string" ? run : (run.run_id || run.id || "");
+    if (runId && Array.isArray(currentItems) && currentItems.some((it) => it && it.run_id === runId)) {
+      return "";
+    }
+    if (runId) {
+      const direct = groups.find(
+        (g) => g && (g.latest_run_id === runId || (Array.isArray(g.run_ids) && g.run_ids.includes(runId)))
+      );
+      if (direct?.key) return direct.key;
+    }
+    const cfg = typeof run === "object" ? (run.config || run) : null;
+    if (!cfg || typeof cfg !== "object") return "";
+    const baseName = (p) => String(p || "").replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "";
+    const modelName = baseName(cfg.model_path);
+    const workloadName = baseName(cfg.workload_path);
+    const req = cfg.requests ?? cfg.planned_requests;
+    const conc = cfg.concurrency;
+    const tok = cfg.max_tokens;
+    const len = cfg.max_model_len;
+    const gpu = cfg.gpu_kv_blocks;
+    const thinkingOff = Boolean(cfg.disable_thinking);
+
+    let bestKey = "";
+    let bestScore = 0;
+    for (const g of groups) {
+      if (!g || !g.key) continue;
+      const parts = String(g.key).split("|");
+      const gModel = parts[0] || "";
+      const gWorkload = parts[1] || "";
+      const kv = {};
+      for (const part of parts.slice(2)) {
+        const eq = part.indexOf("=");
+        if (eq > 0) kv[part.slice(0, eq)] = part.slice(eq + 1);
+      }
+      if (modelName && gModel && gModel !== modelName) continue;
+      if (workloadName && gWorkload && gWorkload !== workloadName) continue;
+      if (req != null && kv.req != null && String(kv.req) !== String(req)) continue;
+      let score = 0;
+      if (modelName && gModel === modelName) score += 6;
+      if (workloadName && gWorkload === workloadName) score += 6;
+      if (req != null && kv.req != null && String(kv.req) === String(req)) score += 10;
+      if (conc != null && kv.conc != null && String(kv.conc) === String(conc)) score += 4;
+      if (gpu != null && kv.gpu != null && String(kv.gpu) === String(gpu)) score += 4;
+      if (tok != null && kv.tok != null && String(kv.tok) === String(tok)) score += 3;
+      if (len != null && kv.len != null && String(kv.len) === String(len)) score += 3;
+      if (Boolean(kv.thinking === "off") === thinkingOff) score += 2;
+      if (score > bestScore) {
+        bestScore = score;
+        bestKey = g.key;
+      }
+    }
+    return bestKey;
+  }
+
+  function normalizeManualDecisions(source) {
+    if (!source || typeof source !== "object") return [];
+    const raw = source.manual_decisions ?? source.summary?.manual_decisions ?? source.decision_record?.manual_decisions;
+    const items = [];
+    const pushItem = (rec, fallbackProfile = "") => {
+      if (!rec || typeof rec !== "object") return;
+      const profile = rec.trace_profile || rec.profile || fallbackProfile || "";
+      if (!profile && !rec.outcome && !rec.reason) return;
+      items.push({
+        profile: profile || "-",
+        outcome: rec.outcome || "-",
+        reason: rec.reason || "",
+        recorded_at_utc: rec.recorded_at_utc || "",
+        candidate_policy: rec.candidate_policy || "",
+        origin: rec.origin || "manual",
+      });
+    };
+    if (Array.isArray(raw)) {
+      raw.forEach((rec) => pushItem(rec));
+    } else if (raw && typeof raw === "object") {
+      Object.entries(raw).forEach(([profile, rec]) => pushItem(rec, profile));
+    }
+    const order = { off: 0, sampling: 1, ebpf: 2 };
+    items.sort((a, b) => (order[a.profile] ?? 9) - (order[b.profile] ?? 9) || a.profile.localeCompare(b.profile));
+    return items;
+  }
+
+  async function resolveManualDecisions(source, signal) {
+    const direct = normalizeManualDecisions(source);
+    if (direct.length) return direct;
+    const links = source?.decisions;
+    if (!links || typeof links !== "object") return [];
+    const entries = Object.entries(links);
+    if (!entries.length) return [];
+    const fetched = await Promise.all(
+      entries.map(async ([profile, val]) => {
+        if (val && typeof val === "object") return [profile, val];
+        if (typeof val !== "string" || !val) return [profile, null];
+        try {
+          const rec = await apiJson(val, { signal });
+          return [profile, rec];
+        } catch {
+          return [profile, null];
+        }
+      })
+    );
+    const map = {};
+    for (const [profile, rec] of fetched) {
+      if (rec && typeof rec === "object") map[profile] = rec;
+    }
+    return normalizeManualDecisions({ manual_decisions: map });
+  }
+
+  function extractComparisonChoices(source) {
+    const profiles = new Set();
+    const candidates = new Set();
+    const cfg = source?.manifest?.config || source?.config || {};
+    if (Array.isArray(cfg.trace_profiles)) cfg.trace_profiles.forEach((p) => p && profiles.add(p));
+    if (Array.isArray(cfg.policies)) cfg.policies.forEach((p) => p && p !== "gpu_only" && candidates.add(p));
+    const basicTrace = source?.basic?.trace_profile;
+    if (typeof basicTrace === "string" && basicTrace) {
+      splitCsv(basicTrace).forEach((p) => profiles.add(p));
+    }
+    const cells = source?.summary?.cells || {};
+    Object.values(cells).forEach((c) => {
+      if (c?.trace_profile) profiles.add(c.trace_profile);
+      if (c?.policy && c.policy !== "gpu_only") candidates.add(c.policy);
+    });
+    const members = source?.manifest?.members || [];
+    members.forEach((m) => {
+      if (m?.trace_profile) profiles.add(m.trace_profile);
+      if (m?.policy && m.policy !== "gpu_only") candidates.add(m.policy);
+    });
+    return {
+      profiles: profiles.size ? Array.from(profiles) : ["off", "sampling", "ebpf"],
+      candidatePolicies: Array.from(candidates),
+    };
+  }
+
+  function formatManualOutcomeMeta(outcome) {
+    const o = String(outcome || "").toLowerCase();
+    if (o === "adopt" || o === "accept") return { text: `采纳 (${o})`, pillClass: "pill-ok" };
+    if (o === "rollback") return { text: "回退 (rollback)", pillClass: "pill-alert" };
+    if (o === "inconclusive") return { text: "暂缓/待定 (inconclusive)", pillClass: "pill-warn" };
+    return { text: outcome || "-", pillClass: "pill-neutral" };
+  }
+
+  function renderManualDecisionsPanel(container, { comparisonId, decisions = [], profiles = [], candidatePolicies = [], onSaved, countSelector = null } = {}) {
+    if (!container) return;
+    if (!comparisonId) {
+      container.hidden = true;
+      container.replaceChildren?.();
+      if (countSelector) setText(countSelector, "0 条");
+      return;
+    }
+    container.hidden = false;
+    if (countSelector) setText(countSelector, `${decisions.length} 条`);
+
+    const profileList = profiles.length ? profiles : ["off", "sampling", "ebpf"];
+    const listEl = el("div", { class: "manual-decision-list" },
+      decisions.length
+        ? decisions.map((d) => {
+            const meta = formatManualOutcomeMeta(d.outcome);
+            return el("div", { class: "manual-decision-item" }, [
+              el("div", { class: "flex-between flex-wrap" }, [
+                el("div", { class: "flex-row gap-sm" }, [
+                  el("span", { class: "pill pill-neutral mono", text: d.profile }),
+                  el("span", { class: `pill ${meta.pillClass}`, text: meta.text }),
+                  d.candidate_policy ? el("span", { class: "pill", text: d.candidate_policy }) : null,
+                ].filter(Boolean)),
+                el("span", { class: "text-xs text-muted mono", text: d.recorded_at_utc || "" }),
+              ]),
+              el("div", { class: "text-sm", text: d.reason || "—" }),
+            ]);
+          })
+        : [el("div", { class: "section-sub", text: "暂无已保存的人工决策记录，可在下方录入。" })]
+    );
+
+    const profileSelect = el("select", { class: "glass-select", "aria-label": "Trace 规格", "data-role": "md-profile" },
+      profileList.map((p) => el("option", { value: p, text: p }))
+    );
+    const candidateSelect = candidatePolicies.length > 1
+      ? el("select", { class: "glass-select", "aria-label": "候选策略", "data-role": "md-candidate" },
+          candidatePolicies.map((p) => el("option", { value: p, text: p })))
+      : null;
+    const outcomeSelect = el("select", { class: "glass-select", "aria-label": "人工决策结论", "data-role": "md-outcome" }, [
+      el("option", { value: "adopt", text: "采纳候选 (adopt)" }),
+      el("option", { value: "rollback", text: "回退基线 (rollback)" }),
+      el("option", { value: "inconclusive", text: "暂缓/待定 (inconclusive)" }),
+    ]);
+    const reasonInput = el("input", {
+      type: "text",
+      class: "glass-input manual-decision-reason",
+      placeholder: "填写人工决策原因（必填）…",
+      "aria-label": "人工决策原因",
+      "data-role": "md-reason",
+    });
+    const submitBtn = el("button", { type: "submit", class: "btn btn-sm btn-primary", text: "保存人工决策" });
+    const statusEl = el("div", { class: "manual-decision-status text-xs", role: "status", hidden: true });
+
+    const formEl = el("form", { class: "manual-decision-form" }, [
+      profileSelect,
+      candidateSelect,
+      outcomeSelect,
+      reasonInput,
+      submitBtn,
+    ].filter(Boolean));
+
+    formEl.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const profile = profileSelect.value || profileList[0] || "sampling";
+      const outcome = outcomeSelect.value || "adopt";
+      const reason = String(reasonInput.value || "").trim();
+      const candidatePolicy = candidateSelect ? candidateSelect.value : (candidatePolicies.length === 1 ? candidatePolicies[0] : undefined);
+      if (!reason) {
+        statusEl.hidden = false;
+        statusEl.className = "manual-decision-status text-xs text-alert";
+        statusEl.textContent = "请先填写人工决策原因。";
+        reasonInput.focus?.();
+        return;
+      }
+      withButtonBusy(submitBtn, async () => {
+        statusEl.hidden = false;
+        statusEl.className = "manual-decision-status text-xs text-muted";
+        statusEl.textContent = `正在保存 ${profile} 人工决策…`;
+        const body = { outcome, reason, ...(candidatePolicy ? { candidate_policy: candidatePolicy } : {}) };
+        const putUrl = `/api/v1/comparisons/${encodeURIComponent(comparisonId)}/decisions/${encodeURIComponent(profile)}`;
+        try {
+          let saved;
+          try {
+            saved = await apiJson(putUrl, { method: "PUT", body: JSON.stringify(body) });
+          } catch (err) {
+            if (outcome === "adopt" && /accept|literal|outcome|422/i.test(String(err?.message || ""))) {
+              saved = await apiJson(putUrl, { method: "PUT", body: JSON.stringify({ ...body, outcome: "accept" }) });
+            } else {
+              throw err;
+            }
+          }
+          state.caches.comparison.delete(comparisonId);
+          state.caches.reportView.delete(`comparison:${comparisonId}`);
+          reasonInput.value = "";
+          statusEl.className = "manual-decision-status text-xs text-ok";
+          statusEl.textContent = `已保存 ${profile} 人工决策（${saved?.outcome || outcome}）。`;
+          if (typeof onSaved === "function") await onSaved(saved);
+        } catch (err) {
+          statusEl.className = "manual-decision-status text-xs text-alert";
+          statusEl.textContent = `保存失败：${err.message}`;
+        }
+      });
+    });
+
+    const headerEl = countSelector
+      ? null
+      : el("div", { class: "flex-between flex-wrap" }, [
+          el("strong", { class: "text-sm", text: `人工决策记录 · ${comparisonId}` }),
+          el("span", { class: "pill pill-neutral", text: `${decisions.length} 条` }),
+        ]);
+
+    container.replaceChildren(...[headerEl, listEl, formEl, statusEl].filter(Boolean));
+  }
+
+  async function loadTrendSection(opts = {}) {
     const req = beginAbortableRequest("trend");
     const limit = Number(qs("#trend-limit")?.value || 10);
     const groupBy = qs("#trend-group-by")?.value || "";
     const compSelect = qs("#trend-comparability-group");
-    const compGroup = compSelect?.value || "";
+    const compGroup = opts.forceGroup !== undefined ? opts.forceGroup : (compSelect?.value || "");
     const qsGroup = groupBy ? `&group_by=${encodeURIComponent(groupBy)}` : "";
     const qsComp = compGroup ? `&comparability_group=${encodeURIComponent(compGroup)}` : "";
     const task = state.reportKind === "optimization" ? state.selectedOptimizationId : "";
@@ -3516,6 +3985,32 @@
       throw err;
     }
     if (req.isStale()) return;
+
+    if (
+      !opts.skipAutoAlign &&
+      !state.userPickedTrendGroup &&
+      state.reportKind === "run" &&
+      state.selectedRunId &&
+      Array.isArray(trend.comparability_groups) &&
+      trend.comparability_groups.length
+    ) {
+      const selectedRunObj = state.runs.find((r) => r.run_id === state.selectedRunId) || { run_id: state.selectedRunId };
+      const matchedKey = findComparabilityGroupForRun(trend.comparability_groups, selectedRunObj, trend.items || []);
+      if (matchedKey && matchedKey !== trend.comparability_group) {
+        if (compSelect) {
+          compSelect.replaceChildren(
+            ...trend.comparability_groups.map((g) => {
+              const opt = el("option", { value: g.key, text: `${g.label} (${g.count}次)` });
+              if (g.key === matchedKey) opt.selected = true;
+              return opt;
+            })
+          );
+          compSelect.value = matchedKey;
+        }
+        return loadTrendSection({ skipAutoAlign: true, forceGroup: matchedKey });
+      }
+    }
+
     state.trendData = trend;
     if (compSelect && Array.isArray(trend.comparability_groups)) {
       const currentKey = trend.comparability_group || "";
@@ -3630,6 +4125,41 @@
     setText("#rpt-decision-summary", decision.summary || "--");
     renderReportMetricsPanel(rv);
     renderTrials(qs("#rpt-window-selection"), rv);
+
+    const mdSection = qs("#rpt-manual-decisions-section");
+    const mdBox = qs("#rpt-manual-decisions");
+    if (mdSection && mdBox) {
+      if (kind === "comparison") {
+        mdSection.hidden = false;
+        let compMeta = state.comparisons.find((c) => c.comparison_id === id) || null;
+        let manualSource = rv;
+        if (rv.manual_decisions === undefined) {
+          const fetchedComp = await apiJson(`/api/v1/comparisons/${encodeURIComponent(id)}`, { signal: req.signal }).catch(() => null);
+          if (req.isStale()) return;
+          if (fetchedComp) {
+            compMeta = fetchedComp;
+            manualSource = fetchedComp;
+          }
+        }
+        const manualList = await resolveManualDecisions(manualSource, req.signal);
+        if (req.isStale()) return;
+        const choices = extractComparisonChoices(compMeta || rv);
+        renderManualDecisionsPanel(mdBox, {
+          comparisonId: id,
+          decisions: manualList,
+          profiles: choices.profiles,
+          candidatePolicies: choices.candidatePolicies,
+          countSelector: "#rpt-manual-decisions-count",
+          onSaved: async () => {
+            state.caches.reportView.delete(`comparison:${id}`);
+            await loadSelectedReportView("comparison", id);
+          },
+        });
+      } else {
+        mdSection.hidden = true;
+        mdBox.replaceChildren?.();
+      }
+    }
 
     const openHtml = qs("#rpt-open-html");
     if (openHtml) {
@@ -3869,6 +4399,8 @@
             runSelect.value = rid;
             state.selectedRunId = rid;
             state.trendSelectedRunId = rid;
+            state.userPickedTrendGroup = false;
+            if (qs("#trend-comparability-group")) qs("#trend-comparability-group").value = "";
             drawTrendChart(state.trendData);
             await safeLoadReportView("run", rid);
           }
@@ -3880,6 +4412,8 @@
       if (!runSelect.value) return;
       state.selectedRunId = runSelect.value;
       state.trendSelectedRunId = runSelect.value;
+      state.userPickedTrendGroup = false;
+      if (qs("#trend-comparability-group")) qs("#trend-comparability-group").value = "";
       drawTrendChart(state.trendData);
       await safeLoadReportView("run", runSelect.value);
     });
@@ -3896,9 +4430,12 @@
       await safeLoadReportView("optimization", optSelect.value);
     });
 
-    qs("#trend-comparability-group")?.addEventListener("change", loadTrendSection);
-    qs("#trend-limit")?.addEventListener("change", loadTrendSection);
-    qs("#trend-group-by")?.addEventListener("change", loadTrendSection);
+    qs("#trend-comparability-group")?.addEventListener("change", () => {
+      state.userPickedTrendGroup = true;
+      loadTrendSection({ skipAutoAlign: true });
+    });
+    qs("#trend-limit")?.addEventListener("change", () => loadTrendSection({ skipAutoAlign: state.userPickedTrendGroup }));
+    qs("#trend-group-by")?.addEventListener("change", () => loadTrendSection({ skipAutoAlign: state.userPickedTrendGroup }));
     let resizeRaf = 0;
     window.addEventListener("resize", () => {
       if (resizeRaf) window.cancelAnimationFrame(resizeRaf);
@@ -4077,6 +4614,22 @@
         }
       }
       setText("#comparison-detail", JSON.stringify(d.summary || d, null, 2));
+      const mdBox = qs("#runs-manual-decisions");
+      if (mdBox) {
+        const manualList = await resolveManualDecisions(d, req.signal);
+        if (req.isStale()) return;
+        const choices = extractComparisonChoices(d);
+        renderManualDecisionsPanel(mdBox, {
+          comparisonId,
+          decisions: manualList,
+          profiles: choices.profiles,
+          candidatePolicies: choices.candidatePolicies,
+          onSaved: async () => {
+            state.caches.comparison.delete(comparisonId);
+            await selectComparisonArchive(comparisonId);
+          },
+        });
+      }
     }
 
     async function loadAll(forceRefresh = false) {
@@ -4148,6 +4701,31 @@
 
   // ---------- Experiments Workbench Page ----------
 
+  function applyEnvironmentCapabilities(env) {
+    const unavailable = env?.c_compiler_available === false;
+    state.cCompilerAvailable = !unavailable;
+    const cb = qs("#batch-invariant");
+    const hint = qs("#batch-invariant-hint");
+    if (!cb) return;
+    if (unavailable) {
+      cb.checked = false;
+      cb.disabled = true;
+      cb.title = "未检测到 C 编译器（gcc/cc），无法启用 batch_invariant";
+      if (hint) {
+        hint.textContent = "未检测到 C 编译器（gcc/cc），无法启用 batch_invariant";
+        hint.classList?.add("text-alert");
+        hint.hidden = false;
+      }
+    } else {
+      cb.title = "";
+      if (hint) {
+        hint.textContent = "";
+        hint.classList?.remove("text-alert");
+        hint.hidden = true;
+      }
+    }
+  }
+
   function collectRunFormConfig() {
     const optNum = (sel) => toFiniteNum(qs(sel)?.value);
     const numOr = (sel, fb) => toFiniteNum(qs(sel)?.value) ?? fb;
@@ -4180,7 +4758,9 @@
       warmup: numOr("#warmup", 1),
       sample_interval_ms: numOr("#sample-interval-ms", 1000),
       seed: numOr("#seed", 0),
-      batch_invariant: qs("#batch-invariant")?.checked ?? false,
+      batch_invariant: (qs("#batch-invariant")?.disabled || state.cCompilerAvailable === false)
+        ? false
+        : (qs("#batch-invariant")?.checked ?? false),
       ...(!qs("#thinking-row")?.hidden && qs("#disable-thinking")?.checked ? {disable_thinking:true} : {}),
       slo_ttft_ms: optNum("#slo-ttft-ms"),
       slo_e2e_ms: optNum("#slo-e2e-ms"),
@@ -4219,10 +4799,20 @@
       search.policies = selected.length ? selected :
         Array.from(qs("#policy")?.options || [], option => option.value).filter(name => name.startsWith("cpu_"));
     }
-    const budgets = splitCsv(qs("#opt-budgets")?.value || "72,96")
+    const parsedBudgets = splitCsv(qs("#opt-budgets")?.value || "72,96")
       .map((s) => Number(s))
       .filter((n) => Number.isFinite(n) && n >= 1);
-    const quickExplore = Boolean(qs("#opt-exploration")?.checked) && mode !== "live_multi" && mode !== "adaptive_lru";
+    let budgets;
+    if (mode === "live_multi") {
+      const currentCpu = toFiniteNum(qs("#cpu-kv-blocks")?.value);
+      const locked = currentCpu !== null && currentCpu >= 1
+        ? Math.round(currentCpu)
+        : (parsedBudgets[0] || 72);
+      budgets = [locked];
+    } else {
+      budgets = parsedBudgets.length ? parsedBudgets : [72, 96];
+    }
+    const quickExplore = Boolean(qs("#opt-exploration")?.checked);
     const integer = (id, fallback, min, max) => {
       const raw = qs(id)?.value;
       if (raw == null || raw.trim() === "") return fallback;
@@ -4260,7 +4850,7 @@
       const maxRounds = Math.max(1, toFiniteNum(qs("#opt-max-rounds")?.value) ?? 3);
       const threshold = toFiniteNum(qs("#opt-threshold")?.value) ?? 5;
       const optStrat = qs("#opt-strategy")?.value || "adaptive_multi";
-      const quickExplore = Boolean(qs("#opt-exploration")?.checked) && optStrat !== "live_multi" && optStrat !== "adaptive_lru";
+      const quickExplore = Boolean(qs("#opt-exploration")?.checked);
       const liveHint = qs("#opt-live")?.checked === false ? "冷启动独立进程。" : "常驻复用（模型仅加载一次，运行时切换策略并隔离缓存）。";
       const decModeHint = qs("#opt-decision-mode")?.value === "conservative" ? "保守运行模式。" : "主动探索模式。";
       const replayHint = qs("#opt-offline-replay")?.checked === false ? "" : "已启用离线轨迹回放预筛。";
@@ -4293,7 +4883,11 @@
     const batchPill = qs("#batch-mode-pill");
     const optRow = qs("#opt-options-row");
     const startBtn = qs("#start-button");
-    setText("#batch-launch-btn", mode === "long_auto_loop" ? "立即启动闭环" : "立即启动批次对照");
+    const batchLaunchBtn = qs("#batch-launch-btn");
+    if (batchLaunchBtn) {
+      batchLaunchBtn.textContent = mode === "long_auto_loop" ? "立即启动闭环" : "立即启动批次对照";
+      batchLaunchBtn.hidden = mode === "single";
+    }
     if (startBtn) {
       startBtn.textContent =
         mode === "long_auto_loop"
@@ -4429,7 +5023,9 @@
     setVal("#warmup", rc.warmup);
     setVal("#sample-interval-ms", rc.sample_interval_ms);
     setVal("#seed", rc.seed);
-    if (qs("#batch-invariant")) qs("#batch-invariant").checked = rc.batch_invariant === true;
+    if (qs("#batch-invariant")) {
+      qs("#batch-invariant").checked = state.cCompilerAvailable === false ? false : rc.batch_invariant === true;
+    }
     if (qs("#disable-thinking")) qs("#disable-thinking").checked = rc.disable_thinking === true;
     setVal("#slo-ttft-ms", rc.slo_ttft_ms);
     setVal("#slo-e2e-ms", rc.slo_e2e_ms);
@@ -4521,7 +5117,7 @@
   }
 
   async function initExperimentsPage() {
-    let activeRunId = null;
+    let activeTask = null;
     let ebpf = {};
 
     const syncProbes = () => {
@@ -4623,7 +5219,12 @@
     if (qs("#gpu-candidates") && gpuStrategies.length) {
       qs("#gpu-candidates").value = gpuStrategies.map((entry) => entry.id).join(",");
     }
-    qs("#policy")?.addEventListener("change", () => syncCpuBlocksState(true));
+    qs("#policy")?.addEventListener("change", () => {
+      syncCpuBlocksState(true);
+      syncGpuSearch();
+    });
+    qs("#cpu-kv-blocks")?.addEventListener("input", () => syncGpuSearch());
+    qs("#cpu-kv-blocks")?.addEventListener("change", () => syncGpuSearch());
 
     if (modelInput && !(env.models || []).length && env.model_root_hint) {
       modelInput.placeholder = env.model_root_hint;
@@ -4659,7 +5260,9 @@
     }
 
     state.preset = preset;
+    applyEnvironmentCapabilities(env);
     applyPresetToForm({ mode: "single", ...preset });
+    applyEnvironmentCapabilities(env);
     syncCpuBlocksState(false);
     // Retain the current vLLM form while trying a GGUF model, including unsaved edits.
     const ggufDefaults = {
@@ -4686,10 +5289,17 @@
         qs('#mode-switcher [data-mode="single"]').click();
       } else if (!gguf && previousForm) {
         for (const [id, value] of previousForm.fields) qs(id).value = value;
-        qs("#batch-invariant").checked = previousForm.invariant;
+        qs("#batch-invariant").checked = state.cCompilerAvailable === false ? false : previousForm.invariant;
       }
       for (const node of qsa('#mode-switcher [data-mode]:not([data-mode="single"]), #policy, #gpu-policy, #gpu-kv-blocks, #batch-invariant, #max-num-seqs, #preset-gpu-pressure-btn, #evaluate-advice-btn')) {
         node.disabled = gguf;
+      }
+      if (state.cCompilerAvailable === false) {
+        const bi = qs("#batch-invariant");
+        if (bi) {
+          bi.checked = false;
+          bi.disabled = true;
+        }
       }
       if (!gguf && previousForm) {
         qs('#mode-switcher [data-mode="' + previousForm.mode + '"]').click();
@@ -4748,7 +5358,15 @@
       const help = qs("#opt-budgets-help");
       if (help) {
         help.hidden = !disabled;
-        help.textContent = mode === "live_multi" ? "当前策略固定现有 CPU 块数，不使用候选预算" : "策略为“只比较 GPU 算法”时不使用";
+        if (mode === "live_multi") {
+          const curCpu = toFiniteNum(qs("#cpu-kv-blocks")?.value);
+          const lockedVal = curCpu !== null && curCpu >= 1
+            ? Math.round(curCpu)
+            : (splitCsv(budgetsEl.value).map(Number).find((n) => Number.isFinite(n) && n >= 1) || 72);
+          help.textContent = `已锁定当前 CPU 块数 [${lockedVal}]，热切换仅比较同容量 CPU 算法，不触发冷重启`;
+        } else {
+          help.textContent = "策略为“只比较 GPU 算法”时不使用";
+        }
       }
     };
     syncGpuSearch();
@@ -4756,16 +5374,13 @@
     const syncQuickExploreDefault = () => {
       const expEl = qs("#opt-exploration");
       const repEl = qs("#opt-repetitions");
-      const optStrat = qs("#opt-strategy")?.value || "adaptive_multi";
       const row = qs("#opt-quick-explore-row");
-      const allowed = optStrat !== "live_multi" && optStrat !== "adaptive_lru";
-      if (row) row.hidden = !allowed;
-      if (!allowed && expEl) expEl.checked = false;
+      if (row) row.hidden = false;
       const reqVal = Number(qs("#requests")?.value || 0);
-      if (allowed && expEl && reqVal > 0 && !expEl.dataset.userToggled) {
+      if (expEl && reqVal > 0 && !expEl.dataset.userToggled) {
         expEl.checked = reqVal < 100;
       }
-      const exp = Boolean(expEl?.checked) && allowed;
+      const exp = Boolean(expEl?.checked);
       if (repEl) {
         repEl.min = exp ? "1" : "3";
         if (exp) repEl.value = "1";
@@ -4820,6 +5435,7 @@
       const currentModel = qs("#model-path")?.value?.trim() || "";
       const currentMode = qs("#mode-switcher .seg-btn.active")?.dataset?.mode || "single";
       const isQwen3 = /qwen3(?:[-_.\/]|$)/i.test(currentModel);
+      const presetReqs = currentMode === "long_auto_loop" ? 100 : 48;
       applyPresetToForm({
         mode: currentMode,
         run_config: {
@@ -4830,7 +5446,7 @@
           trace_profile: "sampling",
           gpu_kv_blocks: 33,
           cpu_kv_blocks: 0,
-          requests: currentMode === "long_auto_loop" ? 100 : 48,
+          requests: presetReqs,
           concurrency: 1,
           max_tokens: 64,
           max_model_len: 512,
@@ -4844,7 +5460,7 @@
       });
       syncCpuBlocksState(false);
       syncProbes();
-      showToast("#exp-toast", "已加载 GPU 淘汰压力预设（33 GPU块 · 512上下文 · kv-hotspot-revisit · sampling）");
+      showToast("#exp-toast", `已加载 GPU 淘汰压力预设（33 GPU块 · 512上下文 · ${presetReqs} 请求 · kv-hotspot-revisit · sampling）`);
     });
 
     qs("#preset-ebpf-smoke-btn")?.addEventListener("click", () => {
@@ -4914,34 +5530,59 @@
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
         stopTrackTimer();
-      } else if (activeRunId) {
-        trackRun(activeRunId);
+      } else if (activeTask) {
+        trackTask(activeTask);
       }
     });
 
-    async function trackRun(id) {
-      if (id !== activeRunId || document.hidden) return;
+    async function trackTask(task) {
+      if (!task || !activeTask || task.kind !== activeTask.kind || task.id !== activeTask.id || document.hidden) return;
       stopTrackTimer();
       const req = beginAbortableRequest("expTrack");
       try {
-        const { manifest } = await apiJson("/api/v1/runs/" + encodeURIComponent(id), { signal: req.signal });
-        if (id !== activeRunId || req.isStale()) return;
+        const endpoint = task.kind === "comparison"
+          ? "/api/v1/comparisons/" + encodeURIComponent(task.id)
+          : task.kind === "optimization"
+          ? "/api/v1/optimizations/" + encodeURIComponent(task.id)
+          : "/api/v1/runs/" + encodeURIComponent(task.id);
+        const payload = await apiJson(endpoint, { signal: req.signal });
+        if (!activeTask || task.kind !== activeTask.kind || task.id !== activeTask.id || req.isStale()) return;
         trackErrors = 0;
-        if (manifest.status !== "running") {
-          activeRunId = null;
-          qs("#stop-button").disabled = true;
-          const message = manifest.status === "completed" ? "单次实验已完成" :
-            manifest.status === "interrupted" ? "实验已停止" : "实验失败 · " + (manifest.error || "请查看运行记录");
-          qs("#status-line").replaceChildren(message + " · ",
-            el("a", { href: "/report?run_id=" + encodeURIComponent(id), text: "查看实验报告" }));
+        const manifest = payload.manifest || payload;
+        const st = String(manifest.status || "").toLowerCase();
+        if (st !== "running") {
+          activeTask = null;
+          const stopBtn = qs("#stop-button");
+          if (stopBtn) {
+            stopBtn.disabled = true;
+            stopBtn.textContent = "停止当前实验";
+          }
+          const kindName = task.kind === "comparison" ? "固定对照批次" : task.kind === "optimization" ? "闭环优化任务" : "单次实验";
+          const reportParam = task.kind === "comparison" ? "comparison_id" : task.kind === "optimization" ? "optimization_id" : "run_id";
+          const message = st === "completed"
+            ? `${kindName}已完成`
+            : st === "interrupted" || st === "cancelled"
+            ? `${kindName}已停止`
+            : `${kindName}失败 · ${manifest.error || "请查看运行记录"}`;
+          qs("#status-line")?.replaceChildren(message + " · ",
+            el("a", { href: `/report?${reportParam}=${encodeURIComponent(task.id)}`, text: "查看实验报告" }));
           return;
         }
-        const done = manifest.recorded_requests || 0;
-        const progress =
-          manifest.phase === "measuring"
-            ? `${runPhaseLabel("measuring")} ${done}/${manifest.config.requests}`
-            : runPhaseLabel(manifest.phase, "正在准备模型和负载");
-        setText("#status-line", progress + " · " + id);
+        if (task.kind === "comparison") {
+          const members = Array.isArray(manifest.members) ? manifest.members : [];
+          const done = members.filter((m) => m?.status === "completed").length;
+          setText("#status-line", `对照批次运行中 (${done}/${members.length || "--"}) · ${task.id}`);
+        } else if (task.kind === "optimization") {
+          const rCount = Array.isArray(manifest.rounds) ? manifest.rounds.length : (manifest.rounds || 0);
+          setText("#status-line", `闭环优化运行中 (第 ${Math.max(1, rCount)} 轮) · ${task.id}`);
+        } else {
+          const done = manifest.recorded_requests || 0;
+          const progress =
+            manifest.phase === "measuring"
+              ? `${runPhaseLabel("measuring")} ${done}/${manifest.config?.requests ?? "--"}`
+              : runPhaseLabel(manifest.phase, "正在准备模型和负载");
+          setText("#status-line", progress + " · " + task.id);
+        }
       } catch (err) {
         if (isAbortError(err) || req.isStale() || document.hidden) return;
         trackErrors += 1;
@@ -4951,8 +5592,8 @@
         }
         setText("#status-line", "暂时无法获取进度，正在重试…");
       }
-      if (!document.hidden && id === activeRunId) {
-        trackTimer = window.setTimeout(() => trackRun(id), 2000);
+      if (!document.hidden && activeTask && task.kind === activeTask.kind && task.id === activeTask.id) {
+        trackTimer = window.setTimeout(() => trackTask(task), 2000);
       }
     }
 
@@ -4965,6 +5606,14 @@
             method: "POST",
             body: JSON.stringify({ config: base_config, options: collectOptimizationOptions() }),
           });
+          activeTask = { kind: "optimization", id: task.optimization_id };
+          const stopBtn = qs("#stop-button");
+          if (stopBtn) {
+            stopBtn.disabled = false;
+            stopBtn.textContent = "停止当前闭环";
+          }
+          trackTask(activeTask);
+          setText("#status-line", `正在运行闭环任务 ${task.optimization_id}…`);
           setText("#batch-result", `已启动闭环任务 ${task.optimization_id}，可在实时监测主页查看或暂停。`);
           showToast("#exp-toast", `长时间自动优化已启动：${task.optimization_id}`);
           return;
@@ -4974,6 +5623,14 @@
           method: "POST",
           body: JSON.stringify({ base_config, ...batch }),
         });
+        activeTask = { kind: "comparison", id: comp.comparison_id };
+        const stopBtn = qs("#stop-button");
+        if (stopBtn) {
+          stopBtn.disabled = false;
+          stopBtn.textContent = "停止当前对照";
+        }
+        trackTask(activeTask);
+        setText("#status-line", `正在运行对照批次 ${comp.comparison_id}…`);
         setText("#batch-result", `已创建对照批次 ${comp.comparison_id}（状态：${comp.status || "running"}）`);
         showToast("#exp-toast", `批次对照已启动：${comp.comparison_id}`);
       } catch (err) {
@@ -4992,11 +5649,15 @@
         try {
           const runCfg = collectRunFormConfig();
           const run = await apiJson("/api/v1/runs", { method: "POST", body: JSON.stringify(runCfg) });
-          activeRunId = run.run_id;
-          trackRun(activeRunId);
-          qs("#stop-button").disabled = false;
-          setText("#status-line", `正在运行 ${activeRunId}…`);
-          showToast("#exp-toast", `单次实验已启动：${activeRunId}`);
+          activeTask = { kind: "run", id: run.run_id };
+          trackTask(activeTask);
+          const stopBtn = qs("#stop-button");
+          if (stopBtn) {
+            stopBtn.disabled = false;
+            stopBtn.textContent = "停止当前实验";
+          }
+          setText("#status-line", `正在运行 ${run.run_id}…`);
+          showToast("#exp-toast", `单次实验已启动：${run.run_id}`);
         } catch (err) {
           showToast("#exp-toast", `启动实验失败：${err.message}`);
         }
@@ -5004,18 +5665,24 @@
     });
 
     qs("#stop-button")?.addEventListener("click", (ev) => {
-      if (!activeRunId) return;
+      if (!activeTask) return;
       const btn = ev.currentTarget;
+      const stopping = activeTask;
       withButtonBusy(btn, async () => {
         try {
-          await apiJson(`/api/v1/runs/${encodeURIComponent(activeRunId)}/stop`, { method: "POST" });
-          setText("#status-line", `已发送停止请求：${activeRunId}`);
-          showToast("#exp-toast", `已请求停止 ${activeRunId}`);
+          const stopUrl = stopping.kind === "comparison"
+            ? `/api/v1/comparisons/${encodeURIComponent(stopping.id)}/stop`
+            : stopping.kind === "optimization"
+            ? `/api/v1/optimizations/${encodeURIComponent(stopping.id)}/cancel`
+            : `/api/v1/runs/${encodeURIComponent(stopping.id)}/stop`;
+          await apiJson(stopUrl, { method: "POST" });
+          setText("#status-line", `已发送停止请求：${stopping.id}`);
+          showToast("#exp-toast", `已请求停止 ${stopping.id}`);
         } catch (err) {
           showToast("#exp-toast", `停止失败：${err.message}`);
         }
       }).finally(() => {
-        if (btn) btn.disabled = !activeRunId;
+        if (btn) btn.disabled = !activeTask;
       });
     });
 

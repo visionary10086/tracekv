@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TraceKV — 趋势曲线与报告</title>
-  <link rel="stylesheet" href="/static/style.css?v=16">
+  <link rel="stylesheet" href="/static/style.css?v=17">
 </head>
 <body data-page="report">
   <div class="app-shell">
@@ -185,6 +185,18 @@
         <div id="rpt-comparison-summary" class="glass-inset mt-3 text-xs" hidden></div>
       </section>
 
+      <!-- 固定对照人工决策记录（仅对照批次视图显示） -->
+      <section id="rpt-manual-decisions-section" class="glass-card is-compact" hidden aria-label="人工决策记录">
+        <div class="section-head">
+          <div>
+            <h2>人工决策记录</h2>
+            <span class="section-sub">按 Trace 规格查看或录入固定对照批次的人工评审结论</span>
+          </div>
+          <span id="rpt-manual-decisions-count" class="pill pill-neutral">0 条</span>
+        </div>
+        <div id="rpt-manual-decisions" class="manual-decision-panel"></div>
+      </section>
+
       <!-- 问题高亮与单次量化对比图 -->
       <section class="grid-2">
         <article id="report-issues-section" class="glass-card">
@@ -328,6 +340,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=30"></script>
+  <script src="/static/app.js?v=31"></script>
 </body>
 </html>

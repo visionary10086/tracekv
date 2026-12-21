@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TraceKV — 实验工作台与主页预设</title>
-  <link rel="stylesheet" href="/static/style.css?v=16">
+  <link rel="stylesheet" href="/static/style.css?v=17">
 </head>
 <body data-page="experiments">
   <div class="app-shell">
@@ -194,6 +194,7 @@
                 <div class="field-group field-check span-2">
                   <input type="checkbox" id="batch-invariant">
                   <label for="batch-invariant">确定性推理（需要 Linux C 工具链）</label>
+                  <span id="batch-invariant-hint" class="field-help" role="status" hidden></span>
                 </div>
                 <div class="field-group field-check span-2" id="thinking-row" hidden>
                   <input type="checkbox" id="disable-thinking">
@@ -244,7 +245,7 @@
             <span class="section-sub">一键加载标准压力参数并核查受管 eBPF 状态</span>
           </div>
           <div class="env-btn-group">
-            <button id="preset-gpu-pressure-btn" class="btn btn-block" type="button" title="复现 configs/gpu-optimization.json：33 GPU块 · 512上下文 · 100请求 · 稳定触发GPU淘汰">一键 GPU 淘汰压力预设</button>
+            <button id="preset-gpu-pressure-btn" class="btn btn-block" type="button" title="复现 configs/gpu-optimization.json：33 GPU块 · 512上下文 · 单次/对照 48 请求、自动优化 100 请求 · 稳定触发GPU淘汰">一键 GPU 淘汰压力预设</button>
             <button id="preset-ebpf-smoke-btn" class="btn btn-block" type="button" title="10请求 · smoke.jsonl · ebpf/light">最小 eBPF 冒烟预设</button>
           </div>
           <div class="env-divider">
@@ -432,6 +433,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js?v=30"></script>
+  <script src="/static/app.js?v=31"></script>
 </body>
 </html>

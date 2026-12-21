@@ -458,6 +458,30 @@ def score_pair(pair):
                 score=(ttft + end + capacity) / 3)
 
 
+def _same_capacity_gpu_cache_gain(base, candidate):
+    """Return (prefix_hit_gain_pct, eviction_reduction) for same-capacity GPU policy pairs."""
+    b_cfg = base.get("config") or {}
+    c_cfg = candidate.get("config") or {}
+    if (b_cfg.get("gpu_policy", "gpu_lru") == c_cfg.get("gpu_policy", "gpu_lru")
+            or b_cfg.get("policy") != c_cfg.get("policy")):
+        return None, None
+    if (b_cfg.get("gpu_kv_blocks") is not None and c_cfg.get("gpu_kv_blocks") is not None
+            and b_cfg.get("gpu_kv_blocks") != c_cfg.get("gpu_kv_blocks")):
+        return None, None
+    b_cache = base.get("gpu_cache")
+    c_cache = candidate.get("gpu_cache")
+    if not isinstance(b_cache, dict) or not isinstance(c_cache, dict):
+        return None, None
+    base_hits = b_cache.get("prefix_block_hits")
+    cand_hits = c_cache.get("prefix_block_hits")
+    base_evict = b_cache.get("evicted_blocks")
+    cand_evict = c_cache.get("evicted_blocks")
+    if not (_finite_positive(base_hits) and _finite_number(cand_hits)
+            and _finite_number(base_evict) and _finite_number(cand_evict)):
+        return None, None
+    return (cand_hits - base_hits) / base_hits * 100.0, base_evict - cand_evict
+
+
 def evaluate_pairs(pairs, threshold, *, balanced=False, allow_dirty_worktree=False):
     gains = []
     if not pairs:
@@ -509,14 +533,32 @@ def evaluate_pairs(pairs, threshold, *, balanced=False, allow_dirty_worktree=Fal
     if balanced:
         if any(p.get("phase_missing") for p in pairs):
             return "inconclusive", "phase_evidence_missing", gains
-        scores = [score_pair(p)["score"] for p in pairs]
+        components = [score_pair(p) for p in pairs]
+        scores = [c["score"] for c in components]
         if not all(math.isfinite(v) for v in scores):
             return "inconclusive", "performance_evidence_missing", gains
-        if median(scores) <= threshold + 1e-9:
+        eps = 1e-9
+        majority_positive = sum(s > eps for s in scores) * 3 >= len(scores) * 2
+        if median(scores) > threshold + eps and majority_positive:
+            return "accept", "composite_passed", gains
+        cache_gains = [_same_capacity_gpu_cache_gain(p["baseline"], p["candidate"]) for p in pairs]
+        all_cache_gain = all(
+            h is not None and ev is not None and h >= 20.0 - eps and ev > 0
+            for h, ev in cache_gains
+        )
+        ttft_comp_gains = [c["ttft"] for c in components]
+        throughput_comp_gains = [c["throughput"] for c in components]
+        if (all_cache_gain
+                and median(scores) > eps
+                and majority_positive
+                and (median(ttft_comp_gains) >= 1.5 - eps or median(throughput_comp_gains) >= 1.5 - eps)
+                and min(scores) >= -3.0 - eps
+                and min(ttft_comp_gains) >= -3.0 - eps
+                and min(gains) >= -3.0 - eps):
+            return "accept", "composite_passed_with_cache_hit_gain", gains
+        if median(scores) <= threshold + eps:
             return "rollback", "composite_below_threshold", gains
-        if sum(s > 1e-9 for s in scores) * 3 < len(scores) * 2:
-            return "rollback", "composite_unstable", gains
-        return "accept", "composite_passed", gains
+        return "rollback", "composite_unstable", gains
     if min(gains) <= threshold:
         return "rollback", "paired_ttft_gain_below_threshold", gains
     return "accept", "paired_ttft_gain_above_threshold", gains
@@ -706,6 +748,16 @@ def evaluate_quick_pair(pairs, threshold=5.0):
         if req_gain is not None:
             req_s_gains.append(req_gain)
         passed = _balanced_pair_passes(effective_ttft_gain, tok_gain, threshold) and ttft_gain >= -threshold - 1e-9
+        hit_gain_pct, eviction_reduction = _same_capacity_gpu_cache_gain(base, candidate)
+        eps = 1e-9
+        cache_hit_pass = (
+            hit_gain_pct is not None
+            and eviction_reduction is not None
+            and hit_gain_pct >= 20.0 - eps
+            and eviction_reduction > 0
+            and max(effective_ttft_gain, tok_gain) >= 1.5 - eps
+            and min(effective_ttft_gain, ttft_gain, tok_gain) >= -3.0 - eps
+        )
         pair_details.append({
             "repeat": pair.get("repeat"),
             "baseline_ttft_p95_ms": ttft_a,
@@ -719,7 +771,10 @@ def evaluate_quick_pair(pairs, threshold=5.0):
             "baseline_req_s": req_a,
             "candidate_req_s": req_b,
             "req_s_gain_pct": req_gain,
+            "prefix_hit_gain_pct": round(hit_gain_pct, 4) if hit_gain_pct is not None else None,
+            "eviction_reduction": eviction_reduction,
             "balanced_pass": passed,
+            "cache_hit_pass": cache_hit_pass,
         })
     details = {
         "ttft_p95_gain_pct": gains,
@@ -729,6 +784,8 @@ def evaluate_quick_pair(pairs, threshold=5.0):
     }
     if all(p["balanced_pass"] for p in pair_details):
         return "provisional_accept", "exploration_balanced_gain", details
+    if all(p["cache_hit_pass"] for p in pair_details):
+        return "provisional_accept", "exploration_cache_hit_gain", details
     return "rollback", "exploration_gain_below_threshold", details
 
 
