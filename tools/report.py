@@ -10,6 +10,7 @@ from urllib.parse import quote
 
 from policy.monitoring import report_lines
 from policy.acceptance import GUARD_REASONS
+from policy.optimization import nondeterministic_drift_acceptable
 from app.decisions import (
     _build_optimization_timing_summary,
     _classify_baseline_retention,
@@ -205,12 +206,10 @@ def _format_pair_output_match(pair, base, candidate):
     if same_digest:
         return "是"
     if not _pair_strict_output(base, candidate):
-        if _is_finite_number(cons) and cons >= 0.95:
+        if nondeterministic_drift_acceptable(cons, sim):
             if _is_finite_number(sim):
                 return f"是 (相似度 {sim * 100:.1f}%)"
             return "是"
-        if _is_finite_number(cons) and cons >= 0.80 and _is_finite_number(sim) and sim >= 0.92:
-            return f"是 (相似度 {sim * 100:.1f}%)"
     if base.get("output_digest") and candidate.get("output_digest"):
         return "否"
     if _is_finite_number(cons) or _is_finite_number(sim):

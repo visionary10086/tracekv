@@ -762,7 +762,7 @@ test("BUG-B-01: WP-9 pair output consistency and exploration balanced criteria r
   assert.equal(accepted.acceptable, true);
   assert.match(accepted.label, /通过（一致率 87\.5% · 相似度 98\.1%）/);
 
-  // Non-batch_invariant WP-9 rate fallback passes when >= 0.80 consistency & >= 0.92 similarity
+  // Free-text fallback: >=80% exact, or >=65% exact and >=77% similarity
   const wp9Pass = evaluatePairOutputConsistency({
     baseline: { output_digest: "aaa", config: { batch_invariant: false } },
     candidate: { output_digest: "bbb", config: { batch_invariant: false } },
@@ -770,6 +770,12 @@ test("BUG-B-01: WP-9 pair output consistency and exploration balanced criteria r
     output_similarity_rate: 0.981,
   });
   assert.equal(wp9Pass.acceptable, true);
+  for (const [rate, sim, expected] of [[0.80, 0.10, true], [0.799, 0.76, false], [0.65, 0.77, true], [0.65, 0.769, false], [0.649, 1, false]]) {
+    assert.equal(evaluatePairOutputConsistency({
+      baseline: { output_digest: 'a' }, candidate: { output_digest: 'b' },
+      output_consistency_rate: rate, output_similarity_rate: sim,
+    }).acceptable, expected);
+  }
 
   // Strict batch_invariant still rejects mismatched digests
   const strictFail = evaluatePairOutputConsistency({

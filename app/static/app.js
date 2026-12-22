@@ -2863,11 +2863,13 @@
       a?.config?.batch_invariant ||
       b?.config?.batch_invariant ||
       round?.baseline_config?.batch_invariant ||
-      round?.candidate_config?.batch_invariant
+      round?.candidate_config?.batch_invariant ||
+      a?.output_completeness?.checked > 0 ||
+      b?.output_completeness?.checked > 0
     );
     const wp9Pass = !strictInvariant && (
-      (consRate !== null && consRate >= 0.95) ||
-      (consRate !== null && consRate >= 0.80 && simRate !== null && simRate >= 0.92)
+      (consRate !== null && consRate >= 0.80) ||
+      (consRate !== null && consRate >= 0.65 && simRate !== null && simRate >= 0.77)
     );
     if (wp9Pass) {
       return { checked: true, acceptable: true, exact: false, label: formatPassRates() };

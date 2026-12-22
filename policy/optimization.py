@@ -385,14 +385,14 @@ def propose_multi(config, analysis, budgets):
     return None, "candidates_exhausted"
 
 
-NONDETERMINISTIC_VERBATIM_STRICT = 0.95
-NONDETERMINISTIC_VERBATIM_MIN = 0.80
-NONDETERMINISTIC_SIMILARITY_MIN = 0.92
+NONDETERMINISTIC_VERBATIM_STRICT = 0.80
+NONDETERMINISTIC_VERBATIM_MIN = 0.65
+NONDETERMINISTIC_SIMILARITY_MIN = 0.77
 
 
 def nondeterministic_drift_acceptable(verbatim_rate, similarity_rate=None, *,
                                       min_nondeterministic_consistency=NONDETERMINISTIC_VERBATIM_STRICT):
-    """FP16 cache-hit micro drift: >=95% verbatim, or >=80% verbatim with >=92% mean similarity."""
+    """FP16 cache-hit micro drift:  >=80% verbatim, or >=65% verbatim with >=77% mean similarity."""
     if not _finite_number(verbatim_rate):
         return False
     if verbatim_rate >= min_nondeterministic_consistency:

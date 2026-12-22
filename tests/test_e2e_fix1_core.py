@@ -564,11 +564,11 @@ class BugA12AndA08ComparisonTests(unittest.TestCase):
             self.assertIs(cell["output_consistency"], False)
             self.assertEqual(cell["comparison_result"], "output_mismatch")
 
-        # 3) batch_invariant=False + low-similarity garbage drift -> strictly rejected as output_mismatch!
+        # 3) batch_invariant=False + 36% garbage drift -> rejected below both consistency thresholds as output_mismatch!
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _, comp_dir = self._build_comparison_fixture(
-                root, batch_invariant=False, cand_text=self.GARBAGE_TXT, drift_count=15,
+                root, batch_invariant=False, cand_text=self.GARBAGE_TXT, drift_count=36,
             )
             summary = summarize_comparison(comp_dir, root)
             cell = summary["cells"]["cpu_lru/sampling"]

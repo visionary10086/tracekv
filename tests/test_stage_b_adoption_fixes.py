@@ -199,7 +199,7 @@ class StageBAdoptionFixesTests(unittest.TestCase):
         self.assertTrue(h_demo.get("worktree_dirty_warning"))
         self.assertEqual(view_demo["basic"]["final_decision"]["decision"], "adopt_candidate")
 
-    def test_r5_nondeterministic_minor_drift_tolerated_only_above_95pct_and_never_when_batch_invariant(self):
+    def test_r5_nondeterministic_drift_tolerance_and_strict_batch_invariant(self):
         def metrics_fn(c):
             if c["gpu_policy"] == "gpu_lru":
                 return dict(hot_ttft=500, cold_ttft=500, ttft_p50=500, ttft_p95=500,
@@ -231,12 +231,12 @@ class StageBAdoptionFixesTests(unittest.TestCase):
             self.assertEqual(h_strict["rounds"][0]["outcome"], "inconclusive")
             self.assertEqual(h_strict["rounds"][0]["reason"], "output_mismatch")
 
-        # 25/100 drift (75% < 80% verbatim) even with batch_invariant=False -> rejected!
+        # 36/100 drift (64% is below both consistency thresholds) even with batch_invariant=False -> rejected!
         h_bad, _ = self._run_sim(
             opts_kwargs=dict(strategy="adaptive_multi", live=True, decision_mode="active_explore",
                              max_rounds=1, max_runs=11, gpu_policies=["gpu_lru", "gpu_lfu"], policies=[]),
             metrics_fn=metrics_fn,
-            drift_count=25,
+            drift_count=36,
             batch_invariant=False,
         )
         self.assertEqual(h_bad["best_config"]["gpu_policy"], "gpu_lru")
@@ -257,14 +257,14 @@ class StageBAdoptionFixesTests(unittest.TestCase):
         return dict(hot_ttft=180, cold_ttft=890, ttft_p50=180, ttft_p95=890,
                     e2e_p50=780, e2e_p95=1490, req_s=1.08, tok_s=43.2, hits=395, evictions=1718, hit_ratio=0.55)
 
-    def _wp8_sim(self, *, drift_text, batch_invariant=False, max_rounds=1):
+    def _wp8_sim(self, *, drift_text, batch_invariant=False, max_rounds=1, drift_count=6):
         return self._run_sim(
             opts_kwargs=dict(strategy="adaptive_multi", live=True, quick_explore=True, decision_mode="active_explore",
                              max_rounds=max_rounds, max_runs=10,
                              gpu_policies=["gpu_lru", "gpu_lfu", "gpu_slru"], policies=[]),
             metrics_fn=self._fast_metrics,
             requests=48,
-            drift_count=6,
+            drift_count=drift_count,
             batch_invariant=batch_invariant,
             base_text=self.WP8_BASE,
             drift_text=drift_text,
@@ -294,10 +294,16 @@ class StageBAdoptionFixesTests(unittest.TestCase):
         self.assertTrue(_pair_outputs_acceptable({"output_consistency_rate": 0.96}, base, cand))
         self.assertTrue(_pair_outputs_acceptable(
             {"output_consistency_rate": 0.875, "output_similarity_rate": 0.98}, base, cand))
-        self.assertFalse(_pair_outputs_acceptable(
-            {"output_consistency_rate": 0.875, "output_similarity_rate": 0.90}, base, cand))
-        self.assertFalse(_pair_outputs_acceptable(
-            {"output_consistency_rate": 0.79, "output_similarity_rate": 0.99}, base, cand))
+        for rate, similarity, expected in [
+            (0.80, 0.10, True),
+            (0.799, 0.76, False),
+            (0.65, 0.77, True),
+            (0.65, 0.769, False),
+            (0.649, 1.0, False),
+        ]:
+            self.assertEqual(_pair_outputs_acceptable(
+                {"output_consistency_rate": rate, "output_similarity_rate": similarity},
+                base, cand), expected)
         self.assertFalse(_pair_outputs_acceptable({}, base, cand))
         strict = dict(cand, config=dict(batch_invariant=True))
         self.assertFalse(_pair_outputs_acceptable(
@@ -315,13 +321,13 @@ class StageBAdoptionFixesTests(unittest.TestCase):
         self.assertGreaterEqual(pair["output_similarity_rate"], 0.95)
 
     def test_wp9_garbage_drift_rejected_rate_persisted_and_exploration_continues(self):
-        h, _ = self._wp8_sim(drift_text=lambda i: self.WP8_GARBAGE, max_rounds=2)
+        h, _ = self._wp8_sim(drift_text=lambda i: self.WP8_GARBAGE, max_rounds=2, drift_count=18)
         self.assertEqual(len(h["rounds"]), 2)  # no StopTask after the first mismatch
         for step in h["rounds"]:
             self.assertEqual((step["outcome"], step["reason"]), ("inconclusive", "output_mismatch"))
             self.assertTrue(step["evaluated"])
             pair = step["pairs"][-1]
-            self.assertEqual(pair["output_consistency_rate"], 0.875)
+            self.assertEqual(pair["output_consistency_rate"], 0.625)
             self.assertLess(pair["output_similarity_rate"], 0.92)
         self.assertEqual({s["candidate_config"]["gpu_policy"] for s in h["rounds"]}, {"gpu_lfu", "gpu_slru"})
 

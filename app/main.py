@@ -137,11 +137,6 @@ def monitor_page():
     return FileResponse(STATIC / "monitor.html")
 
 
-@app.get("/demo", include_in_schema=False)
-def demo_page():
-    return FileResponse(STATIC / "demo.html")
-
-
 @app.get("/experiments", include_in_schema=False)
 def experiments_page():
     return FileResponse(STATIC / "experiments.html")

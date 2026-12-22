@@ -12,21 +12,15 @@ from tools.kv_capacity import check_capacity
 
 
 class DemoTests(unittest.TestCase):
-    def test_self_contained_case(self):
-        page = TestClient(app).get("/demo")
-        self.assertEqual(page.status_code, 200)
-        self.assertNotIn("<script src=", page.text)
-        self.assertNotIn("fetch(", page.text)
-        data = json.loads(page.text.split('<script type="application/json" id="data">')[1].split("</script>")[0])
-        self.assertEqual(data["windows"]["gpu_only"]["first"], "cpu_lru")
-        self.assertEqual(data["outcome"], "rollback")
-        self.assertEqual(len(data["pairs"]), 3)
-        for pair in data["pairs"]:
-            a, b = pair["a"], pair["b"]
-            self.assertAlmostEqual(pair["gain"], (a[1] - b[1]) / a[1] * 100)
-            self.assertLess(pair["gain"], 0)
-            self.assertGreater(b[3], a[3])
-            self.assertEqual(pair["matched"], 100)
+    def test_removed_playback_is_not_advertised(self):
+        client = TestClient(app)
+        for path in ("/demo", "/static/demo.html"):
+            self.assertEqual(client.get(path).status_code, 404)
+        for path in ("/monitor", "/experiments", "/runs", "/report"):
+            page = client.get(path)
+            self.assertEqual(page.status_code, 200)
+            self.assertNotIn('href="/demo"', page.text)
+            self.assertIn('href="/docs"', page.text)
 
     def test_check_workload_before_launch(self):
         with tempfile.TemporaryDirectory() as tmp:

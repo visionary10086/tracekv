@@ -18,7 +18,7 @@ python evidence/20261216-handbook/verify.py
 python -m tools.serve_platform --port 8010
 ```
 
-打开 [实验工作台](http://127.0.0.1:8010/experiments)。只看离线演示可直接用浏览器打开 [demo.html](../app/static/demo.html)，其中回放的是 12 月 14 日的 CPU 卸载实验。下文的 12 月 16 日 GPU 策略对照另有独立归档。
+打开 [实验工作台](http://127.0.0.1:8010/experiments)。下文的 12 月 16 日 GPU 策略对照另有独立归档。
 
 实机推理需要可用的 NVIDIA GPU 和驱动。请在独立 Python 3.12 环境中用 `python -m pip install -r requirements-linux.lock` 安装推理依赖，参考 [版本约束](../requirements.in) 与 [环境检查脚本](../tools/preflight.py)。模型权重需单独准备。默认模型根目录是 `/opt/tracekv/models`，可通过 `TRACEKV_MODEL_ROOT` 调整。受管 eBPF 另需 systemd、bpftrace 和相应内核支持，安装与停用步骤见 [平台说明](../README.md#普通用户使用-ebpf)。普通采样实验不依赖受管探针。
 
